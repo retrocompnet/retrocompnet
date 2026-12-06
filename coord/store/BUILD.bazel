@@ -10,6 +10,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//librcn-api:go",
+        "//pkg/crdt",
         "//pkg/keytable",
         "@org_golang_google_protobuf//proto",
         "@org_modernc_sqlite//:sqlite",
@@ -26,6 +27,7 @@ go_test(
     deps = [
         ":store",
         "//librcn-api:go",
+        "//pkg/crdt",
         "//pkg/keytable",
         "@org_golang_google_protobuf//proto",
         "@org_modernc_sqlite//:sqlite",

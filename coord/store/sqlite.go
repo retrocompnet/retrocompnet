@@ -18,6 +18,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -55,6 +56,14 @@ CREATE TABLE IF NOT EXISTS revoked_keys (
 	revoked_epoch INTEGER NOT NULL,
 	revoked_at_unix INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS revocation_certs (
+	wg_public_key BLOB PRIMARY KEY,
+	revoked_epoch INTEGER NOT NULL,
+	revoked_at_unix INTEGER NOT NULL,
+	key_id TEXT NOT NULL,
+	ecdsa_sig BLOB NOT NULL,
+	mldsa_sig BLOB NOT NULL
+);
 `
 
 type underlayJSON struct {
@@ -69,10 +78,13 @@ var _ Store = (*SQLiteStore)(nil)
 // that validates and signs the resulting KeyTable before committing, and fans
 // snapshots out to Subscribe listeners only after commit succeeds.
 type SQLiteStore struct {
-	db       *sql.DB
-	signer   *keytable.SignerV1
-	leaseTTL time.Duration
-	now      func() time.Time
+	db          *sql.DB
+	signer      *keytable.SignerV1
+	verifier    *keytable.Verifier
+	leaseTTL    time.Duration
+	now         func() time.Time
+	revocations *crdt.RevocationGSet
+	locators    *crdt.LocatorLWWMap
 
 	mu               sync.RWMutex
 	epoch            uint64
@@ -123,13 +135,22 @@ func NewSQLiteStore(dbPath string, signer *keytable.SignerV1, leaseTTL time.Dura
 		}
 	}
 
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		_ = db.Close() // Best-effort cleanup on init failure.
+		return nil, fmt.Errorf("create store verifier: %w", err)
+	}
+
 	s := &SQLiteStore{
-		db:       db,
-		signer:   signer,
-		leaseTTL: leaseTTL,
-		now:      now,
-		deltas:   newDeltaRing(DefaultDeltaHistorySize),
-		subs:     make(map[uint64]chan *rcnpb.SignedKeyTable),
+		db:          db,
+		signer:      signer,
+		verifier:    verifier,
+		leaseTTL:    leaseTTL,
+		now:         now,
+		revocations: crdt.NewRevocationGSet(),
+		locators:    crdt.NewLocatorLWWMap(),
+		deltas:      newDeltaRing(DefaultDeltaHistorySize),
+		subs:        make(map[uint64]chan *rcnpb.SignedKeyTable),
 	}
 
 	if err := s.initSchemaAndLoadMeta(); err != nil {
@@ -215,6 +236,9 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	if kt.Epoch != persistedEpoch {
 		return fmt.Errorf("persisted meta epoch %d does not match key table epoch %d", persistedEpoch, kt.Epoch)
 	}
+	if err := s.loadRevocationCertsTx(tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema init tx: %w", err)
 	}
@@ -222,6 +246,88 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	s.epoch = persistedEpoch
 	s.latest = signed
 	s.latestKT = kt
+	return nil
+}
+
+func (s *SQLiteStore) loadRevocationCertsTx(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT wg_public_key, revoked_epoch, revoked_at_unix, key_id, ecdsa_sig, mldsa_sig FROM revocation_certs")
+	if err != nil {
+		return fmt.Errorf("query revocation_certs: %w", err)
+	}
+	var loaded []*crdt.RevocationCertificate
+	for rows.Next() {
+		var keyBytes, ecdsaSig, mldsaSig []byte
+		var epInt, revUnix int64
+		var keyID string
+		if scanErr := rows.Scan(&keyBytes, &epInt, &revUnix, &keyID, &ecdsaSig, &mldsaSig); scanErr != nil {
+			_ = rows.Close() // Best-effort close on scan error.
+			return fmt.Errorf("scan revocation_certs: %w", scanErr)
+		}
+		if len(keyBytes) != keytable.WGKeySize {
+			_ = rows.Close() // Best-effort close on validation error.
+			return fmt.Errorf("corrupt revocation_certs key length %d", len(keyBytes))
+		}
+		var pub [keytable.WGKeySize]byte
+		copy(pub[:], keyBytes)
+		loaded = append(loaded, &crdt.RevocationCertificate{
+			WGPublicKey:   pub,
+			RevokedEpoch:  uint64(epInt),
+			RevokedAtUnix: revUnix,
+			KeyID:         keyID,
+			ECDSASig:      bytes.Clone(ecdsaSig),
+			MLDSASig:      bytes.Clone(mldsaSig),
+		})
+	}
+	iterErr := rows.Err()
+	_ = rows.Close() // Read-only rows close before loading fallback rows.
+	if iterErr != nil {
+		return fmt.Errorf("iterate revocation_certs: %w", iterErr)
+	}
+
+	haveKey := make(map[[keytable.WGKeySize]byte]bool, len(loaded))
+	for _, cert := range loaded {
+		if _, err := s.revocations.AddVerified(s.verifier, cert); err != nil {
+			// If the store was reopened with a rotated signer key, re-sign the
+			// revocation record with the current authority key below.
+			continue
+		}
+		haveKey[cert.WGPublicKey] = true
+	}
+
+	// Backfill any pre-existing revoked_keys rows that lack a valid cert under
+	// the current signer.
+	revRows, err := tx.Query("SELECT wg_public_key, revoked_epoch, revoked_at_unix FROM revoked_keys")
+	if err != nil {
+		return fmt.Errorf("query revoked_keys for backfill: %w", err)
+	}
+	defer func() {
+		_ = revRows.Close() // Read-only rows close.
+	}()
+	for revRows.Next() {
+		var keyBytes []byte
+		var epInt, revUnix int64
+		if err := revRows.Scan(&keyBytes, &epInt, &revUnix); err != nil {
+			return fmt.Errorf("scan revoked_keys for backfill: %w", err)
+		}
+		if len(keyBytes) != keytable.WGKeySize {
+			return fmt.Errorf("corrupt revoked key length %d", len(keyBytes))
+		}
+		var pub [keytable.WGKeySize]byte
+		copy(pub[:], keyBytes)
+		if haveKey[pub] {
+			continue
+		}
+		cert, err := crdt.SignRevocationCert(s.signer, pub, uint64(epInt), time.Unix(revUnix, 0).UTC())
+		if err != nil {
+			return fmt.Errorf("backfill revocation cert: %w", err)
+		}
+		if _, err := s.revocations.AddVerified(s.verifier, cert); err != nil {
+			return fmt.Errorf("verify backfilled revocation cert: %w", err)
+		}
+	}
+	if err := revRows.Err(); err != nil {
+		return fmt.Errorf("iterate revoked_keys for backfill: %w", err)
+	}
 	return nil
 }
 
@@ -859,11 +965,27 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
+	var oldKeyArr [keytable.WGKeySize]byte
+	if len(oldKey) != keytable.WGKeySize {
+		return nil, fmt.Errorf("corrupt peer wg_public_key length %d", len(oldKey))
+	}
+	copy(oldKeyArr[:], oldKey)
+
+	revCert, err := crdt.SignRevocationCert(s.signer, oldKeyArr, newEpoch, ts)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(
 		"INSERT INTO revoked_keys (wg_public_key, revoked_epoch, revoked_at_unix) VALUES (?, ?, ?)",
 		oldKey, int64(newEpoch), ts.Unix(),
 	); err != nil {
 		return nil, fmt.Errorf("insert revoked key: %w", err)
+	}
+	if _, err := tx.Exec(
+		"INSERT OR REPLACE INTO revocation_certs (wg_public_key, revoked_epoch, revoked_at_unix, key_id, ecdsa_sig, mldsa_sig) VALUES (?, ?, ?, ?, ?, ?)",
+		oldKey, int64(revCert.RevokedEpoch), revCert.RevokedAtUnix, revCert.KeyID, revCert.ECDSASig, revCert.MLDSASig,
+	); err != nil {
+		return nil, fmt.Errorf("insert revocation cert: %w", err)
 	}
 
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
@@ -874,6 +996,9 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("commit revoke tx: %w", err)
 	}
 	committed = true
+	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
+		return nil, err
+	}
 	s.publishCommittedLocked(cand)
 	return cloneSignedKeyTable(cand.signed), nil
 }
@@ -917,11 +1042,27 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
+	var oldKeyArr [keytable.WGKeySize]byte
+	if len(oldKey) != keytable.WGKeySize {
+		return nil, fmt.Errorf("corrupt peer wg_public_key length %d", len(oldKey))
+	}
+	copy(oldKeyArr[:], oldKey)
+
+	revCert, err := crdt.SignRevocationCert(s.signer, oldKeyArr, newEpoch, ts)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(
 		"INSERT INTO revoked_keys (wg_public_key, revoked_epoch, revoked_at_unix) VALUES (?, ?, ?)",
 		oldKey, int64(newEpoch), ts.Unix(),
 	); err != nil {
 		return nil, fmt.Errorf("insert rotated-out key into revoked_keys: %w", err)
+	}
+	if _, err := tx.Exec(
+		"INSERT OR REPLACE INTO revocation_certs (wg_public_key, revoked_epoch, revoked_at_unix, key_id, ecdsa_sig, mldsa_sig) VALUES (?, ?, ?, ?, ?, ?)",
+		oldKey, int64(revCert.RevokedEpoch), revCert.RevokedAtUnix, revCert.KeyID, revCert.ECDSASig, revCert.MLDSASig,
+	); err != nil {
+		return nil, fmt.Errorf("insert rotated-out revocation cert: %w", err)
 	}
 
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
@@ -932,6 +1073,9 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, fmt.Errorf("commit rotate-key tx: %w", err)
 	}
 	committed = true
+	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
+		return nil, err
+	}
 	s.publishCommittedLocked(cand)
 	return cloneSignedKeyTable(cand.signed), nil
 }
@@ -1087,6 +1231,23 @@ func (s *SQLiteStore) ListRevoked() ([]RevocationRecord, error) {
 	}
 	sortRevocations(out)
 	return out, nil
+}
+
+// RevocationCerts returns all authority-signed revocation certificates stored
+// in the store's RevocationGSet CRDT, deterministically sorted.
+func (s *SQLiteStore) RevocationCerts() []*crdt.RevocationCertificate {
+	return s.revocations.Certificates()
+}
+
+// UpdateLocatorCRDT updates a peer's STUN underlay locator in the store's
+// LocatorLWWMap CRDT without bumping the global KeyTable epoch.
+func (s *SQLiteStore) UpdateLocatorCRDT(loc crdt.Locator) bool {
+	return s.locators.Upsert(loc)
+}
+
+// Locators returns the store's concurrency-safe LocatorLWWMap CRDT.
+func (s *SQLiteStore) Locators() *crdt.LocatorLWWMap {
+	return s.locators
 }
 
 // Subscribe registers a non-blocking latest-wins snapshot channel notified

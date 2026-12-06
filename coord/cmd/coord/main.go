@@ -15,8 +15,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -26,6 +31,7 @@ import (
 
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/dnsync"
+	"retrocomp.network/coord/raft"
 	"retrocomp.network/coord/reaper"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
@@ -64,6 +70,10 @@ var (
 	compactBroadcast       = flag.Bool("compact-broadcast", false, "omit 1,568-byte ML-KEM-1024 public keys from broadcast KeyTables and deltas (peers fetch on demand via GetPeerMLKEMKey)")
 	maxConcurrentFullSyncs = flag.Int("max-concurrent-full-syncs", server.DefaultMaxConcurrentFullSyncs, "maximum concurrent full KeyTable snapshot syncs served simultaneously")
 	reaperConcurrency      = flag.Int("reaper-concurrency", reaper.DefaultMaxConcurrency, "maximum concurrent endpoint metrics scrapes during a reaper sweep")
+	raftID                 = flag.Uint64("raft-id", 0, "Raft cluster node ID (0 disables Raft and runs in standalone single-node mode)")
+	raftListen             = flag.String("raft-listen", "", "HTTP/TLS listen address for Raft peer RPCs (e.g. :9444)")
+	raftPeers              = flag.String("raft-peers", "", "comma-separated id=url list of Raft cluster peers (e.g. 1=https://c1:9444,2=https://c2:9444,3=https://c3:9444)")
+	raftWALPath            = flag.String("raft-wal-path", "", "optional SQLite Raft WAL database path (empty uses ephemeral in-memory Raft log)")
 )
 
 type config struct {
@@ -96,6 +106,11 @@ type config struct {
 	endpointMetricsPort    int
 	reaperScrape           reaper.ScrapeFunc
 	reaperReady            chan<- *reaper.Reaper
+	raftID                 uint64
+	raftListen             string
+	raftPeers              string
+	raftWALPath            string
+	raftAddrReady          chan<- string
 }
 
 func main() {
@@ -128,6 +143,10 @@ func main() {
 		compactBroadcast:       *compactBroadcast,
 		maxConcurrentFullSyncs: *maxConcurrentFullSyncs,
 		reaperConcurrency:      *reaperConcurrency,
+		raftID:                 *raftID,
+		raftListen:             *raftListen,
+		raftPeers:              *raftPeers,
+		raftWALPath:            *raftWALPath,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("coordination server exited with error", "err", err)
@@ -186,7 +205,57 @@ func validateConfig(cfg config) error {
 	default:
 		return fmt.Errorf("invalid auth-mode %q: want %q, %q, or %q", cfg.authMode, authModeWGIP, authModeMTLS, authModeWGIPOrMTLS)
 	}
+	if cfg.raftID == 0 {
+		if cfg.raftListen != "" || cfg.raftPeers != "" || cfg.raftWALPath != "" {
+			return errors.New("raft-listen, raft-peers, and raft-wal-path require --raft-id > 0")
+		}
+	} else {
+		if cfg.raftListen == "" {
+			return errors.New("raft-listen is required when --raft-id > 0")
+		}
+		peerMap, _, err := parseRaftPeers(cfg.raftPeers)
+		if err != nil {
+			return fmt.Errorf("invalid raft-peers: %w", err)
+		}
+		if _, ok := peerMap[raft.NodeID(cfg.raftID)]; !ok {
+			return fmt.Errorf("raft-peers must include self raft-id %d", cfg.raftID)
+		}
+	}
 	return nil
+}
+
+func parseRaftPeers(raw string) (map[raft.NodeID]string, []raft.NodeID, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil, errors.New("raft-peers must be non-empty")
+	}
+	parts := strings.Split(trimmed, ",")
+	peerMap := make(map[raft.NodeID]string, len(parts))
+	peerIDs := make([]raft.NodeID, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		idStr, rawURL, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, nil, fmt.Errorf("entry %q must be in id=url format", entry)
+		}
+		idVal, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+		if err != nil || idVal == 0 {
+			return nil, nil, fmt.Errorf("invalid peer node ID %q", idStr)
+		}
+		nodeID := raft.NodeID(idVal)
+		if _, dup := peerMap[nodeID]; dup {
+			return nil, nil, fmt.Errorf("duplicate peer node ID %d", nodeID)
+		}
+		addr := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+		parsed, err := url.Parse(addr)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return nil, nil, fmt.Errorf("invalid peer URL %q for node %d", rawURL, nodeID)
+		}
+		peerMap[nodeID] = addr
+		peerIDs = append(peerIDs, nodeID)
+	}
+	slices.Sort(peerIDs)
+	return peerMap, peerIDs, nil
 }
 
 func buildAuthenticator(st store.Store, mode string) (server.NodeAuthenticator, error) {
@@ -237,9 +306,16 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		"mldsa65_sha256", mldsaFP,
 	)
 
+	var applyClock *raft.ApplyClock
+	storeNow := time.Now
+	if cfg.raftID > 0 {
+		applyClock = raft.NewApplyClock(time.Now)
+		storeNow = applyClock.Now
+	}
+
 	var st store.Store
 	if cfg.dbPath == "" {
-		memStore, memErr := store.NewMemoryStore(signer, cfg.leaseTTL, time.Now)
+		memStore, memErr := store.NewMemoryStore(signer, cfg.leaseTTL, storeNow)
 		if memErr != nil {
 			return fmt.Errorf("initialize memory store: %w", memErr)
 		}
@@ -247,7 +323,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		st = memStore
 		logger.Info("using ephemeral in-memory coordination store", "compact_broadcast", cfg.compactBroadcast)
 	} else {
-		sqlStore, sqlErr := store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, time.Now)
+		sqlStore, sqlErr := store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, storeNow)
 		if sqlErr != nil {
 			return fmt.Errorf("initialize sqlite store %q: %w", cfg.dbPath, sqlErr)
 		}
@@ -260,6 +336,97 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			logger.Warn("close store", "err", closeErr)
 		}
 	}()
+
+	var raftStore *raft.RaftStore
+	var raftTransport *raft.HTTPTransport
+	var raftHTTPServer *http.Server
+	var raftLis net.Listener
+	if cfg.raftID > 0 {
+		peerMap, peerIDs, err := parseRaftPeers(cfg.raftPeers)
+		if err != nil {
+			return fmt.Errorf("parse raft peers: %w", err)
+		}
+		var raftStorage raft.Storage
+		if cfg.raftWALPath != "" {
+			wal, err := raft.NewSQLiteWAL(cfg.raftWALPath)
+			if err != nil {
+				return fmt.Errorf("initialize raft sqlite WAL %q: %w", cfg.raftWALPath, err)
+			}
+			raftStorage = wal
+			defer func() {
+				if closeErr := wal.Close(); closeErr != nil {
+					logger.Warn("close raft WAL", "err", closeErr)
+				}
+			}()
+		}
+
+		var raftServerTLS, raftClientTLS *tls.Config
+		if cfg.tlsCert != "" {
+			raftServerTLS, err = auth.NewServerTLSConfig(cfg.tlsCert, cfg.tlsKey, cfg.tlsClientCA)
+			if err != nil {
+				return fmt.Errorf("initialize raft server TLS config: %w", err)
+			}
+			if cfg.tlsClientCA != "" {
+				raftClientTLS, err = auth.NewClientTLSConfig(cfg.tlsCert, cfg.tlsKey, cfg.tlsClientCA, "")
+				if err != nil {
+					return fmt.Errorf("initialize raft client TLS config: %w", err)
+				}
+			} else {
+				raftClientTLS = &tls.Config{MinVersion: tls.VersionTLS13}
+			}
+		}
+
+		raftTransport, err = raft.NewHTTPTransport(raft.HTTPTransportConfig{
+			PeerAddrs: peerMap,
+			ClientTLS: raftClientTLS,
+		})
+		if err != nil {
+			return fmt.Errorf("initialize raft HTTP transport: %w", err)
+		}
+		defer raftTransport.Close()
+
+		raftStore, err = raft.NewRaftStore(raft.RaftStoreConfig{
+			NodeConfig: raft.Config{
+				ID:        raft.NodeID(cfg.raftID),
+				Peers:     peerIDs,
+				Transport: raftTransport,
+				Storage:   raftStorage,
+			},
+			Backing:    st,
+			ApplyClock: applyClock,
+		})
+		if err != nil {
+			return fmt.Errorf("initialize raft store: %w", err)
+		}
+		st = raftStore
+
+		rawRaftLis, err := net.Listen("tcp", cfg.raftListen)
+		if err != nil {
+			return fmt.Errorf("listen raft peer transport on %q: %w", cfg.raftListen, err)
+		}
+		if raftServerTLS != nil {
+			raftLis = tls.NewListener(rawRaftLis, raftServerTLS)
+		} else {
+			raftLis = rawRaftLis
+		}
+		defer func() {
+			if closeErr := raftLis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close raft listener", "err", closeErr)
+			}
+		}()
+
+		raftHTTPServer = &http.Server{
+			Handler:           raftTransport.Handler(raftStore.Node()),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		logger.Info("initialized Raft consensus store",
+			"raft_id", cfg.raftID,
+			"raft_listen", raftLis.Addr().String(),
+			"raft_peers", len(peerIDs),
+			"raft_wal_path", cfg.raftWALPath,
+		)
+	}
+
 	if cfg.storeReady != nil {
 		select {
 		case cfg.storeReady <- st:
@@ -397,6 +564,29 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 
 	var wg sync.WaitGroup
+	raftErrCh := make(chan error, 2)
+	if raftStore != nil {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := raftHTTPServer.Serve(raftLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				raftErrCh <- fmt.Errorf("raft HTTP server: %w", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := raftStore.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				raftErrCh <- fmt.Errorf("raft node: %w", err)
+			}
+		}()
+		if cfg.raftAddrReady != nil {
+			select {
+			case cfg.raftAddrReady <- raftLis.Addr().String():
+			default:
+			}
+		}
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -496,27 +686,49 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	var stunErr error
 	var dnsErr error
 	var reaperErr error
+	var raftErr error
+	shutdownRaftHTTP := func() {
+		if raftHTTPServer == nil {
+			return
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := raftHTTPServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("shutdown raft HTTP server", "err", err)
+		}
+	}
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down coordination server")
 		cancelRun()
+		shutdownRaftHTTP()
 		grpcServer.GracefulStop()
 		serveErr = <-serveErrCh
 	case serveErr = <-serveErrCh:
 		cancelRun()
+		shutdownRaftHTTP()
 	case stunErr = <-stunErrCh:
 		logger.Error("embedded STUN server exited unexpectedly", "err", stunErr)
 		cancelRun()
+		shutdownRaftHTTP()
 		grpcServer.GracefulStop()
 		serveErr = <-serveErrCh
 	case dnsErr = <-dnsErrCh:
 		logger.Error("embedded DNS server exited unexpectedly", "err", dnsErr)
 		cancelRun()
+		shutdownRaftHTTP()
 		grpcServer.GracefulStop()
 		serveErr = <-serveErrCh
 	case reaperErr = <-reaperErrCh:
 		logger.Error("allocation reaper exited unexpectedly", "err", reaperErr)
 		cancelRun()
+		shutdownRaftHTTP()
+		grpcServer.GracefulStop()
+		serveErr = <-serveErrCh
+	case raftErr = <-raftErrCh:
+		logger.Error("raft subsystem exited unexpectedly", "err", raftErr)
+		cancelRun()
+		shutdownRaftHTTP()
 		grpcServer.GracefulStop()
 		serveErr = <-serveErrCh
 	}
@@ -569,6 +781,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		default:
 		}
 	}
+	if raftErr == nil {
+		select {
+		case raftErr = <-raftErrCh:
+		default:
+		}
+	}
 
 	if serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
 		return fmt.Errorf("serve gRPC: %w", serveErr)
@@ -581,6 +799,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 	if reaperErr != nil {
 		return fmt.Errorf("run reaper: %w", reaperErr)
+	}
+	if raftErr != nil {
+		return fmt.Errorf("run raft: %w", raftErr)
 	}
 	return nil
 }
@@ -625,6 +846,10 @@ func runLeaseRefresher(ctx context.Context, logger *slog.Logger, st store.Store,
 			return
 		case <-ticker.C:
 			if _, err := st.RefreshLease(); err != nil {
+				if errors.Is(err, raft.ErrNotLeader) {
+					logger.Debug("skip lease refresh on Raft follower", "err", err)
+					continue
+				}
 				logger.Error("refresh key table lease", "err", err)
 				continue
 			}

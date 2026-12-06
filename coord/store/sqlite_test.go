@@ -14,6 +14,7 @@ import (
 
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -1125,4 +1126,139 @@ func TestStoreGetPeerMLKEMKeyAndCompactBroadcast(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStoreCRDTRevocationsAndLocators(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, verifier, clk := newTestStore(t)
+				return st, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, verifier, clk := b.make(t)
+			k1 := testWGKey(101)
+			k1Rot := testWGKey(102)
+			k2 := testWGKey(103)
+
+			if _, err := st.EnrollNode(1, k1, keytable.IPv4(10, 253, 1, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := st.EnrollNode(2, k2, keytable.IPv4(10, 253, 1, 2), nil, "eu-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			// LocatorLWWMap updates must NOT advance the global KeyTable epoch.
+			beforeLatest := st.Latest()
+			ktBefore, err := verifier.VerifySignedKeyTable(beforeLatest, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(before) error: %v", err)
+			}
+
+			loc1 := crdt.Locator{
+				NodeID:        1,
+				SeqNum:        1,
+				Underlays:     []crdt.UnderlayAddr{{Host: "198.51.100.1", Port: 51820}},
+				RelayRegion:   "us-east",
+				UpdatedAtUnix: clk.Now().Unix(),
+			}
+			if !st.UpdateLocatorCRDT(loc1) {
+				t.Fatal("UpdateLocatorCRDT(loc1) = false, want true")
+			}
+			if st.UpdateLocatorCRDT(loc1) {
+				t.Fatal("UpdateLocatorCRDT(loc1 duplicate) = true, want false")
+			}
+			gotLoc, ok := st.Locators().Get(1)
+			if !ok || gotLoc.SeqNum != 1 || len(gotLoc.Underlays) != 1 || gotLoc.Underlays[0].Host != "198.51.100.1" {
+				t.Fatalf("Locators().Get(1) = (%+v, %v), want loc1", gotLoc, ok)
+			}
+
+			afterLatest := st.Latest()
+			ktAfter, err := verifier.VerifySignedKeyTable(afterLatest, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(after locator) error: %v", err)
+			}
+			if ktAfter.Epoch != ktBefore.Epoch {
+				t.Fatalf("UpdateLocatorCRDT bumped KeyTable epoch from %d to %d", ktBefore.Epoch, ktAfter.Epoch)
+			}
+
+			// RotateKey and RevokeNode must both sign and record RevocationCertificates.
+			if _, err := st.RotateKey(1, k1Rot); err != nil {
+				t.Fatalf("RotateKey(1) error: %v", err)
+			}
+			if _, err := st.RevokeNode(2); err != nil {
+				t.Fatalf("RevokeNode(2) error: %v", err)
+			}
+
+			certs := st.RevocationCerts()
+			if len(certs) != 2 {
+				t.Fatalf("len(RevocationCerts()) = %d, want 2", len(certs))
+			}
+			seen := make(map[[32]byte]bool, 2)
+			for _, cert := range certs {
+				if err := crdt.VerifyRevocationCert(verifier, cert); err != nil {
+					t.Fatalf("VerifyRevocationCert(%x) error: %v", cert.WGPublicKey[:4], err)
+				}
+				seen[cert.WGPublicKey] = true
+			}
+			if !seen[k1] || !seen[k2] {
+				t.Fatalf("RevocationCerts missing expected keys: seen k1=%v k2=%v", seen[k1], seen[k2])
+			}
+		})
+	}
+
+	// Verify SQLiteStore reloads signed revocation certs across reopen.
+	t.Run("sqlite_reopen_revocation_certs", func(t *testing.T) {
+		t.Parallel()
+		st, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+		k1 := testWGKey(201)
+		if _, err := st.EnrollNode(1, k1, keytable.IPv4(10, 253, 2, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := st.RevokeNode(1); err != nil {
+			t.Fatalf("RevokeNode(1) error: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+
+		reopened, err := store.NewSQLiteStore(dbPath, signer, time.Hour, clk.Now)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore(reopen) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := reopened.Close(); closeErr != nil {
+				t.Errorf("reopened.Close() error: %v", closeErr)
+			}
+		})
+
+		certs := reopened.RevocationCerts()
+		if len(certs) != 1 || certs[0].WGPublicKey != k1 {
+			t.Fatalf("reopened RevocationCerts() = %+v, want 1 cert for k1", certs)
+		}
+		if err := crdt.VerifyRevocationCert(verifier, certs[0]); err != nil {
+			t.Fatalf("VerifyRevocationCert(reopened) error: %v", err)
+		}
+	})
 }

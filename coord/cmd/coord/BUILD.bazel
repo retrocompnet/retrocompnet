@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//coord/auth",
         "//coord/dnsync",
+        "//coord/raft",
         "//coord/reaper",
         "//coord/server",
         "//coord/store",
@@ -33,6 +34,7 @@ go_test(
     deps = [
         "//coord/auth",
         "//coord/dnsync",
+        "//coord/raft",
         "//coord/reaper",
         "//coord/server",
         "//coord/store",

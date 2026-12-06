@@ -11,6 +11,7 @@ go_library(
     deps = [
         "//coord/store",
         "//librcn-api:go",
+        "//pkg/crdt",
         "//pkg/keytable",
     ],
 )

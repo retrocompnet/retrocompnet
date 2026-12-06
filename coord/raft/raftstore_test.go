@@ -1,0 +1,489 @@
+package raft_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
+	"net/http"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"retrocomp.network/coord/auth"
+	"retrocomp.network/coord/raft"
+	"retrocomp.network/coord/store"
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
+	"retrocomp.network/pkg/keytable"
+)
+
+type raftCoordReplica struct {
+	id         raft.NodeID
+	addr       string
+	walPath    string
+	dbPath     string
+	wal        *raft.SQLiteWAL
+	sqlStore   *store.SQLiteStore
+	raftStore  *raft.RaftStore
+	transport  *raft.HTTPTransport
+	httpServer *http.Server
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	running    bool
+}
+
+func startRaftCoordReplica(
+	t *testing.T,
+	id raft.NodeID,
+	peerIDs []raft.NodeID,
+	peerAddrs map[raft.NodeID]string,
+	addr string,
+	walPath, dbPath string,
+	signer *keytable.SignerV1,
+	serverTLS, clientTLS *tls.Config,
+) *raftCoordReplica {
+	t.Helper()
+
+	wal, err := raft.NewSQLiteWAL(walPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL(node %d) error = %v", id, err)
+	}
+	applyClock := raft.NewApplyClock(time.Now)
+	sqlStore, err := store.NewSQLiteStore(dbPath, signer, time.Hour, applyClock.Now)
+	if err != nil {
+		_ = wal.Close()
+		t.Fatalf("NewSQLiteStore(node %d) error = %v", id, err)
+	}
+	tr, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerAddrs: peerAddrs,
+		ClientTLS: clientTLS,
+		Timeout:   time.Second,
+	})
+	if err != nil {
+		_ = sqlStore.Close()
+		_ = wal.Close()
+		t.Fatalf("NewHTTPTransport(node %d) error = %v", id, err)
+	}
+	rs, err := raft.NewRaftStore(raft.RaftStoreConfig{
+		NodeConfig: raft.Config{
+			ID:                 id,
+			Peers:              peerIDs,
+			Transport:          tr,
+			Storage:            wal,
+			ElectionTimeoutMin: 90 * time.Millisecond,
+			ElectionTimeoutMax: 180 * time.Millisecond,
+			HeartbeatInterval:  25 * time.Millisecond,
+			RPCTimeout:         500 * time.Millisecond,
+		},
+		Backing:        sqlStore,
+		ApplyClock:     applyClock,
+		ProposeTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		tr.Close()
+		_ = sqlStore.Close()
+		_ = wal.Close()
+		t.Fatalf("NewRaftStore(node %d) error = %v", id, err)
+	}
+
+	rawLis, err := net.Listen("tcp", addr)
+	if err != nil {
+		tr.Close()
+		_ = rs.Close()
+		_ = wal.Close()
+		t.Fatalf("net.Listen(node %d, %q) error = %v", id, addr, err)
+	}
+	tlsLis := tls.NewListener(rawLis, serverTLS.Clone())
+
+	srv := &http.Server{
+		Handler:           tr.Handler(rs.Node()),
+		ReadHeaderTimeout: 2 * time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rep := &raftCoordReplica{
+		id:         id,
+		addr:       rawLis.Addr().String(),
+		walPath:    walPath,
+		dbPath:     dbPath,
+		wal:        wal,
+		sqlStore:   sqlStore,
+		raftStore:  rs,
+		transport:  tr,
+		httpServer: srv,
+		cancel:     cancel,
+		running:    true,
+	}
+
+	rep.wg.Add(2)
+	go func() {
+		defer rep.wg.Done()
+		if err := srv.Serve(tlsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("replica %d http.Server.Serve() error = %v", id, err)
+		}
+	}()
+	go func() {
+		defer rep.wg.Done()
+		if err := rs.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("replica %d RaftStore.Run() error = %v", id, err)
+		}
+	}()
+
+	return rep
+}
+
+func (r *raftCoordReplica) stop(t *testing.T) {
+	t.Helper()
+	if !r.running {
+		return
+	}
+	r.running = false
+	r.cancel()
+	if err := r.httpServer.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("replica %d httpServer.Close() error = %v", r.id, err)
+	}
+	r.transport.Close()
+	r.wg.Wait()
+	if err := r.raftStore.Close(); err != nil {
+		t.Errorf("replica %d raftStore.Close() error = %v", r.id, err)
+	}
+	if err := r.wal.Close(); err != nil {
+		t.Errorf("replica %d wal.Close() error = %v", r.id, err)
+	}
+}
+
+func findLeaderReplica(t *testing.T, replicas map[raft.NodeID]*raftCoordReplica, exclude raft.NodeID, timeout time.Duration) *raftCoordReplica {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for id, rep := range replicas {
+			if id == exclude || !rep.running {
+				continue
+			}
+			if rep.raftStore.Node().Status().Role == raft.RoleLeader {
+				return rep
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("no RaftStore leader elected within %v", timeout)
+	return nil
+}
+
+func waitReplicasApplied(t *testing.T, replicas map[raft.NodeID]*raftCoordReplica, wantIndex uint64, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		allReady := true
+		for _, rep := range replicas {
+			if !rep.running {
+				continue
+			}
+			if rep.raftStore.Node().Status().LastApplied < wantIndex {
+				allReady = false
+				break
+			}
+		}
+		if allReady {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for id, rep := range replicas {
+		if rep.running {
+			t.Logf("replica %d status = %+v", id, rep.raftStore.Node().Status())
+		}
+	}
+	t.Fatalf("replicas did not reach LastApplied >= %d within %v", wantIndex, timeout)
+}
+
+func assertReplicasConverged(t *testing.T, replicas map[raft.NodeID]*raftCoordReplica, verifier *keytable.Verifier) {
+	t.Helper()
+
+	var refID raft.NodeID
+	var refKT *rcnpb.KeyTable
+	var refPeers []*rcnpb.PeerRecord
+	var refRevoked []store.RevocationRecord
+	var refCerts []*crdt.RevocationCertificate
+
+	for _, id := range []raft.NodeID{1, 2, 3} {
+		rep := replicas[id]
+		if !rep.running {
+			continue
+		}
+		latest := rep.raftStore.Latest()
+		kt, err := verifier.VerifySignedKeyTable(latest, time.Now(), 0)
+		if err != nil {
+			t.Fatalf("replica %d Latest() failed signature verification: %v", id, err)
+		}
+		peers, err := rep.raftStore.ListPeers()
+		if err != nil {
+			t.Fatalf("replica %d ListPeers() error = %v", id, err)
+		}
+		revoked, err := rep.raftStore.ListRevoked()
+		if err != nil {
+			t.Fatalf("replica %d ListRevoked() error = %v", id, err)
+		}
+		certs := rep.raftStore.RevocationCerts()
+		for _, cert := range certs {
+			if err := crdt.VerifyRevocationCert(verifier, cert); err != nil {
+				t.Fatalf("replica %d RevocationCert verify failed: %v", id, err)
+			}
+		}
+
+		if refKT == nil {
+			refID = id
+			refKT = kt
+			refPeers = peers
+			refRevoked = revoked
+			refCerts = certs
+			continue
+		}
+
+		if kt.Epoch != refKT.Epoch {
+			t.Errorf("replica %d epoch = %d, want %d (replica %d)", id, kt.Epoch, refKT.Epoch, refID)
+		}
+		if kt.IssuedAtUnix != refKT.IssuedAtUnix || kt.ExpiresAtUnix != refKT.ExpiresAtUnix {
+			t.Errorf("replica %d lease = [%d, %d], want [%d, %d] (replica %d)",
+				id, kt.IssuedAtUnix, kt.ExpiresAtUnix,
+				refKT.IssuedAtUnix, refKT.ExpiresAtUnix, refID)
+		}
+		if len(peers) != len(refPeers) {
+			t.Fatalf("replica %d len(ListPeers) = %d, want %d (replica %d)", id, len(peers), len(refPeers), refID)
+		}
+		for i := range peers {
+			if !proto.Equal(peers[i], refPeers[i]) {
+				t.Errorf("replica %d peers[%d] = %+v, want %+v", id, i, peers[i], refPeers[i])
+			}
+		}
+		if len(revoked) != len(refRevoked) {
+			t.Fatalf("replica %d len(ListRevoked) = %d, want %d", id, len(revoked), len(refRevoked))
+		}
+		for i := range revoked {
+			if revoked[i].WGPublicKey != refRevoked[i].WGPublicKey ||
+				revoked[i].Epoch != refRevoked[i].Epoch ||
+				!revoked[i].RevokedAt.Equal(refRevoked[i].RevokedAt) {
+				t.Errorf("replica %d revoked[%d] = %+v, want %+v", id, i, revoked[i], refRevoked[i])
+			}
+		}
+		if len(certs) != len(refCerts) {
+			t.Fatalf("replica %d len(RevocationCerts) = %d, want %d", id, len(certs), len(refCerts))
+		}
+		for i := range certs {
+			if certs[i].WGPublicKey != refCerts[i].WGPublicKey ||
+				certs[i].RevokedEpoch != refCerts[i].RevokedEpoch ||
+				certs[i].RevokedAtUnix != refCerts[i].RevokedAtUnix {
+				t.Errorf("replica %d cert[%d] = %+v, want %+v", id, i, certs[i], refCerts[i])
+			}
+		}
+	}
+}
+
+func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("ha-cluster-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error = %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error = %v", err)
+	}
+
+	ca, err := auth.GenerateCA("raftstore-ha-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error = %v", err)
+	}
+	certPEM, keyPEM, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert() error = %v", err)
+	}
+	serverCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair() error = %v", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(ca.CertPEM) {
+		t.Fatal("caPool.AppendCertsFromPEM() returned false")
+	}
+	serverTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverCert},
+	}
+	clientTLS := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    caPool,
+	}
+
+	peerIDs := []raft.NodeID{1, 2, 3}
+	addrs := make(map[raft.NodeID]string, len(peerIDs))
+	peerAddrs := make(map[raft.NodeID]string, len(peerIDs))
+	// Reserve 3 loopback ports cleanly before constructing transports.
+	tempListeners := make([]net.Listener, 0, len(peerIDs))
+	for _, id := range peerIDs {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve port for node %d: %v", id, err)
+		}
+		addrs[id] = l.Addr().String()
+		peerAddrs[id] = "https://" + l.Addr().String()
+		tempListeners = append(tempListeners, l)
+	}
+	for _, l := range tempListeners {
+		_ = l.Close()
+	}
+
+	replicas := make(map[raft.NodeID]*raftCoordReplica, len(peerIDs))
+	for _, id := range peerIDs {
+		dir := t.TempDir()
+		replicas[id] = startRaftCoordReplica(
+			t, id, peerIDs, peerAddrs, addrs[id],
+			filepath.Join(dir, "raft-wal.db"),
+			filepath.Join(dir, "coord.db"),
+			signer, serverTLS, clientTLS,
+		)
+	}
+	t.Cleanup(func() {
+		for _, rep := range replicas {
+			rep.stop(t)
+		}
+	})
+
+	leader := findLeaderReplica(t, replicas, 0, 5*time.Second)
+
+	// Confirm proposing on a follower fails with *NotLeaderError wrapping ErrNotLeader.
+	for id, rep := range replicas {
+		if id == leader.id {
+			continue
+		}
+		_, err := rep.raftStore.RefreshLease()
+		var notLeader *raft.NotLeaderError
+		if !errors.Is(err, raft.ErrNotLeader) || !errors.As(err, &notLeader) {
+			t.Fatalf("follower %d RefreshLease() error = %v, want *NotLeaderError wrapping ErrNotLeader", id, err)
+		}
+		break
+	}
+
+	// Execute a full suite of mutations through the leader's RaftStore.
+	var keyA, keyB [32]byte
+	keyA[0], keyA[31] = 0x11, 0xA1
+	keyB[0], keyB[31] = 0x22, 0xB2
+
+	if _, err := leader.raftStore.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(101) error = %v", err)
+	}
+	if _, err := leader.raftStore.EnrollNode(102, keyB, keytable.IPv4(10, 253, 1, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(102) error = %v", err)
+	}
+	if _, err := leader.raftStore.SetUsername(101, "alice"); err != nil {
+		t.Fatalf("SetUsername(101) error = %v", err)
+	}
+	allocInfo, _, err := leader.raftStore.AllocateNextClientIP(101, 4)
+	if err != nil {
+		t.Fatalf("AllocateNextClientIP(101) error = %v", err)
+	}
+	if allocInfo.Address != keytable.IPv4(10, 128, 0, 1) {
+		t.Fatalf("AllocateNextClientIP(101) IP = %s, want 10.128.0.1", keytable.FormatIPv4(allocInfo.Address))
+	}
+	commitHash := sha256.Sum256([]byte("mlkem-key-alice"))
+	if _, err := leader.raftStore.SetMLKEMCommitment(101, commitHash); err != nil {
+		t.Fatalf("SetMLKEMCommitment(101) error = %v", err)
+	}
+	if _, err := leader.raftStore.RevokeNode(102); err != nil {
+		t.Fatalf("RevokeNode(102) error = %v", err)
+	}
+
+	commitBeforeFailover := leader.raftStore.Node().Status().CommitIndex
+	waitReplicasApplied(t, replicas, commitBeforeFailover, 5*time.Second)
+	assertReplicasConverged(t, replicas, verifier)
+
+	// Verify revocation certificate is present on all 3 replicas.
+	for id, rep := range replicas {
+		certs := rep.raftStore.RevocationCerts()
+		if len(certs) != 1 || certs[0].WGPublicKey != keyB {
+			t.Fatalf("replica %d RevocationCerts() = %+v, want 1 cert for keyB", id, certs)
+		}
+		kt, err := verifier.VerifySignedKeyTable(rep.raftStore.Latest(), time.Now(), 0)
+		if err != nil {
+			t.Fatalf("replica %d VerifySignedKeyTable() error = %v", id, err)
+		}
+		if kt.Epoch != 6 {
+			t.Fatalf("replica %d epoch = %d, want 6", id, kt.Epoch)
+		}
+	}
+
+	// Shut down the elected leader and verify automatic failover on remaining 2 replicas.
+	crashedID := leader.id
+	crashedAddr := leader.addr
+	crashedWALPath := leader.walPath
+	crashedDBPath := leader.dbPath
+	leader.stop(t)
+
+	newLeader := findLeaderReplica(t, replicas, crashedID, 5*time.Second)
+	if newLeader.id == crashedID {
+		t.Fatalf("new leader ID %d equals crashed leader ID", newLeader.id)
+	}
+
+	// Commit additional mutations while the old leader is down.
+	var keyC [32]byte
+	keyC[0], keyC[31] = 0x33, 0xC3
+	if _, err := newLeader.raftStore.EnrollNode(103, keyC, keytable.IPv4(10, 253, 1, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "eu-central"); err != nil {
+		t.Fatalf("EnrollNode(103) after failover error = %v", err)
+	}
+	if _, err := newLeader.raftStore.SetUsername(103, "charlie"); err != nil {
+		t.Fatalf("SetUsername(103) after failover error = %v", err)
+	}
+	allocC, _, err := newLeader.raftStore.AllocateNextClientIP(103, 4)
+	if err != nil {
+		t.Fatalf("AllocateNextClientIP(103) after failover error = %v", err)
+	}
+	if allocC.Address != keytable.IPv4(10, 128, 0, 2) {
+		t.Fatalf("AllocateNextClientIP(103) IP = %s, want 10.128.0.2", keytable.FormatIPv4(allocC.Address))
+	}
+
+	// Restart the crashed replica from its persisted SQLiteWAL + SQLiteStore.
+	replicas[crashedID] = startRaftCoordReplica(
+		t, crashedID, peerIDs, peerAddrs, crashedAddr,
+		crashedWALPath, crashedDBPath,
+		signer, serverTLS, clientTLS,
+	)
+
+	finalCommit := newLeader.raftStore.Node().Status().CommitIndex
+	waitReplicasApplied(t, replicas, finalCommit, 5*time.Second)
+	assertReplicasConverged(t, replicas, verifier)
+
+	// Confirm recovered replica has all post-failover mutations and exact epoch 9.
+	recovered := replicas[crashedID]
+	recoveredKT, err := verifier.VerifySignedKeyTable(recovered.raftStore.Latest(), time.Now(), 0)
+	if err != nil {
+		t.Fatalf("recovered replica %d VerifySignedKeyTable() error = %v", crashedID, err)
+	}
+	if recoveredKT.Epoch != 9 {
+		t.Fatalf("recovered replica %d epoch = %d, want 9", crashedID, recoveredKT.Epoch)
+	}
+	peers, err := recovered.raftStore.ListPeers()
+	if err != nil {
+		t.Fatalf("recovered.ListPeers() error = %v", err)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("recovered len(ListPeers) = %d, want 2 (nodes 101 and 103)", len(peers))
+	}
+	if peers[0].NodeId != 101 || peers[0].Username != "alice" || !bytes.Equal(peers[0].MlkemPubkeySha256, commitHash[:]) {
+		t.Errorf("recovered peers[0] = %+v, want node 101 alice with commitment", peers[0])
+	}
+	if peers[1].NodeId != 103 || peers[1].Username != "charlie" {
+		t.Errorf("recovered peers[1] = %+v, want node 103 charlie", peers[1])
+	}
+	allocs103, err := recovered.raftStore.ListAllocations(103)
+	if err != nil || len(allocs103) != 1 || allocs103[0].Address != keytable.IPv4(10, 128, 0, 2) {
+		t.Errorf("recovered ListAllocations(103) = (%+v, %v), want [10.128.0.2]", allocs103, err)
+	}
+}

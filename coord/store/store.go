@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -94,6 +95,9 @@ type Store interface {
 	IsRevoked(wgPubKey [32]byte) (epoch uint64, revokedAt time.Time, ok bool)
 	ListPeers() ([]*rcnpb.PeerRecord, error)
 	ListRevoked() ([]RevocationRecord, error)
+	RevocationCerts() []*crdt.RevocationCertificate
+	UpdateLocatorCRDT(loc crdt.Locator) bool
+	Locators() *crdt.LocatorLWWMap
 	Subscribe() (<-chan *rcnpb.SignedKeyTable, func())
 	Close() error
 }
@@ -109,9 +113,12 @@ type revocationEntry struct {
 // epoch-monotonic, time-leased CRYPTO_SUITE_VERSION_V1 SignedKeyTables and fans
 // snapshots out to active watch subscribers without blocking mutations.
 type MemoryStore struct {
-	signer   *keytable.SignerV1
-	leaseTTL time.Duration
-	now      func() time.Time
+	signer      *keytable.SignerV1
+	verifier    *keytable.Verifier
+	leaseTTL    time.Duration
+	now         func() time.Time
+	revocations *crdt.RevocationGSet
+	locators    *crdt.LocatorLWWMap
 
 	mu               sync.RWMutex
 	epoch            uint64
@@ -141,10 +148,18 @@ func NewMemoryStore(signer *keytable.SignerV1, leaseTTL time.Duration, now func(
 		now = time.Now
 	}
 
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		return nil, fmt.Errorf("create store verifier: %w", err)
+	}
+
 	s := &MemoryStore{
 		signer:      signer,
+		verifier:    verifier,
 		leaseTTL:    leaseTTL,
 		now:         now,
+		revocations: crdt.NewRevocationGSet(),
+		locators:    crdt.NewLocatorLWWMap(),
 		peers:       make(map[uint64]*rcnpb.PeerRecord),
 		allocations: make(map[uint32]AllocationInfo),
 		everNodes:   make(map[uint64]struct{}),
@@ -609,6 +624,13 @@ func (s *MemoryStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 	if err != nil {
 		return nil, err
 	}
+	revCert, err := crdt.SignRevocationCert(s.signer, oldKey, cand.epoch, cand.ts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
+		return nil, err
+	}
 
 	for _, cip := range peer.ClientIps {
 		delete(s.allocations, cip.Address)
@@ -642,6 +664,13 @@ func (s *MemoryStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
 	cand, err := s.signCandidateLocked(candidatePeers)
 	if err != nil {
+		return nil, err
+	}
+	revCert, err := crdt.SignRevocationCert(s.signer, oldKey, cand.epoch, cand.ts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
 		return nil, err
 	}
 
@@ -764,6 +793,23 @@ func (s *MemoryStore) ListRevoked() ([]RevocationRecord, error) {
 	}
 	sortRevocations(out)
 	return out, nil
+}
+
+// RevocationCerts returns all authority-signed revocation certificates stored
+// in the store's RevocationGSet CRDT, deterministically sorted.
+func (s *MemoryStore) RevocationCerts() []*crdt.RevocationCertificate {
+	return s.revocations.Certificates()
+}
+
+// UpdateLocatorCRDT updates a peer's STUN underlay locator in the store's
+// LocatorLWWMap CRDT without bumping the global KeyTable epoch.
+func (s *MemoryStore) UpdateLocatorCRDT(loc crdt.Locator) bool {
+	return s.locators.Upsert(loc)
+}
+
+// Locators returns the store's concurrency-safe LocatorLWWMap CRDT.
+func (s *MemoryStore) Locators() *crdt.LocatorLWWMap {
+	return s.locators
 }
 
 // Subscribe registers a latest-wins snapshot channel that receives newly signed

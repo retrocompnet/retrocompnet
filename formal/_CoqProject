@@ -4,4 +4,7 @@ KeyTable.v
 AllocationTTL.v
 DistributedNetwork.v
 Proofs.v
+CRDT.v
+MerkleGossip.v
+RaftCoord.v
 Verify.v

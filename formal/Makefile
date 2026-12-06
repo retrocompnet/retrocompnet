@@ -7,6 +7,9 @@ VFILES := \
 	AllocationTTL.v \
 	DistributedNetwork.v \
 	Proofs.v \
+	CRDT.v \
+	MerkleGossip.v \
+	RaftCoord.v \
 	Verify.v
 
 VOFILES := $(VFILES:.v=.vo)
@@ -30,11 +33,20 @@ DistributedNetwork.vo: DistributedNetwork.v Types.vo KeyTable.vo
 Proofs.vo: Proofs.v Types.vo KeyTable.vo DistributedNetwork.vo
 	$(ROCQ) compile $(ROCQFLAGS) $<
 
-Verify.vo: Verify.v Types.vo KeyTable.vo AllocationTTL.vo DistributedNetwork.vo Proofs.vo
+CRDT.vo: CRDT.v Types.vo KeyTable.vo
+	$(ROCQ) compile $(ROCQFLAGS) $<
+
+MerkleGossip.vo: MerkleGossip.v Types.vo KeyTable.vo
+	$(ROCQ) compile $(ROCQFLAGS) $<
+
+RaftCoord.vo: RaftCoord.v Types.vo KeyTable.vo
+	$(ROCQ) compile $(ROCQFLAGS) $<
+
+Verify.vo: Verify.v Types.vo KeyTable.vo AllocationTTL.vo DistributedNetwork.vo Proofs.vo CRDT.vo MerkleGossip.vo RaftCoord.vo
 	$(ROCQ) compile $(ROCQFLAGS) $<
 
 check: all
-	$(ROCQ) check $(ROCQFLAGS) RCN.Types RCN.KeyTable RCN.AllocationTTL RCN.DistributedNetwork RCN.Proofs RCN.Verify
+	$(ROCQ) check $(ROCQFLAGS) RCN.Types RCN.KeyTable RCN.AllocationTTL RCN.DistributedNetwork RCN.Proofs RCN.CRDT RCN.MerkleGossip RCN.RaftCoord RCN.Verify
 
 verify: all check
 	$(ROCQ) compile $(ROCQFLAGS) Verify.v

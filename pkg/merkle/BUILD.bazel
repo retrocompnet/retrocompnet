@@ -1,0 +1,24 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "merkle",
+    srcs = ["merkle.go"],
+    importpath = "retrocomp.network/pkg/merkle",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
+    name = "merkle_test",
+    srcs = ["merkle_test.go"],
+    deps = [
+        ":merkle",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

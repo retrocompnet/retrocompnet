@@ -44,8 +44,10 @@ import (
 	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/pkg/merkle"
 	"retrocomp.network/pkg/pqpsk"
 	"retrocomp.network/relay"
 	"retrocomp.network/testing/mockmesh"
@@ -3914,5 +3916,304 @@ func TestEndpointProbeMetricsScrapedByCoordReaper(t *testing.T) {
 	stats := r.Stats()
 	if stats.NeglectRevocations != 1 || stats.AllocationsDeallocated != 1 {
 		t.Errorf("reaper.Stats() = %+v, want NeglectRevocations=1 AllocationsDeallocated=1", stats)
+	}
+}
+
+func TestTwoNodeOutOfBandCRDTRevocationAndMerkleAntiEntropy(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return baseTime }
+
+	signer, err := keytable.GenerateSignerV1("crdt-merkle-e2e-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error = %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error = %v", err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "coord-crdt-merkle.db")
+	sqlStore, err := store.NewSQLiteStore(dbPath, signer, time.Hour, nowFn)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := sqlStore.Close(); closeErr != nil {
+			t.Errorf("sqlStore.Close() error = %v", closeErr)
+		}
+	})
+
+	coordSrv, err := server.New(sqlStore, mockmesh.MetadataAuthenticator{})
+	if err != nil {
+		t.Fatalf("server.New() error = %v", err)
+	}
+
+	lis := bufconn.Listen(1 << 20)
+	grpcSrv := grpc.NewServer()
+	coordSrv.Register(grpcSrv)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(dialCtx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("conn.Close() error = %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(conn)
+
+	// Step 1: Enroll 3 nodes (A=1, B=2, C=3) on SQLiteStore + coord/server.
+	keyA := testWGKey(0x11)
+	keyB := testWGKey(0x22)
+	keyC := testWGKey(0x33)
+
+	if _, err := sqlStore.EnrollNode(1, keyA, keytable.IPv4(10, 253, 70, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error = %v", err)
+	}
+	if _, err := sqlStore.EnrollNode(2, keyB, keytable.IPv4(10, 253, 70, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(B) error = %v", err)
+	}
+	if _, err := sqlStore.EnrollNode(3, keyC, keytable.IPv4(10, 253, 70, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(C) error = %v", err)
+	}
+
+	const epochE uint64 = 3
+
+	backendA := wireguard.NewMemoryBackend()
+	backendB := wireguard.NewMemoryBackend()
+
+	syncerA, err := syncer.New(syncer.Config{
+		Client:           coordClient,
+		Verifier:         verifier,
+		Backend:          backendA,
+		SelfPubKey:       keyA,
+		Now:              nowFn,
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(A) error = %v", err)
+	}
+	syncerB, err := syncer.New(syncer.Config{
+		Client:           coordClient,
+		Verifier:         verifier,
+		Backend:          backendB,
+		SelfPubKey:       keyB,
+		Now:              nowFn,
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(B) error = %v", err)
+	}
+
+	ctxA, cancelA := context.WithCancel(ctx)
+	ctxB, cancelB := context.WithCancel(ctx)
+	var wgA, wgB sync.WaitGroup
+	wgA.Add(1)
+	go func() {
+		defer wgA.Done()
+		_ = syncerA.Run(ctxA)
+	}()
+	wgB.Add(1)
+	go func() {
+		defer wgB.Done()
+		_ = syncerB.Run(ctxB)
+	}()
+	t.Cleanup(func() {
+		cancelA()
+		cancelB()
+		wgA.Wait()
+		wgB.Wait()
+	})
+
+	// Sync both A and B to epoch E.
+	if err := syncerA.WaitForEpoch(ctx, epochE); err != nil {
+		t.Fatalf("syncerA.WaitForEpoch(%d) error = %v", epochE, err)
+	}
+	if err := syncerB.WaitForEpoch(ctx, epochE); err != nil {
+		t.Fatalf("syncerB.WaitForEpoch(%d) error = %v", epochE, err)
+	}
+
+	// Install active WireGuard PSKs on B for peers A and C.
+	var pskA, pskC [32]byte
+	for i := range pskA {
+		pskA[i] = byte(0xA0 + i)
+		pskC[i] = byte(0xC0 + i)
+	}
+	if err := syncerB.SetPeerPSK(keyA, pskA); err != nil {
+		t.Fatalf("syncerB.SetPeerPSK(A) error = %v", err)
+	}
+	if err := syncerB.SetPeerPSK(keyC, pskC); err != nil {
+		t.Fatalf("syncerB.SetPeerPSK(C) error = %v", err)
+	}
+	peerCBefore, ok := backendB.PeerByKey(keyC)
+	if !ok || peerCBefore.PresharedKey != pskC {
+		t.Fatalf("backendB.PeerByKey(C) before revocation = (%+v, %v), want active peer with pskC", peerCBefore, ok)
+	}
+
+	// Step 2: Partition B from coord so B stays offline at stale epoch E.
+	cancelB()
+	wgB.Wait()
+
+	// Step 3: Revoke C on coord at epoch E+1 -> coord signs a RevocationCertificate.
+	if _, err := sqlStore.RevokeNode(3); err != nil {
+		t.Fatalf("sqlStore.RevokeNode(C) error = %v", err)
+	}
+	certs := sqlStore.RevocationCerts()
+	if len(certs) != 1 || certs[0].WGPublicKey != keyC || certs[0].RevokedEpoch != epochE+1 {
+		t.Fatalf("sqlStore.RevocationCerts() = %+v, want 1 cert for C at epoch %d", certs, epochE+1)
+	}
+	revCertC := certs[0]
+	if err := crdt.VerifyRevocationCert(verifier, revCertC); err != nil {
+		t.Fatalf("crdt.VerifyRevocationCert(revCertC) error = %v", err)
+	}
+
+	// Connected A receives epoch E+1 from coord and removes C.
+	if err := syncerA.WaitForEpoch(ctx, epochE+1); err != nil {
+		t.Fatalf("syncerA.WaitForEpoch(%d) error = %v", epochE+1, err)
+	}
+	if _, ok := backendA.PeerByKey(keyC); ok {
+		t.Fatal("connected node A still has revoked peer C in backendA")
+	}
+
+	// Partitioned B is still at stale epoch E and still has C active until out-of-band CRDT gossip arrives.
+	if st := syncerB.Status(); st.Epoch != epochE {
+		t.Fatalf("partitioned B epoch = %d, want stale epoch %d", st.Epoch, epochE)
+	}
+	if _, ok := backendB.PeerByKey(keyC); !ok {
+		t.Fatal("partitioned B lost peer C before out-of-band revocation delivery")
+	}
+
+	// Step 4: A forwards the signed RevocationCertificate out-of-band to partitioned B.
+	applyCountBefore := backendB.ApplyCount()
+	added, err := syncerB.MergeRevocationCert(revCertC)
+	if err != nil || !added {
+		t.Fatalf("syncerB.MergeRevocationCert(revCertC) = (%v, %v), want (true, nil)", added, err)
+	}
+	if backendB.ApplyCount() != applyCountBefore+1 {
+		t.Fatalf("backendB.ApplyCount() = %d, want %d (immediate apply)", backendB.ApplyCount(), applyCountBefore+1)
+	}
+	if _, ok := backendB.PeerByKey(keyC); ok {
+		t.Fatal("revoked peer C still present in backendB after MergeRevocationCert")
+	}
+	peerAAfter, ok := backendB.PeerByKey(keyA)
+	if !ok || peerAAfter.PresharedKey != pskA {
+		t.Fatalf("unrevoked peer A on B after C revocation = (%+v, %v), want intact pskA", peerAAfter, ok)
+	}
+	stB := syncerB.Status()
+	if stB.Epoch != epochE || stB.PeerCount != 1 || stB.PSKPeerCount != 1 {
+		t.Fatalf("partitioned B Status() after out-of-band revocation = (epoch=%d peers=%d pskPeers=%d), want (%d, 1, 1)",
+			stB.Epoch, stB.PeerCount, stB.PSKPeerCount, epochE)
+	}
+	if err := syncerB.SetPeerPSK(keyC, pskC); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Fatalf("syncerB.SetPeerPSK(revoked C) error = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+
+	// Step 5: Capture lagging node's KeyTable at epoch E+1 (2 peers: A and B),
+	// enroll 20 more peers on coord, build Merkle tree + SignedMerkleRoot, and
+	// reconcile via merkle.ReconcileAntiEntropy fetching only the 20 new leaves.
+	laggingKT, err := verifier.VerifySignedKeyTable(sqlStore.Latest(), nowFn(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(lagging) error = %v", err)
+	}
+	if len(laggingKT.Peers) != 2 {
+		t.Fatalf("len(laggingKT.Peers) = %d, want 2", len(laggingKT.Peers))
+	}
+
+	const newPeerCount = 20
+	for i := 0; i < newPeerCount; i++ {
+		nodeID := uint64(101 + i)
+		pub := testWGKey(byte(0x40 + i))
+		mgmtIP := keytable.IPv4(10, 253, 71, byte(1+i))
+		underlay := []*rcnpb.UnderlayEndpoint{{Host: fmt.Sprintf("203.0.113.%d", 1+i), Port: 51820}}
+		if _, err := sqlStore.EnrollNode(nodeID, pub, mgmtIP, underlay, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(%d) error = %v", nodeID, err)
+		}
+	}
+
+	coordKT, err := verifier.VerifySignedKeyTable(sqlStore.Latest(), nowFn(), laggingKT.Epoch)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(coord after 20 enrollments) error = %v", err)
+	}
+	if len(coordKT.Peers) != 2+newPeerCount {
+		t.Fatalf("len(coordKT.Peers) = %d, want %d", len(coordKT.Peers), 2+newPeerCount)
+	}
+
+	coordTree, err := merkle.BuildFromKeyTable(coordKT)
+	if err != nil {
+		t.Fatalf("merkle.BuildFromKeyTable(coordKT) error = %v", err)
+	}
+	signedRoot, err := merkle.SignMerkleRoot(signer, coordTree, coordKT.IssuedAtUnix, coordKT.ExpiresAtUnix)
+	if err != nil {
+		t.Fatalf("merkle.SignMerkleRoot() error = %v", err)
+	}
+
+	peersByID := make(map[uint64]*rcnpb.PeerRecord, len(coordKT.Peers))
+	remotePeerIDs := make([]uint64, 0, len(coordKT.Peers))
+	for _, p := range coordKT.Peers {
+		peersByID[p.NodeId] = p
+		remotePeerIDs = append(remotePeerIDs, p.NodeId)
+	}
+
+	fetchedIDs := make(map[uint64]bool, newPeerCount)
+	fetchPeer := func(nodeID uint64) (*rcnpb.PeerRecord, *merkle.Proof, error) {
+		peer, ok := peersByID[nodeID]
+		if !ok {
+			return nil, nil, merkle.ErrPeerNotFound
+		}
+		proof, err := coordTree.InclusionProof(nodeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		fetchedIDs[nodeID] = true
+		return peer, proof, nil
+	}
+
+	ihave := &merkle.IHaveMsg{
+		Root:            *signedRoot,
+		RevocationCount: len(sqlStore.RevocationCerts()),
+	}
+	reconciledKT, fetchedCount, err := merkle.ReconcileAntiEntropy(verifier, laggingKT, ihave, fetchPeer, remotePeerIDs, nowFn())
+	if err != nil {
+		t.Fatalf("merkle.ReconcileAntiEntropy() error = %v", err)
+	}
+	if fetchedCount != newPeerCount {
+		t.Fatalf("ReconcileAntiEntropy() fetchedCount = %d, want %d (only newly enrolled peers)", fetchedCount, newPeerCount)
+	}
+	if fetchedIDs[1] || fetchedIDs[2] {
+		t.Errorf("ReconcileAntiEntropy() unexpectedly refetched unchanged peers A/B: fetchedIDs=%v", fetchedIDs)
+	}
+
+	if err := keytable.ValidateKeyTable(reconciledKT); err != nil {
+		t.Fatalf("ValidateKeyTable(reconciledKT) error = %v", err)
+	}
+	reconciledTree, err := merkle.BuildFromKeyTable(reconciledKT)
+	if err != nil {
+		t.Fatalf("merkle.BuildFromKeyTable(reconciledKT) error = %v", err)
+	}
+	if reconciledTree.Root() != coordTree.Root() {
+		t.Fatalf("reconciled Merkle root = %x, want %x", reconciledTree.Root(), coordTree.Root())
+	}
+	if reconciledKT.Epoch != coordKT.Epoch || len(reconciledKT.Peers) != len(coordKT.Peers) {
+		t.Fatalf("reconciledKT = (epoch=%d peers=%d), want (epoch=%d peers=%d)",
+			reconciledKT.Epoch, len(reconciledKT.Peers), coordKT.Epoch, len(coordKT.Peers))
 	}
 }

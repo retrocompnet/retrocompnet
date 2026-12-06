@@ -1048,3 +1048,90 @@ func TestReaperBoundedConcurrencyAndJitter(t *testing.T) {
 		t.Errorf("peak concurrent scrapes = %d, want in [2, %d]", gotPeak, maxConcurrency)
 	}
 }
+
+func TestReaperMergeLivenessNoFalseNeglect(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	st, _ := newTestStore(t, clock, 60*24*time.Hour)
+
+	key1 := makeWGKey(901)
+	if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 12, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	var observerACanReach atomic.Bool
+	observerACanReach.Store(true)
+
+	// Observer A sees node 1 at day 0, then becomes partitioned from node 1.
+	reaperA, err := reaper.New(reaper.Config{
+		Store:      st,
+		NeglectTTL: 30 * 24 * time.Hour,
+		Now:        clock.Now,
+		Scrape: func(_ context.Context, _ *rcnpb.PeerRecord) (*reaper.EndpointMetrics, error) {
+			if !observerACanReach.Load() {
+				return nil, errors.New("observer A partitioned from peer")
+			}
+			return &reaper.EndpointMetrics{Up: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("reaper.New(A) error: %v", err)
+	}
+
+	// Observer B remains connected to node 1 throughout.
+	reaperB, err := reaper.New(reaper.Config{
+		Store:      st,
+		NeglectTTL: 30 * 24 * time.Hour,
+		Now:        clock.Now,
+		Scrape: func(_ context.Context, _ *rcnpb.PeerRecord) (*reaper.EndpointMetrics, error) {
+			return &reaper.EndpointMetrics{Up: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("reaper.New(B) error: %v", err)
+	}
+
+	// Day 0: both observers see node 1 alive.
+	if _, err := reaperA.SweepOnce(t.Context()); err != nil {
+		t.Fatalf("reaperA initial SweepOnce() error: %v", err)
+	}
+	if _, err := reaperB.SweepOnce(t.Context()); err != nil {
+		t.Fatalf("reaperB initial SweepOnce() error: %v", err)
+	}
+
+	// Partition observer A from node 1; advance 29 days and let observer B scrape.
+	observerACanReach.Store(false)
+	clock.Advance(29 * 24 * time.Hour)
+	if res, err := reaperB.SweepOnce(t.Context()); err != nil || res.PeersAlive != 1 {
+		t.Fatalf("reaperB day-29 SweepOnce() = (%+v, %v), want 1 alive", res, err)
+	}
+
+	// Merge observer B's LivenessMaxReg into partitioned observer A.
+	reaperA.MergeLiveness(reaperB.Liveness())
+
+	// Advance past observer A's original 30-day window (day 31 total, only 2 days
+	// since observer B's merged liveness observation).
+	clock.Advance(2 * 24 * time.Hour)
+	res, err := reaperA.SweepOnce(t.Context())
+	if err != nil {
+		t.Fatalf("reaperA day-31 SweepOnce() error: %v", err)
+	}
+	if len(res.NeglectRevoked) != 0 {
+		t.Fatalf("reaperA falsely revoked peers %v after merging HA liveness", res.NeglectRevoked)
+	}
+	if _, _, revoked := st.IsRevoked(key1); revoked {
+		t.Fatal("node 1 was falsely revoked despite merged HA liveness")
+	}
+
+	// If BOTH observers stop seeing node 1 for > 30 days past day 29 (day 60),
+	// neglect revocation still proceeds as expected.
+	clock.Advance(29*24*time.Hour + time.Second)
+	res, err = reaperA.SweepOnce(t.Context())
+	if err != nil {
+		t.Fatalf("reaperA day-60 SweepOnce() error: %v", err)
+	}
+	if !slices.Equal(res.NeglectRevoked, []uint64{1}) {
+		t.Fatalf("reaperA day-60 NeglectRevoked = %v, want [1]", res.NeglectRevoked)
+	}
+}

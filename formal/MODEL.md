@@ -11,7 +11,10 @@ All symbol names, state records, operational transitions, and theorem identifier
 | `RCN.AllocationTTL` | `formal/AllocationTTL.v` | Dynamic client IP exponential TTL state machine and reclamation bounds |
 | `RCN.DistributedNetwork` | `formal/DistributedNetwork.v` | Asynchronous distributed state space (discrete clock + full snapshots + signed incremental deltas `DeltaMsg`/`net_deltas` + direct P2P + blind relay + Option A ML-KEM commitment binding) and 26-rule small-step operational semantics |
 | `RCN.Proofs` | `formal/Proofs.v` | Global inductive invariant (`SysInv commit_fn`) and 20 distributed safety, security, Option A ML-KEM binding, lease-bounded revocation, incremental delta sync, and connectivity theorems |
-| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 41 exported theorems |
+| `RCN.CRDT` | `formal/CRDT.v` | State-based join-semilattice CRDTs: `RevocationGSet` (immediate out-of-band cutoff), `LocatorLWWMap` (STUN/NAT underlay churn orthogonality), and `LivenessMaxReg` (no false neglect revocations) |
+| `RCN.MerkleGossip` | `formal/MerkleGossip.v` | Binary Merkle trees over `PeerRecord` leaves and anti-entropy `IHAVE`/`IWANT` reconciliation soundness under explicit `HashInjective` (zero axioms) |
+| `RCN.RaftCoord` | `formal/RaftCoord.v` | Multi-node Raft consensus for split `coord` clusters: constructive pigeonhole `quorum_intersection`, Election Safety, small-step Log Matching, committed entry uniqueness, and linearizable `KeyTable` State Machine Safety |
+| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 62 exported theorems across all 9 modules |
 
 ---
 
@@ -322,9 +325,9 @@ The core verification result is `SysInv_reachable : forall commit_fn st, Reachab
 
 ---
 
-### 5.2 Complete Catalog of All 41 Verified Theorems
+### 5.2 Complete Catalog of All 62 Verified Theorems
 
-All **41 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
+All **62 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
 
 #### A. Addressing & CIDR Partition (`Types.v` — 7 Theorems)
 
@@ -387,6 +390,42 @@ All **41 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 40 | `delta_sync_preserves_authenticity_and_wf` | **Signed Incremental Delta Safety:** Applying any accepted `Step_NodeSyncDelta` yields a reachable state whose node local table (`apply_delta nd_local_table dm_delta`) lies in `srv_history`, satisfies `WF_KeyTable commit_fn`, and strictly increases `nd_max_epoch`. Every signed delta in `net_deltas` binds to an authentic well-formed target in `srv_history`, and unsigned/forged deltas injected via `Step_AdversaryForgeDelta` can never install an unauthenticated table onto any node. |
 | 41 | `delta_sync_enforces_revocation` | **Delta-Synced Revocation Enforcement:** Whenever a node advances via `Step_NodeSyncDelta` to `kd_new_epoch >= e_rev`, any revoked key `(pk, e_rev, t_rev)` is absent from `apply_delta nd_local_table d` (`lookup_by_key ... pk = None`), remains absent across all subsequent reachable states, and can never deliver packets to or receive packets routed from the synced node. |
 
+#### E. Control-Plane CRDTs (`CRDT.v` — 13 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 42 | `gset_merge_comm` | `gset_merge` is commutative modulo `gset_eq` (join-semilattice law 1 for `RevocationGSet`). |
+| 43 | `gset_merge_assoc` | `gset_merge` is associative modulo `gset_eq` (join-semilattice law 2 for `RevocationGSet`). |
+| 44 | `gset_merge_idem` | `gset_merge` is idempotent modulo `gset_eq` (join-semilattice law 3 for `RevocationGSet`). |
+| 45 | `gset_revocation_monotone` | Revocations are strictly inflationary: once `gset_revoked s1 pk`, merging any `s2` preserves `gset_revoked (gset_merge s1 s2) pk`. |
+| 46 | `gset_immediate_cutoff_despite_stale_epoch` | Receiving a signed `RevCert` for `pk` at epoch `e_rev` immediately denies `packet_allowed_with_gset kt rev_set pk ip` **even while `kt.(kt_epoch) < e_rev`**, closing the stale-epoch revocation window out-of-band. |
+| 47 | `lww_merge_comm` | Pointwise commutativity of `lww_merge` via deterministic total lexicographic order `(loc_seq, loc_underlay, loc_relay)`. |
+| 48 | `lww_merge_assoc` | Pointwise associativity of `lww_merge` across arbitrary replica merge orders. |
+| 49 | `lww_merge_idem` | Pointwise idempotence of `lww_merge`. |
+| 50 | `lww_orthogonal_to_keytable` | Updating `NodeControlState` via `ncs_merge_locators` leaves `WF_KeyTable commit_fn`, `lookup_by_ip`, `lookup_by_key`, and `ncs_revoked` completely invariant (STUN/NAT churn can never violate cryptokey-routing invariants). |
+| 51 | `maxreg_merge_comm` | Pointwise commutativity of `maxreg_merge` (`Nat.max`). |
+| 52 | `maxreg_merge_assoc` | Pointwise associativity of `maxreg_merge`. |
+| 53 | `maxreg_merge_idem` | Pointwise idempotence of `maxreg_merge`. |
+| 54 | `maxreg_no_false_neglect` | If any observer saw node `n` alive within `neglect_ttl` (`r1 n + neglect_ttl >= now`), merging any other observer `r2` preserves `maxreg_merge r1 r2 n + neglect_ttl >= now` (eliminating false neglect revocations). |
+
+#### F. Signed Binary Merkle Trees & Anti-Entropy Gossip (`MerkleGossip.v` — 3 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 55 | `merkle_root_determines_tree` | Under explicit `HashInjective h_leaf h_node` (a `Prop`, zero axioms), equal Merkle roots imply structurally identical `MerkleTree`s (`t1 = t2`). |
+| 56 | `merkle_anti_entropy_soundness` | If a peer reconstructs `t_peer` via `IHAVE`/`IWANT` whose root matches `coord`'s signed root `merkle_root h_leaf h_node t_srv`, then `merkle_leaves t_peer = merkle_leaves t_srv`, `WF_KeyTable commit_fn` is preserved, and `lookup_by_key` / `lookup_by_ip` agree on all inputs. |
+| 57 | `merkle_subtree_reconcile_sound` | When a peer's local left (or right) subtree digest already matches `coord`'s corresponding subtree digest, fetching only the differing sibling subtree via `IWANT` reconstructs the exact server tree and leaf list. |
+
+#### G. Multi-Node Raft Consensus for Split `coord` Coordinators (`RaftCoord.v` — 5 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 58 | `quorum_intersection` | **Constructive Pigeonhole Quorum Intersection:** For any `NoDup members` and any two majorities `Quorum members q1`, `Quorum members q2`, there exists a coordinator `v` in both `q1` and `q2`. |
+| 59 | `raft_election_safety` | Under `SingleVotePerTerm votes`, at most one leader can obtain a `ValidLeaderGrant` quorum in any term `t` (`l1 = l2`). |
+| 60 | `raft_log_matching_prefix` | Across every reachable state `RaftSteps (raft_init members) st` of the small-step Raft cluster, `SingleLeaderPerTerm st.(rs_leaders)` holds and `LogMatchingProperty st.(rs_logs)` holds: any two coordinator logs sharing an entry at `(idx, term)` agree on every index `j <= idx`. |
+| 61 | `raft_committed_entry_unique` | By `quorum_intersection`, any two `CommittedEntry` witnesses at the same log index `idx` must hold the exact same `LogEntry` (`e1 = e2`). |
+| 62 | `raft_state_machine_safety` | Given any well-formed state transition `ApplyCmdWF commit_fn apply_cmd` starting from epoch `0`, replaying every committed prefix `k <= S idx` across any two coordinator replicas yields identical prefixes, identical linearizable `KeyTable` states, `WF_KeyTable commit_fn`, and `kt_epoch = length committed_prefix = k`. |
+
 ---
 
 ## 6. Model Boundaries & Real-World Engineering Implications
@@ -439,6 +478,17 @@ Transmitting full `KeyTable` snapshots on every churn event scales poorly as mes
 2. **Endpoint Verification (`Step_NodeSyncDelta`):** An Endpoint accepts a delta only if `dm_signed = true`, `kd_base_epoch = nd_max_epoch`, `nd_max_epoch < kd_new_epoch`, `sys_time <= kd_expires_at`, and `apply_delta nd_local_table dm_delta = dm_target`. On any mismatch (e.g., missed intermediate delta or corrupted base state), the Endpoint rejects the delta and falls back to a full signed `KeyTable` sync (`Step_NodeSync`).
 3. **Verified Guarantees:** `delta_sync_preserves_authenticity_and_wf` proves that accepted deltas preserve authenticity (`srv_history`), well-formedness (`WF_KeyTable commit_fn`), strict epoch progress, and immunity to `Step_AdversaryForgeDelta`; `delta_sync_enforces_revocation` proves that delta-synced revocations take immediate and permanent effect across all future reachable states.
 
+### 6.6 Decentralized Control-Plane Extensions (`CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`)
+Scaling RCN beyond a single coordination node and closing stale-epoch windows motivates three orthogonal verified building blocks:
+1. **Control-Plane CRDTs (`CRDT.v`):**
+   - `RevocationGSet` lets endpoints gossip signed revocation certificates out-of-band so compromised keys are cut off immediately (`gset_immediate_cutoff_despite_stale_epoch`) even before full `KeyTable` epoch sync completes.
+   - `LocatorLWWMap` separates high-churn STUN/NAT underlay endpoints from signed `KeyTable` epochs via a deterministic total join `(loc_seq, loc_underlay, loc_relay)`, proved strictly orthogonal to `WF_KeyTable` and cryptokey routing (`lww_orthogonal_to_keytable`).
+   - `LivenessMaxReg` aggregates multi-observer reaper heartbeats via `Nat.max`, guaranteeing that merging stale observers never triggers false neglect revocations (`maxreg_no_false_neglect`).
+2. **Signed Binary Merkle Anti-Entropy (`MerkleGossip.v`):**
+   - Coordinators publish a signed Merkle root over `PeerRecord` leaves; peers reconcile only differing subtrees via `IHAVE`/`IWANT`. Under explicit `HashInjective h_leaf h_node` (zero axioms), matching the signed root guarantees exact leaf equality, `WF_KeyTable` preservation, and identical cryptokey routing (`merkle_root_determines_tree`, `merkle_anti_entropy_soundness`, `merkle_subtree_reconcile_sound`).
+3. **Multi-Node Raft Coordinator Consensus (`RaftCoord.v`):**
+   - Split `coord` clusters achieve high availability without split-brain key tables: constructive `quorum_intersection` implies `raft_election_safety` (at most one leader per term), which in turn drives `raft_log_matching_prefix`, `raft_committed_entry_unique`, and `raft_state_machine_safety` (every coordinator replica replays the exact same linearizable `WF_KeyTable` sequence with `kt_epoch = length committed_prefix`).
+
 ---
 
 ## 7. Building & Verifying the Formalization
@@ -451,9 +501,9 @@ make verify
 ```
 
 `make verify` runs three stages:
-1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, and `Verify.v`.
-2. `make check` — Runs the standalone `rocq check` kernel verifier across all six `.vo` object files.
-3. Re-runs `Verify.v` and prints `Closed under the global context` for all **41 theorems**, confirming zero axioms and zero admitted proofs.
+1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, `CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`, and `Verify.v`.
+2. `make check` — Runs the standalone `rocq check` kernel verifier across all nine `.vo` object files.
+3. Re-runs `Verify.v` and prints `Closed under the global context` for all **62 theorems**, confirming zero axioms and zero admitted proofs.
 
 To clean compiled artifacts:
 

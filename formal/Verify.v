@@ -1,4 +1,4 @@
-From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs.
+From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs CRDT MerkleGossip RaftCoord.
 
 (** * Axiom & Assumption Verification Audit for All Main RCN Theorems *)
 
@@ -50,3 +50,30 @@ Print Assumptions mlkem_registration_preserves_commitment.
 Print Assumptions mlkem_keys_globally_unique.
 Print Assumptions delta_sync_preserves_authenticity_and_wf.
 Print Assumptions delta_sync_enforces_revocation.
+
+(** ** CRDT.v *)
+Print Assumptions gset_merge_comm.
+Print Assumptions gset_merge_assoc.
+Print Assumptions gset_merge_idem.
+Print Assumptions gset_revocation_monotone.
+Print Assumptions gset_immediate_cutoff_despite_stale_epoch.
+Print Assumptions lww_merge_comm.
+Print Assumptions lww_merge_assoc.
+Print Assumptions lww_merge_idem.
+Print Assumptions lww_orthogonal_to_keytable.
+Print Assumptions maxreg_merge_comm.
+Print Assumptions maxreg_merge_assoc.
+Print Assumptions maxreg_merge_idem.
+Print Assumptions maxreg_no_false_neglect.
+
+(** ** MerkleGossip.v *)
+Print Assumptions merkle_root_determines_tree.
+Print Assumptions merkle_anti_entropy_soundness.
+Print Assumptions merkle_subtree_reconcile_sound.
+
+(** ** RaftCoord.v *)
+Print Assumptions quorum_intersection.
+Print Assumptions raft_election_safety.
+Print Assumptions raft_log_matching_prefix.
+Print Assumptions raft_committed_entry_unique.
+Print Assumptions raft_state_machine_safety.

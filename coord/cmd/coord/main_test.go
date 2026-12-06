@@ -15,6 +15,7 @@ import (
 
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/dnsync"
+	"retrocomp.network/coord/raft"
 	"retrocomp.network/coord/reaper"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
@@ -168,6 +169,56 @@ func TestValidateConfig(t *testing.T) {
 			name: "negative_reaper_concurrency",
 			mutate: func(c *config) {
 				c.reaperConcurrency = -1
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid_raft_cluster_flags",
+			mutate: func(c *config) {
+				c.raftID = 2
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444,2=https://c2:9444,3=https://c3:9444"
+				c.raftWALPath = "/tmp/raft-wal.db"
+			},
+		},
+		{
+			name: "raft_listen_without_raft_id",
+			mutate: func(c *config) {
+				c.raftListen = ":9444"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_id_missing_listen",
+			mutate: func(c *config) {
+				c.raftID = 1
+				c.raftPeers = "1=https://c1:9444"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_id_missing_peers",
+			mutate: func(c *config) {
+				c.raftID = 1
+				c.raftListen = ":9444"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_peers_missing_self_id",
+			mutate: func(c *config) {
+				c.raftID = 3
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444,2=https://c2:9444"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_peers_malformed_url",
+			mutate: func(c *config) {
+				c.raftID = 1
+				c.raftListen = ":9444"
+				c.raftPeers = "1=ftp://c1:9444"
 			},
 			wantErr: true,
 		},
@@ -524,6 +575,93 @@ func TestRunWithReaperEnabledAndGracefulShutdown(t *testing.T) {
 			t.Fatalf("timed out waiting for reaper sweeps >= 2, got %d", r.Stats().Sweeps)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithRaftEnabledAndGracefulShutdown(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	storeReady := make(chan store.Store, 1)
+	raftAddrReady := make(chan string, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := config{
+		listenAddr:     "127.0.0.1:0",
+		stunListenAddr: "",
+		dbPath:         filepath.Join(dir, "coord.db"),
+		leaseTTL:       time.Hour,
+		keyID:          "coord-raft-test",
+		maxIPsPerNode:  server.DefaultMaxAllocationsPerNode,
+		authMode:       authModeWGIP,
+		raftID:         1,
+		raftListen:     "127.0.0.1:0",
+		raftPeers:      "1=http://127.0.0.1:19444",
+		raftWALPath:    filepath.Join(dir, "raft-wal.db"),
+		storeReady:     storeReady,
+		raftAddrReady:  raftAddrReady,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var st store.Store
+	select {
+	case st = <-storeReady:
+	case err := <-errCh:
+		t.Fatalf("run() exited before store ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for store startup")
+	}
+
+	select {
+	case addr := <-raftAddrReady:
+		if addr == "" {
+			t.Fatal("raftAddrReady returned empty listen address")
+		}
+	case err := <-errCh:
+		t.Fatalf("run() exited before raft ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for raft HTTP listener startup")
+	}
+
+	rs, ok := st.(*raft.RaftStore)
+	if !ok {
+		t.Fatalf("store type = %T, want *raft.RaftStore", st)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for rs.Node().Status().Role != raft.RoleLeader {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("single-node RaftStore did not become leader within 5s, status = %+v", rs.Node().Status())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	var wgKey [keytable.WGKeySize]byte
+	wgKey[0] = 0x55
+	if _, err := st.EnrollNode(7, wgKey, keytable.IPv4(10, 253, 5, 7), nil, "us-east"); err != nil {
+		t.Fatalf("st.EnrollNode(7) through RaftStore error = %v", err)
+	}
+	peers, err := st.ListPeers()
+	if err != nil || len(peers) != 1 || peers[0].NodeId != 7 {
+		t.Fatalf("st.ListPeers() = (%+v, %v), want [node 7]", peers, err)
 	}
 
 	cancel()

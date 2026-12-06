@@ -16,6 +16,7 @@ import (
 
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -157,7 +158,7 @@ type Reaper struct {
 	logger         *slog.Logger
 
 	sweepMu  sync.Mutex
-	lastSeen map[uint64]time.Time
+	liveness *crdt.LivenessMaxReg
 
 	sweeps                 atomic.Uint64
 	neglectRevocations     atomic.Uint64
@@ -217,7 +218,7 @@ func New(cfg Config) (*Reaper, error) {
 		scrapeJitter:   cfg.ScrapeJitter,
 		now:            nowFn,
 		logger:         logger,
-		lastSeen:       make(map[uint64]time.Time),
+		liveness:       crdt.NewLivenessMaxReg(),
 	}, nil
 }
 
@@ -246,23 +247,19 @@ func (r *Reaper) SweepOnce(ctx context.Context) (SweepResult, error) {
 		return SweepResult{}, fmt.Errorf("reaper: list peers: %w", err)
 	}
 
-	activeIDs := make(map[uint64]struct{}, len(peers))
+	activeIDs := make(map[uint64]bool, len(peers))
 	validPeers := make([]*rcnpb.PeerRecord, 0, len(peers))
 	for _, peer := range peers {
 		if peer == nil {
 			continue
 		}
 		validPeers = append(validPeers, peer)
-		activeIDs[peer.NodeId] = struct{}{}
-		if _, seen := r.lastSeen[peer.NodeId]; !seen {
-			r.lastSeen[peer.NodeId] = now
+		activeIDs[peer.NodeId] = true
+		if _, seen := r.liveness.LastSeen(peer.NodeId); !seen {
+			r.liveness.Observe(peer.NodeId, now)
 		}
 	}
-	for nodeID := range r.lastSeen {
-		if _, ok := activeIDs[nodeID]; !ok {
-			delete(r.lastSeen, nodeID)
-		}
-	}
+	r.liveness.PruneExcept(activeIDs)
 
 	type scrapeOutcome struct {
 		peer    *rcnpb.PeerRecord
@@ -329,27 +326,33 @@ func (r *Reaper) SweepOnce(ctx context.Context) (SweepResult, error) {
 		peer := out.peer
 		res.PeersScraped++
 		if out.err == nil && out.metrics != nil && out.metrics.Up {
-			r.lastSeen[peer.NodeId] = now
+			r.liveness.Observe(peer.NodeId, now)
 			res.PeersAlive++
 
-			if evalErr := r.evaluatePeerAllocations(peer.NodeId, now, out.metrics, &res); evalErr != nil {
+			if evalErr := r.evaluatePeerAllocations(peer.NodeId, now, out.metrics, activeIDs, &res); evalErr != nil {
 				errs = append(errs, evalErr)
 			}
 			continue
 		}
 
-		last := r.lastSeen[peer.NodeId]
+		last, ok := r.liveness.LastSeen(peer.NodeId)
+		if !ok {
+			r.liveness.Observe(peer.NodeId, now)
+			continue
+		}
 		elapsed := now.Sub(last)
 		if elapsed > r.neglectTTL {
 			if _, revErr := r.store.RevokeNode(peer.NodeId); revErr != nil {
 				if errors.Is(revErr, store.ErrNodeNotFound) {
-					delete(r.lastSeen, peer.NodeId)
+					delete(activeIDs, peer.NodeId)
+					r.liveness.PruneExcept(activeIDs)
 					continue
 				}
 				errs = append(errs, fmt.Errorf("reaper: revoke neglected node %d: %w", peer.NodeId, revErr))
 				continue
 			}
-			delete(r.lastSeen, peer.NodeId)
+			delete(activeIDs, peer.NodeId)
+			r.liveness.PruneExcept(activeIDs)
 			res.NeglectRevoked = append(res.NeglectRevoked, peer.NodeId)
 			r.neglectRevocations.Add(1)
 			r.logger.Info("revoked neglected peer",
@@ -375,11 +378,12 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (r *Reaper) evaluatePeerAllocations(nodeID uint64, now time.Time, metrics *EndpointMetrics, res *SweepResult) error {
+func (r *Reaper) evaluatePeerAllocations(nodeID uint64, now time.Time, metrics *EndpointMetrics, activeIDs map[uint64]bool, res *SweepResult) error {
 	allocs, err := r.store.ListAllocations(nodeID)
 	if err != nil {
 		if errors.Is(err, store.ErrNodeNotFound) {
-			delete(r.lastSeen, nodeID)
+			delete(activeIDs, nodeID)
+			r.liveness.PruneExcept(activeIDs)
 			return nil
 		}
 		return fmt.Errorf("reaper: list allocations for node %d: %w", nodeID, err)
@@ -467,6 +471,18 @@ func (r *Reaper) runLoggedSweep(ctx context.Context) {
 		"allocations_demoted", res.AllocationsDemoted,
 		"allocations_deallocated", len(res.AllocationsDeallocated),
 	)
+}
+
+// Liveness returns the Reaper's concurrency-safe LivenessMaxReg CRDT.
+func (r *Reaper) Liveness() *crdt.LivenessMaxReg {
+	return r.liveness
+}
+
+// MergeLiveness merges liveness observations from another HA Reaper observer
+// using pointwise max-register semantics so a partitioned observer never
+// falsely revokes a peer seen alive by another observer.
+func (r *Reaper) MergeLiveness(other *crdt.LivenessMaxReg) {
+	r.liveness.Merge(other)
 }
 
 // Stats returns a snapshot of the Reaper's cumulative activity counters.

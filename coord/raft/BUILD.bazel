@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "raft",
+    srcs = [
+        "httptransport.go",
+        "memtransport.go",
+        "raft.go",
+        "raftstore.go",
+        "sqlite_wal.go",
+        "types.go",
+    ],
+    importpath = "retrocomp.network/coord/raft",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/crdt",
+        "@org_modernc_sqlite//:sqlite",
+    ],
+)
+
+go_test(
+    name = "raft_test",
+    srcs = [
+        "httptransport_test.go",
+        "raft_test.go",
+        "raftstore_test.go",
+        "sqlite_wal_test.go",
+    ],
+    embed = [":raft"],
+    deps = [
+        "//coord/auth",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/crdt",
+        "//pkg/keytable",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

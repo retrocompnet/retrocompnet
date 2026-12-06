@@ -1,0 +1,25 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "crdt",
+    srcs = [
+        "liveness_maxreg.go",
+        "locator_lww.go",
+        "revocation_gset.go",
+    ],
+    importpath = "retrocomp.network/pkg/crdt",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "crdt_test",
+    srcs = ["crdt_test.go"],
+    deps = [
+        ":crdt",
+        "//librcn-api:go",
+        "//pkg/keytable",
+    ],
+)
