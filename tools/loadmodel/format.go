@@ -50,7 +50,7 @@ func FormatMarkdownReport(sizes WireSizes, timings CryptoTimings, baseline, opti
 		sizes.ReaperMetricsBytes, sizes.ReaperMetricsBytes)
 
 	_, _ = fmt.Fprintf(&b, "## 2. Measured `SignedKeyTable` Scaling & Gzip Compression\n\n")
-	_, _ = fmt.Fprintf(&b, "| Peers ($N$) | Full Proto (B) | Full Gzip (B) | Full Ratio | Compact Proto (B) | Compact Gzip (B) | Compact Ratio | Full vs. 4 MiB gRPC Limit |\n")
+	_, _ = fmt.Fprintf(&b, "| Peers (N) | Full Proto (B) | Full Gzip (B) | Full Ratio | Compact Proto (B) | Compact Gzip (B) | Compact Ratio | Full vs. 4 MiB gRPC Limit |\n")
 	_, _ = fmt.Fprintf(&b, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n")
 	for _, s := range sizes.KeyTableSamples {
 		fullRatio := float64(s.FullBytes) / float64(max(s.FullGzipBytes, 1))
@@ -115,7 +115,7 @@ func writeTimingRow(b *strings.Builder, label string, d time.Duration) {
 
 func writeCoordTable(b *strings.Builder, title string, reports []ScenarioReport) {
 	_, _ = fmt.Fprintf(b, "### %s\n\n", title)
-	_, _ = fmt.Fprintf(b, "| $N$ | Snapshot | Broadcast | >4 MiB? | Signs/s | Egress (Mbps) | Ingress (Mbps) | Total PPS | 10%% Storm (GB / Mbps over 60s) | Monthly Egress (TB) |\n")
+	_, _ = fmt.Fprintf(b, "| N | Snapshot | Broadcast | >4 MiB? | Signs/s | Egress (Mbps) | Ingress (Mbps) | Total PPS | 10%% Storm (GB / Mbps over 60s) | Monthly Egress (TB) |\n")
 	_, _ = fmt.Fprintf(b, "| ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, r := range reports {
 		c := r.Coord
@@ -141,7 +141,7 @@ func writeCoordTable(b *strings.Builder, title string, reports []ScenarioReport)
 
 func writeEndpointTable(b *strings.Builder, title string, reports []ScenarioReport) {
 	_, _ = fmt.Fprintf(b, "### %s\n\n", title)
-	_, _ = fmt.Fprintf(b, "| $N$ | Ctrl In (KB/s) | PQ Bidir (KB/s) | PQ hs/s | WG Idle (KB/s) | Active Data (KB/s) | Total PPS | `wg syncconf`/s | Est. RAM (MiB) | Pi Verdict |\n")
+	_, _ = fmt.Fprintf(b, "| N | Ctrl In (KB/s) | PQ Bidir (KB/s) | PQ hs/s | WG Idle (KB/s) | Active Data (KB/s) | Total PPS | `wg syncconf`/s | Est. RAM (MiB) | Pi Verdict |\n")
 	_, _ = fmt.Fprintf(b, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n")
 	for _, r := range reports {
 		e := r.Endpoint
@@ -163,7 +163,7 @@ func writeEndpointTable(b *strings.Builder, title string, reports []ScenarioRepo
 
 func writeRelayTable(b *strings.Builder, title string, reports []ScenarioReport) {
 	_, _ = fmt.Fprintf(b, "### %s\n\n", title)
-	_, _ = fmt.Fprintf(b, "| $N$ | Conservative Egress ($1-(1-f)^2$, Mbps / pps) | Sym-to-Sym Egress ($f^2$, Mbps / pps) | Mesh Direct P2P Data (Mbps) | Central Control+Relay (Mbps) | P2P Data Offload |\n")
+	_, _ = fmt.Fprintf(b, "| N | Conservative Egress (`1-(1-f)^2`, Mbps / pps) | Sym-to-Sym Egress (`f^2`, Mbps / pps) | Mesh Direct P2P Data (Mbps) | Central Control+Relay (Mbps) | P2P Data Offload |\n")
 	_, _ = fmt.Fprintf(b, "| ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, r := range reports {
 		cons := r.Relay.Conservative

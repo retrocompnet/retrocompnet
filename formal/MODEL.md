@@ -26,7 +26,7 @@ RCN is a **distributed public-key overlay network** separated cleanly into two p
 
 1. **Control Plane (Central Coordination & Key-Distribution Server):**
    - Acts as the sole authority for subscriber enrollment, WireGuard public-key registration, key rotation, revocation, RFC1918 overlay IP allocation, and peer underlay endpoint (`IP:port`) discovery.
-   - Publishes **cryptographically signed, monotonically versioned, time-leased key tables** $T = (e, t_{\text{issued}}, t_{\text{expires}}, R)$ and **signed incremental deltas** (`KeyTableDelta` bound to their authoritative target table via `full_table_sha384`) onto an untrusted, asynchronous control network, where every freshly minted table carries a fixed lease duration `LEASE_TTL := 24` and fails closed once `sys_time > kt_expires_at`.
+   - Publishes **cryptographically signed, monotonically versioned, time-leased key tables** `T = (e, t_issued, t_expires, R)` and **signed incremental deltas** (`KeyTableDelta` bound to their authoritative target table via `full_table_sha384`) onto an untrusted, asynchronous control network, where every freshly minted table carries a fixed lease duration `LEASE_TTL := 24` and fails closed once `sys_time > kt_expires_at`.
    - **Never forwards or terminates subscriber data-plane packets.**
 
 2. **Data Plane (Direct Peer-to-Peer WireGuard Endpoint Mesh + Untrusted Blind Relay Fallback):**
@@ -41,20 +41,22 @@ RCN is a **distributed public-key overlay network** separated cleanly into two p
 
 ### 2.1 Core Domains & Overlay IPv4 Addressing (`Types.v`)
 
-The formalization models six discrete identifier domains as natural numbers ($\mathbb{N}$):
+The formalization models six discrete identifier domains as natural numbers (`ℕ`):
 
-| Math | Rocq Type | Meaning |
+| Symbol | Rocq Type | Meaning |
 | :--- | :--- | :--- |
-| $\mathcal{N}$ | `NodeId := nat` | Unique subscriber Endpoint identifier |
-| $\mathcal{K}$ | `PubKey := nat` | WireGuard static public key |
-| $\mathcal{U}$ | `UnderlayAddr := nat` | Public internet underlay transport address (`IP:port`) |
-| $\mathcal{I}$ | `OverlayIP := nat` | 32-bit IPv4 overlay address, encoded via `ipv4 a b c d` |
-| $\mathcal{M}$ | `MLKEMPubKey := nat` | Full 1,568-byte ML-KEM-1024 encapsulation key (Option A) |
-| $\mathcal{H}$ | `MLKEMCommit := nat` | Short cryptographic commitment hash enrolled in person at the NOC (Option A) |
+| `N` | `NodeId := nat` | Unique subscriber Endpoint identifier |
+| `K` | `PubKey := nat` | WireGuard static public key |
+| `U` | `UnderlayAddr := nat` | Public internet underlay transport address (`IP:port`) |
+| `I` | `OverlayIP := nat` | 32-bit IPv4 overlay address, encoded via `ipv4 a b c d` |
+| `M` | `MLKEMPubKey := nat` | Full 1,568-byte ML-KEM-1024 encapsulation key (Option A) |
+| `H` | `MLKEMCommit := nat` | Short cryptographic commitment hash enrolled in person at the NOC (Option A) |
 
-Dotted-quad IPv4 addresses are mapped to $\mathbb{N}$ by:
+Dotted-quad IPv4 addresses are mapped to `ℕ` by:
 
-$$\text{ipv4}(a, b, c, d) = a \cdot 2^{24} + b \cdot 2^{16} + c \cdot 2^8 + d = 16777216 a + 65536 b + 256 c + d$$
+```text
+ipv4(a, b, c, d) = a × 2^24 + b × 2^16 + c × 2^8 + d = 16777216a + 65536b + 256c + d
+```
 
 #### Corrected RFC1918 `10.0.0.0/8` Subnet Partition
 
@@ -62,11 +64,11 @@ The overlay address space is partitioned into three pairwise-disjoint subnets:
 
 | Set | Rocq Predicate | CIDR Block | Address Range | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| $\mathcal{I}_{\text{svc}}$ | `is_service_ip ip` | `10.254.0.0/16` | `[10.254.0.0, 10.255.0.0)` | Central network services (RPC, DNS, metrics) |
-| $\mathcal{I}_{\text{mgmt}}$ | `is_mgmt_ip ip` | `10.253.0.0/16` | `[10.253.0.0, 10.254.0.0)` | Per-Endpoint management IPs (1 per enrolled node) |
-| $\mathcal{I}_{\text{cli}}$ | `is_client_ip ip` | `10.128.0.0/10` | `[10.128.0.0, 10.192.0.0)` | Dynamically allocated retro-client overlay IPs ($4{,}194{,}304$ addresses) |
+| `I_svc` | `is_service_ip ip` | `10.254.0.0/16` | `[10.254.0.0, 10.255.0.0)` | Central network services (RPC, DNS, metrics) |
+| `I_mgmt` | `is_mgmt_ip ip` | `10.253.0.0/16` | `[10.253.0.0, 10.254.0.0)` | Per-Endpoint management IPs (1 per enrolled node) |
+| `I_cli` | `is_client_ip ip` | `10.128.0.0/10` | `[10.128.0.0, 10.192.0.0)` | Dynamically allocated retro-client overlay IPs (4,194,304 addresses) |
 
-Two well-known service endpoints are distinguished in `Types.v` and proved to lie in $\mathcal{I}_{\text{svc}}$:
+Two well-known service endpoints are distinguished in `Types.v` and proved to lie in `I_svc`:
 - `rpc_server_ip := ipv4 10 254 254 254` (`10.254.254.254`)
 - `dns_server_ip := ipv4 10 254 254 253` (`10.254.254.253`)
 
@@ -74,12 +76,14 @@ Two well-known service endpoints are distinguished in `Types.v` and proved to li
 
 The draft `design.pdf` proposes `10.127.0.0/9` (and implicitly the upper `/9`, `10.128.0.0/9`) for client overlay allocations. `Types.v` proves two mathematical defects in that specification:
 
-1. **Prefix Misalignment (`design_pdf_cidr_misaligned`):** A `/9` block has size $2^{23} = 8{,}388{,}608$. Because
-   $$\text{ipv4}(10, 127, 0, 0) = 20 \cdot 8{,}388{,}608 + 127 \cdot 65{,}536,$$
-   we have $\text{ipv4}(10, 127, 0, 0) \bmod 8{,}388{,}608 = 127 \cdot 65{,}536 \neq 0$. Thus `10.127.0.0/9` is not a valid CIDR network boundary (its true `/9` base is `10.0.0.0/9`, which collides with common home/corporate `10.0.0.0/8` LANs).
+1. **Prefix Misalignment (`design_pdf_cidr_misaligned`):** A `/9` block has size `2^23 = 8,388,608`. Because
+   ```text
+   ipv4(10, 127, 0, 0) = 20 × 8,388,608 + 127 × 65,536,
+   ```
+   we have `ipv4(10, 127, 0, 0) mod 8,388,608 = 127 × 65,536 ≠ 0`. Thus `10.127.0.0/9` is not a valid CIDR network boundary (its true `/9` base is `10.0.0.0/9`, which collides with common home/corporate `10.0.0.0/8` LANs).
 2. **Subnet Collision (`design_pdf_upper_slash9_overlaps_service`):** Shifting up to the aligned upper `/9`, `10.128.0.0/9` (`[10.128.0.0, 11.0.0.0)`), swallows both the management subnet `10.253.0.0/16` and the service subnet `10.254.0.0/16`—in particular, `rpc_server_ip` (`10.254.254.254`) falls inside `10.128.0.0/9` while also satisfying `is_service_ip`.
 
-Replacing the client pool with **`10.128.0.0/10`** (`10.128.0.0`–`10.191.255.255`) yields an aligned CIDR block with $>4.19\text{M}$ client IPs, zero overlap with $\mathcal{I}_{\text{mgmt}}$ or $\mathcal{I}_{\text{svc}}$, and zero overlap with low `10.0.0.0/10` LANs.
+Replacing the client pool with **`10.128.0.0/10`** (`10.128.0.0`–`10.191.255.255`) yields an aligned CIDR block with > 4.19M client IPs, zero overlap with `I_mgmt` or `I_svc`, and zero overlap with low `10.0.0.0/10` LANs.
 
 ---
 
@@ -87,37 +91,46 @@ Replacing the client pool with **`10.128.0.0/10`** (`10.128.0.0`–`10.191.255.2
 
 A peer entry (`PeerRecord`) binds an Endpoint's identity, WireGuard public key, overlay addresses, underlay locator, and optional Option A post-quantum ML-KEM-1024 commitment and registered encapsulation key:
 
-$$r = (\text{pr\_node}, \text{pr\_pubkey}, \text{pr\_mgmt\_ip}, \text{pr\_client\_ips}, \text{pr\_underlay}, \text{pr\_mlkem\_commit}, \text{pr\_mlkem\_key})$$
-$$\in \mathcal{N} \times \mathcal{K} \times \mathcal{I} \times \text{List}(\mathcal{I}) \times \mathcal{U} \times \text{Option}(\mathcal{H}) \times \text{Option}(\mathcal{M})$$
+```text
+r = (pr_node, pr_pubkey, pr_mgmt_ip, pr_client_ips, pr_underlay, pr_mlkem_commit, pr_mlkem_key)
+  ∈ N × K × I × List(I) × U × Option(H) × Option(M)
+```
 
 where:
 - `pr_mlkem_commit : option MLKEMCommit` stores the short commitment hash enrolled in person on NOC carbon paper (or recorded later by the NOC via `Step_SetMLKEMCommitment`).
 - `pr_mlkem_key : option MLKEMPubKey` stores the full 1,568-byte ML-KEM-1024 encapsulation key registered online once verified against `pr_mlkem_commit` (`Step_RegisterMLKEMKey`).
 
-To keep the formalization **100% axiom-free**, commitment verification is universally parameterized over an arbitrary hash/commitment function `commit_fn : MLKEMPubKey -> MLKEMCommit`—so all proofs hold simultaneously for **every** commitment function $H$ (including SHA-256).
+To keep the formalization **100% axiom-free**, commitment verification is universally parameterized over an arbitrary hash/commitment function `commit_fn : MLKEMPubKey -> MLKEMCommit`—so all proofs hold simultaneously for **every** commitment function `H` (including SHA-256).
 
-The WireGuard `AllowedIPs` set of record $r$ is:
+The WireGuard `AllowedIPs` set of record `r` is:
 
-$$\text{peer\_allowed\_ips}(r) = r.\text{pr\_mgmt\_ip} :: r.\text{pr\_client\_ips}$$
+```text
+peer_allowed_ips(r) = r.pr_mgmt_ip :: r.pr_client_ips
+```
 
 with ownership proposition `peer_owns_ip r ip := In ip (peer_allowed_ips r)` and computable boolean decision procedure `peer_owns_ipb r ip`.
 
 To bound revocation latency even under complete network partition, every server-signed key table carries an explicit fail-closed lease duration:
 
-$$\text{LEASE\_TTL} := 24 \quad (\text{e.g., 24 discrete hours; proved positive via } \texttt{LEASE\_TTL\_pos} : 0 < \texttt{LEASE\_TTL}).$$
+```text
+LEASE_TTL := 24   (e.g., 24 discrete hours; proved positive via LEASE_TTL_pos : 0 < LEASE_TTL)
+```
 
 A versioned, time-leased key table (`KeyTable`) is a 4-tuple:
 
-$$T = (\text{kt\_epoch}, \text{kt\_issued\_at}, \text{kt\_expires\_at}, \text{kt\_entries}) = (e, t_{\text{issued}}, t_{\text{expires}}, R) \in \mathbb{N} \times \mathbb{N} \times \mathbb{N} \times \text{List}(\text{PeerRecord})$$
+```text
+T = (kt_epoch, kt_issued_at, kt_expires_at, kt_entries) = (e, t_issued, t_expires, R)
+  ∈ ℕ × ℕ × ℕ × List(PeerRecord)
+```
 
-Every table minted by the coordination server at global clock time $t = \text{sys\_time}$ sets `kt_issued_at := t` and `kt_expires_at := t + LEASE_TTL`. Nodes enforce fail-closed lease checks (`sys_time <= kt_expires_at`) on synchronization, sending, and receiving.
+Every table minted by the coordination server at global clock time `t = sys_time` sets `kt_issued_at := t` and `kt_expires_at := t + LEASE_TTL`. Nodes enforce fail-closed lease checks (`sys_time <= kt_expires_at`) on synchronization, sending, and receiving.
 
 #### Well-Formedness Predicates
 
 1. **Record Well-Formedness (`WF_PeerRecord commit_fn r`):**
-   - $r.\text{pr\_mgmt\_ip} \in \mathcal{I}_{\text{mgmt}}$,
-   - $\forall ip \in r.\text{pr\_client\_ips},\; ip \in \mathcal{I}_{\text{cli}}$,
-   - $\text{NoDup}(r.\text{pr\_client\_ips})$, and
+   - `r.pr_mgmt_ip ∈ I_mgmt`,
+   - `∀ ip ∈ r.pr_client_ips, ip ∈ I_cli`,
+   - `NoDup(r.pr_client_ips)`, and
    - **Option A ML-KEM Commitment Binding:**
      ```coq
      match r.(pr_mlkem_key), r.(pr_mlkem_commit) with
@@ -128,16 +141,22 @@ Every table minted by the coordination server at global clock time $t = \text{sy
      ```
      An uncommitted (`pr_mlkem_commit = None`) or mismatched (`commit_fn mk <> h`) ML-KEM key is never well-formed (`WF_PeerRecord_mlkem_commit`).
 
-   Because $\mathcal{I}_{\text{mgmt}} \cap \mathcal{I}_{\text{cli}} = \emptyset$, `WF_PeerRecord` implies $\text{NoDup}(\text{peer\_allowed\_ips}(r))$ (`WF_PeerRecord_allowed_NoDup`) and that the *only* management IP owned by $r$ is $r.\text{pr\_mgmt\_ip}$ (`WF_PeerRecord_mgmt_ip_only`).
+   Because `I_mgmt ∩ I_cli = ∅`, `WF_PeerRecord` implies `NoDup(peer_allowed_ips(r))` (`WF_PeerRecord_allowed_NoDup`) and that the *only* management IP owned by `r` is `r.pr_mgmt_ip` (`WF_PeerRecord_mgmt_ip_only`).
 
 2. **Table Well-Formedness (`WF_KeyTable commit_fn T`):**
-   - Every $r \in T.\text{kt\_entries}$ satisfies `WF_PeerRecord commit_fn r`;
-   - $\text{NoDup}(\text{map pr\_node } T.\text{kt\_entries})$ (unique `NodeId`);
-   - $\text{NoDup}(\text{map pr\_pubkey } T.\text{kt\_entries})$ (unique `PubKey`);
+   - Every `r ∈ T.kt_entries` satisfies `WF_PeerRecord commit_fn r`;
+   - `NoDup(map pr_node T.kt_entries)` (unique `NodeId`);
+   - `NoDup(map pr_pubkey T.kt_entries)` (unique `PubKey`);
    - **Global `AllowedIPs` Disjointness:**
-     $$\forall r_1, r_2 \in T.\text{kt\_entries},\; \forall ip \in \mathcal{I},\; \text{peer\_owns\_ip}(r_1, ip) \land \text{peer\_owns\_ip}(r_2, ip) \implies r_1 = r_2;$$
+     ```text
+     ∀ r1, r2 ∈ T.kt_entries, ∀ ip ∈ I,
+       peer_owns_ip(r1, ip) ∧ peer_owns_ip(r2, ip) → r1 = r2
+     ```
    - **Global ML-KEM Public Key Uniqueness:**
-     $$\forall r_1, r_2 \in T.\text{kt\_entries},\; \forall mk \in \mathcal{M},\; r_1.\text{pr\_mlkem\_key} = \text{Some } mk \land r_2.\text{pr\_mlkem\_key} = \text{Some } mk \implies r_1 = r_2.$$
+     ```text
+     ∀ r1, r2 ∈ T.kt_entries, ∀ mk ∈ M,
+       r1.pr_mlkem_key = Some mk ∧ r2.pr_mlkem_key = Some mk → r1 = r2
+     ```
 
 Under `WF_KeyTable commit_fn T`, the three lookup functions—`lookup_by_node`, `lookup_by_key`, and `lookup_by_ip`—are both **sound** and **complete**, forming a well-defined cryptokey-routing correspondence between `(NodeId, PubKey)` and disjoint sets of overlay IPs. In particular, any management IP uniquely identifies the owning peer record, its `NodeId`, and its `PubKey` (`mgmt_ip_authenticates_node`).
 
@@ -160,7 +179,12 @@ Pure delta application `apply_delta (base : KeyTable) (d : KeyTableDelta) : KeyT
 
 A delta `d` is valid between authentic tables `base` and `next` (`DeltaValidFor commit_fn base next d`) iff:
 
-$$d.\text{kd\_base\_epoch} = \text{base}.\text{kt\_epoch} \;\land\; \text{base}.\text{kt\_epoch} < d.\text{kd\_new\_epoch} \;\land\; \text{apply\_delta}(\text{base}, d) = \text{next} \;\land\; \text{WF\_KeyTable}(\text{commit\_fn}, \text{next}),$$
+```text
+d.kd_base_epoch = base.kt_epoch
+  ∧ base.kt_epoch < d.kd_new_epoch
+  ∧ apply_delta(base, d) = next
+  ∧ WF_KeyTable(commit_fn, next)
+```
 
 directly modeling the Go verifier's cryptographic `full_table_sha384` + `ValidateKeyTable` checks.
 
@@ -176,18 +200,27 @@ Client overlay IPs are leased using a 6-bucket exponential TTL schedule (`ttl_bu
 
 At the end of each TTL period, an allocation's health is evaluated from packet and ping telemetry (`period_healthy`):
 
-$$\text{period\_healthy}(\text{pkt\_count}, \text{pings\_ok}, \text{pings\_total}) \iff (\text{pkt\_count} \ge 1) \land (\text{pings\_total} \ge 1) \land (\text{pings\_total} \le 2 \cdot \text{pings\_ok})$$
+```text
+period_healthy(pkt_count, pings_ok, pings_total)
+  ↔ (pkt_count ≥ 1) ∧ (pings_total ≥ 1) ∧ (pings_total ≤ 2 × pings_ok)
+```
 
-Notice the explicit guard `1 <=? pings_total` (eliminating division-by-zero when no pings were sent) and exact integer arithmetic (`pings_total <= 2 * pings_ok`, equivalent to $\ge 50\%$ ping response rate).
+Notice the explicit guard `1 <=? pings_total` (eliminating division-by-zero when no pings were sent) and exact integer arithmetic (`pings_total <= 2 * pings_ok`, equivalent to ≥ 50% ping response rate).
 
 The single-period transition function `ttl_step : nat -> bool -> option nat` is:
 
-$$\text{ttl\_step}(i, \text{true}) = \text{Some}(\min(i + 1, 5)), \qquad \text{ttl\_step}(0, \text{false}) = \text{None}, \qquad \text{ttl\_step}(i + 1, \text{false}) = \text{Some}(i)$$
+```text
+ttl_step(i, true)      = Some(min(i + 1, 5))
+ttl_step(0, false)     = None
+ttl_step(i + 1, false) = Some(i)
+```
 
 Iterated unhealthy decay (`ttl_decay_steps`) and cumulative reclamation duration (`ttl_reclamation_days`) yield two exact bounds:
-- **Maximum Demotion Steps:** From any valid bucket $i \le 5$, $i + 1 \le 6$ consecutive unhealthy periods guarantee deallocation (`None`).
+- **Maximum Demotion Steps:** From any valid bucket `i ≤ 5`, `i + 1 ≤ 6` consecutive unhealthy periods guarantee deallocation (`None`).
 - **Worst-Case Reclamation Horizon:** From the maximum bucket (`idx = 5`), consecutive demotions require:
-  $$\text{ttl\_reclamation\_days}(5) = 365 + 148 + 54 + 20 + 7 + 2 = 596 \text{ days } (\approx 1.63 \text{ years}).$$
+  ```text
+  ttl_reclamation_days(5) = 365 + 148 + 54 + 20 + 7 + 2 = 596 days (≈ 1.63 years)
+  ```
 
 ---
 
@@ -201,38 +234,38 @@ Inductive TransitMode : Type :=
 | BlindRelay.
 ```
 
-The global system state `SysState` is a 7-tuple $\Sigma = (t, S, M, C, \Delta, D, B)$:
+The global system state `SysState` is a 7-tuple `Σ = (t, S, M, C, Δ, D, B)`:
 
-1. **Global Discrete Clock $t$ (`sys_time : nat`):**
+1. **Global Discrete Clock `t` (`sys_time : nat`):**
    - Monotonically increasing discrete time (advanced by `Step_Tick`), used to timestamp issued leases (`kt_issued_at`, `kt_expires_at`) and key revocations (`t_rev`), and to enforce fail-closed lease expiry on Endpoints.
 
-2. **Central Server State $S$ (`ServerState`):**
+2. **Central Server State `S` (`ServerState`):**
    - `srv_epoch : nat` — Current strictly monotonic table version counter.
    - `srv_table : KeyTable` — Current authoritative key table (with `kt_epoch = srv_epoch`).
    - `srv_revoked : list (PubKey * nat * nat)` — Append-only revocation log recording `(pk, e_rev, t_rev)` whenever a key is revoked or rotated away at epoch `e_rev` and clock time `t_rev`.
    - `srv_ever_keys : list PubKey` — Append-only registry of every public key ever admitted by the server (prevents key reuse after revocation/rotation).
    - `srv_history : list KeyTable` — Ghost history of every authentic key table ever minted by the server.
 
-3. **Node State Map $M : \mathcal{N} \rightharpoonup \text{NodeState}$ (`nodes : NodeId -> option NodeState`):**
-   Each enrolled node $u$ maintains:
+3. **Node State Map `M : N ⇀ NodeState` (`nodes : NodeId -> option NodeState`):**
+   Each enrolled node `u` maintains:
    - `nd_id : NodeId` — Node identifier.
    - `nd_pubkey : PubKey` — Current active WireGuard public key held by the node.
    - `nd_local_table : KeyTable` — Currently installed WireGuard peer table.
    - `nd_max_epoch : nat` — Monotonic high-water mark of accepted key-table epochs.
    - `nd_delivered : list DataPacket` — History of data packets accepted and delivered by the node's WireGuard layer.
 
-4. **Asynchronous Control Network Pool $C$ (`net_ctrl : list ControlMsg`):**
+4. **Asynchronous Control Network Pool `C` (`net_ctrl : list ControlMsg`):**
    Each control message is `ControlMsg := { cm_signed : bool; cm_table : KeyTable }`, where `cm_signed = true` models an unforgeable cryptographic signature by the coordination server.
 
-5. **Asynchronous Incremental Delta Pool $\Delta$ (`net_deltas : list DeltaMsg`):**
+5. **Asynchronous Incremental Delta Pool `Δ` (`net_deltas : list DeltaMsg`):**
    Each incremental delta message is `DeltaMsg := { dm_signed : bool; dm_delta : KeyTableDelta; dm_target : KeyTable }`, where an authentic signed delta (`dm_signed = true`) carries the authoritative target `dm_target ∈ srv_history` satisfying `DeltaValidFor commit_fn base dm_target dm_delta`, modeling cryptographic `full_table_sha384` binding to the exact post-delta table.
 
-6. **Asynchronous Data Network Pool $D$ (`net_data : list DataPacket`):**
+6. **Asynchronous Data Network Pool `D` (`net_data : list DataPacket`):**
    Each WireGuard data-plane packet is:
    `DataPacket := { dp_sender_pk; dp_receiver_pk; dp_src_ip; dp_dst_ip; dp_payload; dp_mode }`,
    where `dp_mode : TransitMode` distinguishes direct peer-to-peer underlay frames (`DirectP2P`) from frames relayed through the untrusted blind relay (`BlindRelay`).
 
-7. **Untrusted Blind Relay Queue $B$ (`net_relay : list DataPacket`):**
+7. **Untrusted Blind Relay Queue `B` (`net_relay : list DataPacket`):**
    Models a DERP-style stateless encrypted packet relay. Endpoints behind symmetric NAT/CGNAT deposit `BlindRelay`-tagged encrypted packets into `net_relay` (`Step_SendViaBlindRelay`), and the relay blindly forwards opaque packets into `net_data` (`Step_BlindRelayForward`) without holding any node private keys or terminating tunnels.
 
 **Initial State (`init_state`):**
@@ -335,9 +368,9 @@ All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 
 | # | Theorem Name | What It Proves & Engineering Significance |
 | :-: | :--- | :--- |
-| 1 | `service_mgmt_disjoint` | $\mathcal{I}_{\text{svc}} \cap \mathcal{I}_{\text{mgmt}} = \emptyset$; service IPs can never collide with node management IPs. |
-| 2 | `service_client_disjoint` | $\mathcal{I}_{\text{svc}} \cap \mathcal{I}_{\text{cli}} = \emptyset$; dynamically allocated client IPs can never hijack RPC/DNS service addresses. |
-| 3 | `mgmt_client_disjoint` | $\mathcal{I}_{\text{mgmt}} \cap \mathcal{I}_{\text{cli}} = \emptyset$; client IPs can never spoof a peer's management IP. |
+| 1 | `service_mgmt_disjoint` | `I_svc ∩ I_mgmt = ∅`; service IPs can never collide with node management IPs. |
+| 2 | `service_client_disjoint` | `I_svc ∩ I_cli = ∅`; dynamically allocated client IPs can never hijack RPC/DNS service addresses. |
+| 3 | `mgmt_client_disjoint` | `I_mgmt ∩ I_cli = ∅`; client IPs can never spoof a peer's management IP. |
 | 4 | `rpc_is_service` | `rpc_server_ip` (`10.254.254.254`) lies strictly inside `10.254.0.0/16`. |
 | 5 | `dns_is_service` | `dns_server_ip` (`10.254.254.253`) lies strictly inside `10.254.0.0/16`. |
 | 6 | `design_pdf_cidr_misaligned` | `ipv4 10 127 0 0 mod 8388608 <> 0`; proves `design.pdf`'s `10.127.0.0/9` is an invalid unaligned CIDR prefix. |
@@ -359,7 +392,7 @@ All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 
 | # | Theorem Name | What It Proves & Engineering Significance |
 | :-: | :--- | :--- |
-| 15 | `bucket_days_bounds` | Every valid bucket index $0 \le i \le 5$ has TTL in `[2, 365]` days. |
+| 15 | `bucket_days_bounds` | Every valid bucket index `0 ≤ i ≤ 5` has TTL in `[2, 365]` days. |
 | 16 | `bucket_days_strictly_increasing` | Bucket durations are strictly increasing across indices `0..5`. |
 | 17 | `ttl_step_preserves_bounds` | Any non-deallocating `ttl_step` transition keeps the bucket index within `0..5`. |
 | 18 | `ttl_healthy_monotone` | A healthy period never decreases bucket index or TTL duration. |
@@ -381,7 +414,7 @@ All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 29 | `no_central_data_termination` | Even with DERP-style `BlindRelay` fallback: (1) every data-plane or relay transition leaves every field of `server` (`srv_epoch`, `srv_table`, `srv_revoked`, `srv_ever_keys`, `srv_history`) completely untouched; (2) every packet queued in `net_relay` is tagged `BlindRelay`; and (3) any outsider/relay-forged packet under an unregistered key can never be delivered. |
 | 30 | `delivered_packet_source_authenticated` | Every delivered packet (direct or relayed) was authenticated against an authentic `WF_KeyTable commit_fn` in `srv_history` where `dp_sender_pk` uniquely owns `dp_src_ip` (no IP spoofing across peers). |
 | 31 | `outsider_cannot_deliver` | No packet sent by an unknown key (`~ In dp_sender_pk srv_ever_keys`) can ever be delivered to any node, even under `Step_AdversarySpoofData`. |
-| 32 | `revocation_enforced_after_sync` | Once `(pk, e_rev, t_rev) ∈ srv_revoked`: (a) every authentic table at epoch $\ge e_{\text{rev}}$ omits `pk`, and (b) any node with `e_rev <= nd_max_epoch` can neither deliver any new packet from `pk` (direct or relayed, even under `Step_RevokedOrCompromisedSend` / `Step_RevokedOrCompromisedSendRelay`) nor route outbound traffic to `pk`. |
+| 32 | `revocation_enforced_after_sync` | Once `(pk, e_rev, t_rev) ∈ srv_revoked`: (a) every authentic table at epoch ≥ `e_rev` omits `pk`, and (b) any node with `e_rev <= nd_max_epoch` can neither deliver any new packet from `pk` (direct or relayed, even under `Step_RevokedOrCompromisedSend` / `Step_RevokedOrCompromisedSendRelay`) nor route outbound traffic to `pk`. |
 | 33 | `bounded_revocation_under_partition` | Once `t_rev + LEASE_TTL < sys_time`, **every** node `v`—even a completely eclipsed/partitioned node that never synced to `e_rev`—either already synced (`e_rev <= nd_max_epoch` and `pk` is absent) or holds an expired pre-revocation table (`kt_expires_at <= t_rev + LEASE_TTL < sys_time`) that fails closed. No node can deliver any new packet from `pk` or route outbound traffic to `pk` while holding an unexpired lease. |
 | 34 | `direct_p2p_connectivity` | Any two enrolled nodes synced to an unexpired `srv_table` can exchange packets directly in 2 steps (`Step_SendDirect`, `Step_ReceiveDirect`) with `dp_mode = DirectP2P` without touching `server`. |
 | 35 | `relayed_p2p_connectivity` | Any two enrolled nodes synced to an unexpired `srv_table` (e.g., behind symmetric NAT/CGNAT) can exchange end-to-end encrypted packets in 3 steps (`Step_SendViaBlindRelay` → `Step_BlindRelayForward` → `Step_ReceiveDirect`) with `dp_mode = BlindRelay` without touching `server`. |

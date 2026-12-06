@@ -344,20 +344,20 @@ Monitor every active relay VM continuously via Prometheus/node metrics, `relay.S
 
 | Signal / Metric | **Yellow (Plan / Watch)** | **Orange (Scale Now)** | **Red (Critical Page / Mitigate)** | Primary NOC Action |
 | :--- | :--- | :--- | :--- | :--- |
-| **Sustained 5-min Relay Egress** | `> 2.5 Mbps` (approaching 1 TB/mo = `3.09 Mbps` steady) | `> 10 Mbps` (Stage 1 trigger) | `> 50 Mbps` on a single relay (Stage 2 trigger) or `> 120 kpps` (`150 kpps` single-vCPU ceiling) | Yellow: verify $f_{\text{sym}}$ and top talkers. Orange: execute Stage 1 regional sharding. Red: execute Stage 2 sub-region sharding / SKU upgrade & rate guardrails. |
+| **Sustained 5-min Relay Egress** | `> 2.5 Mbps` (approaching 1 TB/mo = `3.09 Mbps` steady) | `> 10 Mbps` (Stage 1 trigger) | `> 50 Mbps` on a single relay (Stage 2 trigger) or `> 120 kpps` (`150 kpps` single-vCPU ceiling) | Yellow: verify `f_sym` and top talkers. Orange: execute Stage 1 regional sharding. Red: execute Stage 2 sub-region sharding / SKU upgrade & rate guardrails. |
 | **Monthly Transfer Forecast** (% of Vultr VM quota) | `>= 60%` of VM monthly transfer quota (Stage 1 trigger on `vc2-1c-1gb` 1 TB/mo) | `>= 80%` of VM monthly transfer quota | `>= 95%` of VM monthly transfer quota (imminent overage / throttling) | Provision regional sibling relay (Stage 1) or upgrade relay VM bandwidth SKU (Stage 2) before end of billing cycle. |
 | **`ActivePeers`** (`relay.Server.ActivePeers()`) | `>= 50` peers or `>= 50%` of `--max-peers` | `>= 150` peers or `>= 75%` of `--max-peers` | `>= 90%` of `--max-peers` or any `DroppedPeerLimit > 0` | Raise `--max-peers` if CPU/egress headroom exists; otherwise shard subscribers across regional relays. |
 | **`DroppedUnauthorized` Spike** (`relay.Stats.DroppedUnauthorized`) | `> 10 / min` sustained for `10m` | `> 100 / min` sustained for `5m` | `> 1,000 / min` or sustained flood | Check `rcn-noc list-revoked` (recently revoked peer retrying?), confirm `KeyTableFilter` epoch matches `coord` head, and run Section 6.1 abuse triage / firewall rate-limiting if external scan or abuse. |
 | **`KeyTableFilter.LeaseExpired`** | — *(must always be `false`)* | — *(must always be `false`)* | **`true` (Immediate Critical Page)** | Relay has failed closed and is dropping **all** forwarded traffic. Check connectivity to `--coord-addr`, `coord` lease refresher health, and host NTP clock skew immediately. |
-| **Symmetric-NAT Share ($f_{\text{sym}}$)** | `> 20%` of active endpoints | `> 30%` of active endpoints | `> 40%` of active endpoints | Relay load scales nonlinearly ($p_{\text{either}} = 1 - (1 - f_{\text{sym}})^2$ vs. $p_{\text{both}} = f_{\text{sym}}^2$). Audit STUN reachability (`:3478`), hole-punching health, and accelerate Stage 3 IPv6-first underlay priority. |
+| **Symmetric-NAT Share (`f_sym`)** | `> 20%` of active endpoints | `> 30%` of active endpoints | `> 40%` of active endpoints | Relay load scales nonlinearly (`p_either = 1 - (1 - f_sym)^2` vs. `p_both = f_sym^2`). Audit STUN reachability (`:3478`), hole-punching health, and accelerate Stage 3 IPv6-first underlay priority. |
 
 ### 7.2 4-Stage Horizontal Scaling Playbook
 
-#### Stage 0 ($N < 50$): Single Regional Relay (`relay-sjc`)
+#### Stage 0 (N < 50): Single Regional Relay (`relay-sjc`)
 - **Topology**: Single Vultr `vc2-1c-1gb` (`relay-sjc`, 1 vCPU, 1 GiB RAM, 1–2 TB/mo included egress) serving `relay-sjc.retrocomp.network` (`51820/udp` blind relay, `3478/udp` embedded STUN).
 - **Operational Posture**: Standard Section 4.2 deployment with `--coord-addr coord.retrocomp.network:9443 --coord-pub-file /etc/rcn/coord-v1.pub.json`. No regional sharding required; monitor Section 7.1 thresholds weekly.
 
-#### Stage 1 ($N = 50\text{--}150$, or sustained egress $> 10\text{ Mbps}$, or $> 60\%$ monthly transfer quota): Multi-Region Home-Relay Sharding (`us-west`, `us-east`, `eu-central`)
+#### Stage 1 (N = 50–150, or sustained egress > 10 Mbps, or > 60% monthly transfer quota): Multi-Region Home-Relay Sharding (`us-west`, `us-east`, `eu-central`)
 - **Home-Region Routing Model (Zero Cross-Relay Trunking)**:
   - Each enrolled Endpoint is assigned a nearest home region in `PeerRecord.relay_region` (propagated via signed `KeyTable` / `LocatorLWWMap` in `coord/store` and `pkg/crdt`): `us-west` (San Jose / `sjc`), `us-east` (Newark / `ewr`), or `eu-central` (Frankfurt / `fra`).
   - Every symmetric-NAT Endpoint sends `MsgTypeRegister` and `MsgTypeKeepalive` (40 B `RCNR v1` frames) to its own home relay (`<home-region>.relay.retrocomp.network:51820`).
@@ -387,17 +387,17 @@ Monitor every active relay VM continuously via Prometheus/node metrics, `relay.S
      - Verify RFC 5389 STUN Binding Response on `<region>.relay.retrocomp.network:3478` (both IPv4 and IPv6).
      - Begin assigning new and nearby existing subscribers to `--relay-region us-east` or `--relay-region eu-central`.
 
-#### Stage 2 ($N = 150\text{--}500$, or single-region egress $> 50\text{ Mbps}$): Sub-Region Sharding, Rate Guardrails & SKU Upgrades
+#### Stage 2 (N = 150–500, or single-region egress > 50 Mbps): Sub-Region Sharding, Rate Guardrails & SKU Upgrades
 - **Sub-Region Sharding**: Split hot regions into numbered shards (`us-west-1`, `us-west-2`, `us-east-1`, `us-east-2`, `eu-central-1`, `eu-central-2`) with matching `<sub-region>.relay.retrocomp.network` DNS records and balanced `PeerRecord.relay_region` assignment. Because `PeerRecord.relay_region` is an opaque region string, sub-region sharding requires zero protocol changes.
 - **Per-Sender PPS / BPS Rate Guardrails**: Enforce per-sender WireGuard-public-key token buckets on `MsgTypeForward` so a single symmetric-NAT peer running a heavy retro ISO/FTP transfer (`250 KB/s+`) cannot saturate a relay's NIC, UDP socket buffer, or monthly quota and starve interactive Telnet/BBS/IRC peers sharing the same shard.
 - **Relay VM & Bandwidth SKU Upgrades**: Upgrade hot regional relays from `vc2-1c-1gb` (1 vCPU, 1 TB/mo) to higher-egress Vultr instances (e.g., `vc2-2c-4gb` / `vhf` plans with 3–5+ TB/mo included transfer or unmetered regional peers), increase `--max-peers` headroom, and tune kernel UDP buffers (`net.core.rmem_max` / `net.core.wmem_max` from `16 MiB` to `32 MiB`) in `cloud-config/relay.yaml`.
 
-#### Stage 3 ($N > 500$): IPv6-First Direct Underlay Priority
-- **Root-Cause Elimination of CGNAT**: The largest multiplier on relay cost is residential IPv4 CGNAT / symmetric NAT ($f_{\text{sym}} \approx 20\%$). Many residential ISPs that deploy IPv4 CGNAT simultaneously hand out globally routable, NAT-free IPv6 `/56` or `/64` prefixes.
+#### Stage 3 (N > 500): IPv6-First Direct Underlay Priority
+- **Root-Cause Elimination of CGNAT**: The largest multiplier on relay cost is residential IPv4 CGNAT / symmetric NAT (`f_sym ≈ 20%`). Many residential ISPs that deploy IPv4 CGNAT simultaneously hand out globally routable, NAT-free IPv6 `/56` or `/64` prefixes.
 - **Implementation & Rollout**:
   - Enable dual-stack IPv6 + IPv4 probing in `endpoint/traversal.STUNRefresher` so Endpoints discover and publish both global IPv6 and reflexive IPv4 `host:port` entries in `PeerRecord.underlay_endpoints`.
   - Configure `endpoint/wireguard` peer endpoint selection to attempt direct IPv6 underlay handshakes first before falling back to IPv4 hole punching or `RCNR` blind relay.
-- **Quantitative Impact**: Cuts effective symmetric-NAT fallback share $f_{\text{sym}}$ from `~20%` toward **`< 5%`**, shrinking conservative relay fallback ($1 - (1 - f_{\text{sym}})^2$) from `36%` to `< 9.75%` (and sym-to-sym $f_{\text{sym}}^2$ from `4%` to `0.25%`)—reducing aggregate relay egress and cloud transfer cost by **4×–10×** with zero loss of end-to-end encryption.
+- **Quantitative Impact**: Cuts effective symmetric-NAT fallback share `f_sym` from `~20%` toward **`< 5%`**, shrinking conservative relay fallback (`1 - (1 - f_sym)^2`) from `36%` to `< 9.75%` (and sym-to-sym `f_sym^2` from `4%` to `0.25%`)—reducing aggregate relay egress and cloud transfer cost by **4×–10×** with zero loss of end-to-end encryption.
 
 ### 7.3 Emergency Relay Drain & Failover Procedure
 
@@ -433,7 +433,7 @@ No `coord` (or `rcn-noc` / `relay` / `endpoint`) release tag may be cut or deplo
 | **3. AFL++ Persistent Fuzz Smoke** | Run all harnesses in `fuzz/afl/` (`fuzz-validate`, `fuzz-verify`, `fuzz-keyfile`) | **3/3** AFL++ harnesses pass smoke corpus runs with zero crashes (`SIGABRT`) or hangs. |
 | **4. Scale, Herd & Failure Simulation** | `bazel test --@rules_go//go/config:race --nocache_test_results //testing/mockmesh:mockmesh_test` | All `testing/mockmesh` failure-injection, Raft failover, anti-thundering-herd, and 1,000-node scale tests pass (`TestScale1000PeersCompactDeltaSyncAndOnDemandMLKEM`, `TestThunderingHerdReconnectStorm`, `TestDebouncedWGSyncConfUnder200PeerPSKStorm`, `TestPQDaemonStaggeredRotationAntiHerd`). |
 
-### 8.2 Single-Node `coord` Upgrade & Rollback Runbook ($N < 50$)
+### 8.2 Single-Node `coord` Upgrade & Rollback Runbook (N < 50)
 
 #### Forward Upgrade Procedure
 1. **Pre-Flight Online SQLite Backup**: Capture and verify a consistent WAL backup before touching any binary (never use `cp` on a live WAL database):

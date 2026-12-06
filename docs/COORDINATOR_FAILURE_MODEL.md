@@ -31,35 +31,35 @@ In a 3-node `go.etcd.io/raft/v3` cluster (`coord/raft.RaftStore` over `SQLiteWAL
 
 When all `coord` instances are unreachable (or 2+ of 3 Raft replicas fail, halting Raft quorum commits), the fleet progresses through three well-defined phases:
 
-#### Phase A — Graceful Survival Window ($0 \le \Delta t \le \text{LEASE\_TTL}$, default $24\text{h}$)
+#### Phase A — Graceful Survival Window (`0 ≤ Δt ≤ LEASE_TTL`, default `24h`)
 - Endpoints continue validating against their last verified `SignedKeyTable` while `now <= expires_at_unix`.
 - **Direct P2P WireGuard** tunnels and **blind relay** forwarding remain fully operational.
 - **`pqdaemon`** continues direct peer-to-peer UDP ML-KEM-1024 PSK rotations using the verified peer commitments and keys already in the cached `KeyTable` (no `coord` RPC required for peers whose ML-KEM keys are already cached).
 - **Out-of-band CRDT Revocations** (`crdt.RevocationCertificate`, domain `rcn-revoke-v1`) already signed by `coord` before the outage can still be gossiped peer-to-peer (`Syncer.MergeRevocationCert`), immediately evicting compromised keys and zeroing their PSKs even while `coord` is completely dead.
 - Control-plane mutations (`EnrollNode`, `AllocateClientIP`, `RotateKey`, `UpdateUnderlay`, `RefreshLease`) fail closed until quorum returns.
 
-#### Phase B — Fail-Closed Lease Cutoff ($\Delta t > \text{LEASE\_TTL}$, default $> 24\text{h}$)
+#### Phase B — Fail-Closed Lease Cutoff (`Δt > LEASE_TTL`, default `> 24h`)
 - Once local wall time exceeds `expires_at_unix`, each endpoint's `Syncer` watchdog executes `CheckLease()`:
   - Immediately cancels any pending PSK debounce timer.
   - Calls `wireguard.Backend.PurgeAllPeers()` (removing all WireGuard peers from the kernel/memory interface).
   - Zeroes and clears all stored PSKs and invokes `OnLeaseExpired` -> `pqdaemon.Daemon.PurgeAll()`.
   - Marks `SyncStatus.LeaseExpired = true`.
 - Simultaneously, `relay.KeyTableFilter` stops authorizing peers whose `KeyTable` lease has expired, failing closed at the relay edge.
-- **Security Guarantee:** Even under a total `coord` outage or persistent eclipse attack, a revoked key's maximum exposure window is strictly bounded by `LEASE_TTL` ($24\text{h}$).
+- **Security Guarantee:** Even under a total `coord` outage or persistent eclipse attack, a revoked key's maximum exposure window is strictly bounded by `LEASE_TTL` (`24h`).
 
 #### Phase C — Control-Plane Recovery
-- When `coord` restarts from its durable `SQLiteStore` (or Raft regains quorum), the leader executes `RefreshLease()`, advancing the epoch monotonically ($E \to E + 1$) and signing a fresh `[now, now + LEASE_TTL]` window.
+- When `coord` restarts from its durable `SQLiteStore` (or Raft regains quorum), the leader executes `RefreshLease()`, advancing the epoch monotonically (`E → E + 1`) and signing a fresh `[now, now + LEASE_TTL]` window.
 - Endpoints reconnect using jittered exponential backoff (`FullJitterBackoff`), verify the fresh `SignedKeyTable`, clear `LeaseExpired`, reinstall WireGuard peers, and resume `pqdaemon` ML-KEM-1024 PSK negotiation automatically.
 
 ### Mode 3: Catastrophic Disk Loss, Stale Backup Rollback Lockout & Signing-Key Loss
 
 #### 3A. Stale Backup Rollback Lockout
-If `coord`'s primary disk and all Raft WAL copies are lost and NOC restores a backup SQLite snapshot from epoch $E_{\text{bak}}$ (e.g., epoch `40`) while endpoints have already persisted `coord.last_seen_epoch` $= E_{\text{fleet}}$ (e.g., epoch `50`):
+If `coord`'s primary disk and all Raft WAL copies are lost and NOC restores a backup SQLite snapshot from epoch `E_bak` (e.g., epoch `40`) while endpoints have already persisted `coord.last_seen_epoch = E_fleet` (e.g., epoch `50`):
 
-- A naive restart + `RefreshLease()` publishes epoch $E_{\text{bak}} + 1 = 41$.
-- Every endpoint's `keytable.Verifier` **rejects** epoch `41` with `keytable.ErrEpochRollback` because $41 \le 50$.
+- A naive restart + `RefreshLease()` publishes epoch `E_bak + 1 = 41`.
+- Every endpoint's `keytable.Verifier` **rejects** epoch `41` with `keytable.ErrEpochRollback` because `41 ≤ 50`.
 - **Never weaken or bypass endpoint anti-rollback** and **never re-flash Raspberry Pi SD cards**: instead, NOC runs `rcn-noc bump-epoch --to <E>` (Playbook 1 below) to jump `coord`'s epoch strictly above the fleet high-water mark (e.g., `100`).
-- **Revocation Audit Warning:** Any `RevokeNode` or `RotateKey` executed between $E_{\text{bak}}$ and $E_{\text{fleet}}$ must be re-applied from NOC physical/audit logs **before** starting `coord` and publishing the bumped epoch, so previously revoked keys cannot reappear in the new `KeyTable`.
+- **Revocation Audit Warning:** Any `RevokeNode` or `RotateKey` executed between `E_bak` and `E_fleet` must be re-applied from NOC physical/audit logs **before** starting `coord` and publishing the bumped epoch, so previously revoked keys cannot reappear in the new `KeyTable`.
 
 #### 3B. Signing-Key Loss or Compromise
 Because endpoints pin `coord`'s `CRYPTO_SUITE_VERSION_V1` public keys (`ECDSA-P384 + ML-DSA-65`) inside `rcn-os`:
@@ -71,7 +71,7 @@ Because endpoints pin `coord`'s `CRYPTO_SUITE_VERSION_V1` public keys (`ECDSA-P3
 
 ## 3. Exact Component Impact Matrix
 
-| Component | Mode 1: Raft Leader Kill (Quorum Intact) | Mode 2A: Total Outage ($0\text{--}24\text{h}$) | Mode 2B: Total Outage ($>24\text{h}$) | Mode 3: Stale Backup (Before `bump-epoch`) |
+| Component | Mode 1: Raft Leader Kill (Quorum Intact) | Mode 2A: Total Outage (0–24h) | Mode 2B: Total Outage (> 24h) | Mode 3: Stale Backup (Before `bump-epoch`) |
 |---|---|---|---|---|
 | **Direct P2P WG** | **Unaffected** (zero packet loss; peers intact) | **Unaffected** (cached `KeyTable` valid) | **Halted fail-closed** (`PurgeAllPeers()`) | Runs until old `LEASE_TTL` expires, then halts fail-closed |
 | **`pqdaemon` PQ PSKs** | **Unaffected** (live UDP ML-KEM-1024 rotations continue) | **Unaffected** for peers with cached ML-KEM keys; on-demand `GetPeerMLKEMKey` fetches fail | **Purged fail-closed** (`pqd.PurgeAll()`, PSKs zeroed) | Continues until `LEASE_TTL` expires, then purged fail-closed |
@@ -127,11 +127,11 @@ Use this procedure whenever a coordinator SQLite database is restored from an ol
 
 ### Playbook 3: Post-24h Fleet Recovery & Anti-Thundering-Herd Protection
 
-When `coord` recovers after a `> 24h` outage, the entire fleet (up to $N = 10{,}000$ endpoints) wakes up in `LeaseExpired` state and reconnects concurrently. RCN prevents a recovery collapse through layered anti-herd controls (detailed in [`CAPACITY_AND_BANDWIDTH_MODEL.md`](CAPACITY_AND_BANDWIDTH_MODEL.md)):
+When `coord` recovers after a `> 24h` outage, the entire fleet (up to N = 10,000 endpoints) wakes up in `LeaseExpired` state and reconnects concurrently. RCN prevents a recovery collapse through layered anti-herd controls (detailed in [`CAPACITY_AND_BANDWIDTH_MODEL.md`](CAPACITY_AND_BANDWIDTH_MODEL.md)):
 
-1. **Full-Jitter Reconnect Backoff (`syncer.FullJitterBackoff`):** Endpoints reconnect uniformly across `[0, min(BackoffMax, BackoffBase * 2^attempt))`, spreading gRPC TLS handshakes and `WatchKeyTableUpdates` streams rather than spiking at $t = 0$.
-2. **Compact Broadcast + Incremental Deltas:** `Store.SetCompactBroadcast(true)` omits 1,568-byte ML-KEM public keys from the initial full-table snapshot while preserving 32-byte SHA-256 commitments (`MlkemKeyRegistered = true`), cutting per-endpoint catchup payload by $> 90\%$.
-3. **Staggered `pqdaemon` Rotations:** With `RotateInterval >= 1s` (`DefaultRotateInterval = 2m`), `pqdaemon` spreads initial per-peer ML-KEM-1024 handshakes uniformly over `[0, RotateInterval]` with `+/-15%` jitter, avoiding simultaneous $O(N^2)$ UDP bursts.
+1. **Full-Jitter Reconnect Backoff (`syncer.FullJitterBackoff`):** Endpoints reconnect uniformly across `[0, min(BackoffMax, BackoffBase * 2^attempt))`, spreading gRPC TLS handshakes and `WatchKeyTableUpdates` streams rather than spiking at `t = 0`.
+2. **Compact Broadcast + Incremental Deltas:** `Store.SetCompactBroadcast(true)` omits 1,568-byte ML-KEM public keys from the initial full-table snapshot while preserving 32-byte SHA-256 commitments (`MlkemKeyRegistered = true`), cutting per-endpoint catchup payload by > 90%.
+3. **Staggered `pqdaemon` Rotations:** With `RotateInterval >= 1s` (`DefaultRotateInterval = 2m`), `pqdaemon` spreads initial per-peer ML-KEM-1024 handshakes uniformly over `[0, RotateInterval]` with `+/-15%` jitter, avoiding simultaneous `O(N^2)` UDP bursts.
 4. **PSK Apply Debounce & Lazy Keepalives:** `Syncer` coalesces bursts of rapid PSK updates (`PSKApplyDebounce`) while bypassing debounce immediately on any revocation or lease expiry, and suppresses unnecessary keepalives (`LazyKeepalive`) for idle peers.
 5. **Jittered STUN Probes:** `traversal.STUNRefresher` jitters periodic probes by `+/-20%` (`DefaultSTUNJitterFraction`) so `UpdateUnderlay` RPCs do not align across the fleet.
 
@@ -145,9 +145,9 @@ Every failure mode and recovery invariant above is backed by both machine-checke
 |---|---|---|
 | **Raft quorum & leader kill safety** (no split-brain, single committed log, deterministic state machine) | `RaftCoord.v`: `quorum_intersection`, `raft_election_safety`, `raft_log_matching_prefix`, `raft_committed_entry_unique`, `raft_state_machine_safety` | `TestCoordFailure_ThreeNodeEtcdRaftLeaderKillZeroDataDisruption` |
 | **Coordinator-down transition soundness** (server state frozen while endpoints step) | `CoordFailure.v`: `coord_down_steps_preserve_server`, `coord_down_steps_are_steps` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` |
-| **Phase A: $0\text{--}24\text{h}$ graceful survival** (P2P WG & live PQ PSKs survive dead `coord`) | `CoordFailure.v`: `coord_outage_p2p_survives_within_lease` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` (Phase A) |
-| **Phase B: $>24\text{h}$ fail-closed cutoff** (bounded revocation via `PurgeAllPeers` + PSK zeroing) | `CoordFailure.v`: `coord_outage_fail_closed_after_lease_expiry` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` (Phase B) |
+| **Phase A: 0–24h graceful survival** (P2P WG & live PQ PSKs survive dead `coord`) | `CoordFailure.v`: `coord_outage_p2p_survives_within_lease` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` (Phase A) |
+| **Phase B: > 24h fail-closed cutoff** (bounded revocation via `PurgeAllPeers` + PSK zeroing) | `CoordFailure.v`: `coord_outage_fail_closed_after_lease_expiry` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` (Phase B) |
 | **Phase C: Coordinator recovery** (monotonic epoch refresh restores P2P + PQ PSKs) | `CoordFailure.v`: `coord_recovery_restores_p2p_connectivity` | `TestCoordFailure_GracefulSurvivalAndFailClosedLeaseExpiry` (Phase C) |
-| **Stale backup rollback lockout** (anti-rollback rejects epoch $\le \text{last\_seen\_epoch}$) | `CoordFailure.v`: `stale_backup_blocks_sync` | `TestCoordFailure_StaleBackupRollbackLockoutAndBumpEpochRecovery` |
+| **Stale backup rollback lockout** (anti-rollback rejects epoch ≤ `last_seen_epoch`) | `CoordFailure.v`: `stale_backup_blocks_sync` | `TestCoordFailure_StaleBackupRollbackLockoutAndBumpEpochRecovery` |
 | **Emergency `BumpEpoch` recovery** (`rcn-noc bump-epoch --to <E>` unblocks fleet cleanly) | `CoordFailure.v`: `epoch_bump_unblocks_sync` | `TestCoordFailure_StaleBackupRollbackLockoutAndBumpEpochRecovery` (+ `coord/store` & `coord/cmd/rcn-noc` unit tests) |
 | **Out-of-band CRDT revocation during outage** (pre-signed cert evicts revoked peer with `coord` dead) | `CoordFailure.v`: `outage_crdt_revocation_still_enforced` | `TestCoordFailure_OutOfBandCRDTRevocationDuringOutage` |

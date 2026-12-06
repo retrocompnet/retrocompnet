@@ -148,7 +148,7 @@ All three subnets are proved pairwise disjoint in `formal/Types.v` (`service_mgm
 | *Unallocated Reserve* | `10.192.0.0` – `10.252.255.255` | 3,997,696 | Reserved | Future expansion / buffer between client pool and management subnet |
 | *Avoided Low Space* | `10.0.0.0/9` (`10.0.0.0`–`10.127.255.255`) | — | Never used by RCN | Avoids collisions with common residential/corporate `10.0.x.x` LANs |
 
-> **Why `10.127.0.0/9` Was Retired:** `formal/Types.v` proves `design_pdf_cidr_misaligned` ($\text{ipv4}(10,127,0,0) \bmod 2^{23} \neq 0$) and `design_pdf_upper_slash9_overlaps_service` (`10.254.254.254` falls inside `10.128.0.0/9`). Adopting `10.128.0.0/10` guarantees CIDR alignment and strict isolation.
+> **Why `10.127.0.0/9` Was Retired:** `formal/Types.v` proves `design_pdf_cidr_misaligned` (`ipv4(10,127,0,0) mod 2^23 ≠ 0`) and `design_pdf_upper_slash9_overlaps_service` (`10.254.254.254` falls inside `10.128.0.0/9`). Adopting `10.128.0.0/10` guarantees CIDR alignment and strict isolation.
 
 ### 3.2 1:1 Bidirectional `nftables` NAT Model
 
@@ -234,14 +234,14 @@ Every vintage client machine—even a client-only Windows 98 PC—requires an ov
 
 At the end of each TTL period, health is evaluated using exact integer arithmetic (`PeriodHealthy`, avoiding floating-point and division-by-zero edge cases when `pings_total == 0`):
 
-$$\text{period\_healthy}(\text{pkt\_count}, \text{pings\_ok}, \text{pings\_total}) \iff (\text{pkt\_count} \ge 1) \land (\text{pings\_total} \ge 1) \land (\text{pings\_total} \le 2 \cdot \text{pings\_ok})$$
+`period_healthy(pkt_count, pings_ok, pings_total) ↔ (pkt_count ≥ 1) ∧ (pings_total ≥ 1) ∧ (pings_total ≤ 2 × pings_ok)`
 
 - **Healthy Period**: Promotes to `min(idx + 1, 5)` (saturating at `365` days).
 - **Unhealthy Period**: Demotes `idx + 1 -> idx`, or **deallocates (`None`)** from bucket `0` (`2` days).
 
 ### Reconciling the 596-Day Worst-Case Reclamation vs. 30-Day Neglect Policy
 
-`formal/AllocationTTL.v` proves `ttl_max_reclamation_days`: an idle IP starting at bucket `5` (`365` days) takes **exactly 596 days** ($365 + 148 + 54 + 20 + 7 + 2$) of consecutive unhealthy periods to step down to deallocation on its own. Meanwhile, RCN's operational neglect policy removes an Endpoint that fails to respond for **30 days**.
+`formal/AllocationTTL.v` proves `ttl_max_reclamation_days`: an idle IP starting at bucket `5` (`365` days) takes **exactly 596 days** (365 + 148 + 54 + 20 + 7 + 2) of consecutive unhealthy periods to step down to deallocation on its own. Meanwhile, RCN's operational neglect policy removes an Endpoint that fails to respond for **30 days**.
 
 To prevent orphaned allocations from lingering up to 1.63 years after an Endpoint disappears, `coord/store/sqlite.go` enforces `ON DELETE CASCADE` on `allocations(node_id)` referencing `peers(node_id)`: **revoking or 30-day-suspending an Endpoint immediately releases all of its child `10.128.0.0/10` client IPs in the same atomic epoch transition**.
 

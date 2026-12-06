@@ -69,14 +69,14 @@ Findings are grouped by severity and tied directly to `design.pdf` pages, the **
 - **Resolution:** Update `design.pdf` (or publish a canonical Markdown spec) to remove Ingress and Core router concepts, and replace the 6-VM Terraform topology with a lean HA Control/Services + stateless blind-relay stack.
 
 #### 2. Overlay IPv4 CIDR Bug & Diagram Typo
-- **Evidence:** `design.pdf` specifies `10.127.0.0/9` for dynamically allocated client overlay IPs (and lists `10.254.254.354` on the p. 2 diagram, an invalid octet $>255$ meant to be `10.254.254.254`).
+- **Evidence:** `design.pdf` specifies `10.127.0.0/9` for dynamically allocated client overlay IPs (and lists `10.254.254.354` on the p. 2 diagram, an invalid octet > 255 meant to be `10.254.254.254`).
 - **Formal Proof (`formal/Types.v` — 7 verified theorems):**
-  - `design_pdf_cidr_misaligned` proves $\text{ipv4}(10, 127, 0, 0) \bmod 2^{23} \neq 0$: `10.127.0.0/9` is unaligned (its aligned `/9` base is `10.0.0.0/9`, which collides with common residential/corporate `10.0.0.0/8` LANs).
+  - `design_pdf_cidr_misaligned` proves `ipv4(10, 127, 0, 0) mod 2^23 ≠ 0`: `10.127.0.0/9` is unaligned (its aligned `/9` base is `10.0.0.0/9`, which collides with common residential/corporate `10.0.0.0/8` LANs).
   - `design_pdf_upper_slash9_overlaps_service` proves the upper aligned `/9` (`10.128.0.0/9`) collides with both `10.253.0.0/16` (management) and `10.254.0.0/16` (services, including `10.254.254.254`).
 - **Resolution:** Adopt the formally verified disjoint partition from `formal/Types.v` (already encoded as the contract in `librcn-api/coord.proto`):
   - **Services:** `10.254.0.0/16` (`10.254.254.254` RPC/API, `10.254.254.253` DNS)
   - **Management:** `10.253.0.0/16` (65,534 Endpoint management IPs)
-  - **Clients:** **`10.128.0.0/10`** (`10.128.0.0`–`10.191.255.255`; $4{,}194{,}304$ IPs, strictly aligned, zero overlap with low `10.0.0.0/10` LANs or high management/service blocks). Fix `design.pdf` p. 2 typo to `10.254.254.254`.
+  - **Clients:** **`10.128.0.0/10`** (`10.128.0.0`–`10.191.255.255`; 4,194,304 IPs, strictly aligned, zero overlap with low `10.0.0.0/10` LANs or high management/service blocks). Fix `design.pdf` p. 2 typo to `10.254.254.254`.
 
 #### 3. P2P NAT Traversal Fails Under Symmetric NAT / CGNAT
 - **Evidence:** `design.pdf` assumes STUN discovery alone establishes direct WireGuard peer connectivity.
@@ -86,8 +86,8 @@ Findings are grouped by severity and tied directly to `design.pdf` pages, the **
   - `no_central_data_termination` proves that adding blind relay fallback leaves every field of `server` untouched, tags every queued relay packet `BlindRelay`, and prevents the relay (or any unregistered outsider) from delivering forged packets.
 - **Resolution:** Implement coordinated WireGuard UDP hole punching (ICE-like endpoint exchange via the coordination server + STUN) as the primary `DirectP2P` fast path, paired with a lightweight **DERP-style blind encrypted relay** over TCP/HTTPS 443 as a fallback forwarding opaque WireGuard ciphertext keyed solely by destination `wg_public_key`.
 
-#### 4. Full-Mesh $O(N)$ Scaling on Raspberry Pi 3 / Pi Zero Hardware
-- **Evidence:** In an $N$-node full WireGuard mesh, each Endpoint maintains $N - 1$ peer entries. If every Endpoint sends `PersistentKeepalive = 25s` to all $N - 1$ peers and polls full key-table snapshots frequently, CPU, RAM, and control bandwidth degrade on Pi Zero / Pi 3 hardware.
+#### 4. Full-Mesh `O(N)` Scaling on Raspberry Pi 3 / Pi Zero Hardware
+- **Evidence:** In an `N`-node full WireGuard mesh, each Endpoint maintains `N - 1` peer entries. If every Endpoint sends `PersistentKeepalive = 25s` to all `N - 1` peers and polls full key-table snapshots frequently, CPU, RAM, and control bandwidth degrade on Pi Zero / Pi 3 hardware.
 - **Resolution:**
   - **Lazy Handshakes:** Configure `PersistentKeepalive` **only** toward the Coordination/Services peer (and temporarily for actively communicating peers or hole-punching). WireGuard initiates handshakes on demand when a packet matches a peer's `AllowedIPs`.
   - **Efficient Sync:** Deliver key-table updates over a long-lived `WatchKeyTable` gRPC server-streaming connection using compressed snapshots (at ~120 bytes/peer uncompressed, 1,000 peers is ~120 KB raw / ~40 KB zstd-compressed).
