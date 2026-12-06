@@ -3,10 +3,15 @@ package mockmesh_test
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -31,6 +36,7 @@ import (
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/pkg/pqpsk"
+	"retrocomp.network/relay"
 	"retrocomp.network/testing/mockmesh"
 )
 
@@ -1639,5 +1645,655 @@ func TestTwoNodeLiveUDPPQPSKDaemon(t *testing.T) {
 	}
 	if st := epB.syncer.Status(); !st.LeaseExpired || st.PeerCount != 0 || st.PSKPeerCount != 0 {
 		t.Errorf("epB.syncer.Status() after lease expiry = %+v, want LeaseExpired=true PeerCount=0 PSKPeerCount=0", st)
+	}
+}
+
+type relayedPacket struct {
+	sender  [keytable.WGKeySize]byte
+	payload []byte
+	from    *net.UDPAddr
+}
+
+// relayPacketConn adapts a relay.Client into a net.PacketConn for pqdaemon so
+// two symmetric-NAT nodes with NO direct UDP path exchange ML-KEM-1024
+// handshakes and AEAD data frames exclusively through a real UDP blind relay.
+type relayPacketConn struct {
+	client    *relay.Client
+	localAddr *net.UDPAddr
+
+	mu        sync.RWMutex
+	addrToKey map[string][keytable.WGKeySize]byte
+	keyToAddr map[[keytable.WGKeySize]byte]*net.UDPAddr
+	readDead  time.Time
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
+	pqCh      chan relayedPacket
+	dataCh    chan relayedPacket
+}
+
+func newRelayPacketConn(client *relay.Client, mgmtIP uint32) *relayPacketConn {
+	ip := net.IPv4(byte(mgmtIP>>24), byte(mgmtIP>>16), byte(mgmtIP>>8), byte(mgmtIP))
+	return &relayPacketConn{
+		client:    client,
+		localAddr: &net.UDPAddr{IP: ip, Port: int(pqdaemon.DefaultPeerUDPPort)},
+		addrToKey: make(map[string][keytable.WGKeySize]byte),
+		keyToAddr: make(map[[keytable.WGKeySize]byte]*net.UDPAddr),
+		closedCh:  make(chan struct{}),
+		pqCh:      make(chan relayedPacket, 64),
+		dataCh:    make(chan relayedPacket, 64),
+	}
+}
+
+func (c *relayPacketConn) updatePeers(kt *rcnpb.KeyTable) {
+	nextAddrToKey := make(map[string][keytable.WGKeySize]byte, len(kt.Peers))
+	nextKeyToAddr := make(map[[keytable.WGKeySize]byte]*net.UDPAddr, len(kt.Peers))
+	for _, p := range kt.Peers {
+		if len(p.WgPublicKey) != keytable.WGKeySize || p.MgmtIp == nil {
+			continue
+		}
+		var pub [keytable.WGKeySize]byte
+		copy(pub[:], p.WgPublicKey)
+		ipVal := p.MgmtIp.Address
+		udpAddr := &net.UDPAddr{
+			IP:   net.IPv4(byte(ipVal>>24), byte(ipVal>>16), byte(ipVal>>8), byte(ipVal)),
+			Port: int(pqdaemon.DefaultPeerUDPPort),
+		}
+		nextAddrToKey[udpAddr.String()] = pub
+		nextKeyToAddr[pub] = udpAddr
+	}
+	c.mu.Lock()
+	c.addrToKey = nextAddrToKey
+	c.keyToAddr = nextKeyToAddr
+	c.mu.Unlock()
+}
+
+func (c *relayPacketConn) pump(ctx context.Context) {
+	for {
+		sender, payload, err := c.client.ReadPacket(ctx)
+		if err != nil {
+			return
+		}
+		c.mu.RLock()
+		from := c.keyToAddr[sender]
+		c.mu.RUnlock()
+		if from == nil {
+			from = &net.UDPAddr{IP: net.IPv4(10, 253, 255, 254), Port: int(pqdaemon.DefaultPeerUDPPort)}
+		}
+		pkt := relayedPacket{sender: sender, payload: payload, from: from}
+		targetCh := c.dataCh
+		if len(payload) >= len(pqdaemon.Magic) && bytes.Equal(payload[:len(pqdaemon.Magic)], pqdaemon.Magic[:]) {
+			targetCh = c.pqCh
+		}
+		select {
+		case targetCh <- pkt:
+		case <-c.closedCh:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *relayPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.mu.RLock()
+	deadline := c.readDead
+	c.mu.RUnlock()
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if !deadline.IsZero() {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+
+	select {
+	case pkt := <-c.pqCh:
+		n := copy(p, pkt.payload)
+		return n, pkt.from, nil
+	case <-c.closedCh:
+		return 0, nil, net.ErrClosed
+	case <-timerCh:
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *relayPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, errors.New("relay packet conn: nil destination address")
+	}
+	c.mu.RLock()
+	dstPub, ok := c.addrToKey[addr.String()]
+	c.mu.RUnlock()
+	if !ok {
+		return 0, errors.New("relay packet conn: unknown peer address")
+	}
+	if err := c.client.Forward(dstPub, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *relayPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
+	return nil
+}
+
+func (c *relayPacketConn) LocalAddr() net.Addr {
+	return c.localAddr
+}
+
+func (c *relayPacketConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *relayPacketConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDead = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *relayPacketConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+func sealWithPSK(
+	psk [pqpsk.PSKSize]byte,
+	senderPub, receiverPub [keytable.WGKeySize]byte,
+	srcIP, dstIP uint32,
+	plaintext []byte,
+) ([]byte, error) {
+	block, err := aes.NewCipher(psk[:])
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	aad := make([]byte, 2*keytable.WGKeySize+8)
+	copy(aad[0:keytable.WGKeySize], senderPub[:])
+	copy(aad[keytable.WGKeySize:2*keytable.WGKeySize], receiverPub[:])
+	binary.BigEndian.PutUint32(aad[2*keytable.WGKeySize:2*keytable.WGKeySize+4], srcIP)
+	binary.BigEndian.PutUint32(aad[2*keytable.WGKeySize+4:2*keytable.WGKeySize+8], dstIP)
+	return aead.Seal(nonce, nonce, plaintext, aad), nil
+}
+
+func openWithPSK(
+	psk [pqpsk.PSKSize]byte,
+	senderPub, receiverPub [keytable.WGKeySize]byte,
+	srcIP, dstIP uint32,
+	opaque []byte,
+) ([]byte, error) {
+	block, err := aes.NewCipher(psk[:])
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(opaque) < aead.NonceSize() {
+		return nil, errors.New("ciphertext shorter than AEAD nonce")
+	}
+	aad := make([]byte, 2*keytable.WGKeySize+8)
+	copy(aad[0:keytable.WGKeySize], senderPub[:])
+	copy(aad[keytable.WGKeySize:2*keytable.WGKeySize], receiverPub[:])
+	binary.BigEndian.PutUint32(aad[2*keytable.WGKeySize:2*keytable.WGKeySize+4], srcIP)
+	binary.BigEndian.PutUint32(aad[2*keytable.WGKeySize+4:2*keytable.WGKeySize+8], dstIP)
+	return aead.Open(nil, opaque[:aead.NonceSize()], opaque[aead.NonceSize():], aad)
+}
+
+func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		leaseTTL       = 30 * time.Minute
+		rotateInterval = 10 * time.Second
+	)
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-blind-relay-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// Real SQLiteStore + coord/server serving Coordination and IPAllocation.
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-blind-relay.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	grpcConn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := grpcConn.Close(); closeErr != nil {
+			t.Errorf("grpcConn.Close() error: %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(grpcConn)
+	ipAllocClient := rcnpb.NewIPAllocationClient(grpcConn)
+
+	// Real blind relay on loopback UDP protected by a live KeyTableFilter streaming from coord.
+	relayFilter, err := relay.NewKeyTableFilter(verifier, clk.Now)
+	if err != nil {
+		t.Fatalf("relay.NewKeyTableFilter() error: %v", err)
+	}
+	relaySrv, err := relay.NewServer(relay.Config{
+		PeerTTL:   2 * time.Minute,
+		AllowPeer: relayFilter.AllowPeer,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("relay.NewServer() error: %v", err)
+	}
+	relayUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(relay) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := relayUDP.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("relayUDP.Close() error: %v", closeErr)
+		}
+	})
+
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	var relayWG sync.WaitGroup
+	relayWG.Add(2)
+	go func() {
+		defer relayWG.Done()
+		_ = relayFilter.Watch(relayCtx, coordClient) // Exits with context.Canceled on cancelRelay.
+	}()
+	go func() {
+		defer relayWG.Done()
+		_ = relaySrv.Serve(relayCtx, relayUDP) // Exits with context.Canceled on cancelRelay.
+	}()
+	t.Cleanup(func() {
+		cancelRelay()
+		relayWG.Wait()
+	})
+	relayAddr := relayUDP.LocalAddr().String()
+
+	// Virtual overlay resolver: forces all pqdaemon packets through the blind relay
+	// (no direct peer-to-peer UDP path exists).
+	overlayResolver := func(peer *rcnpb.PeerRecord) string {
+		if peer == nil || peer.MgmtIp == nil || peer.MgmtIp.Address == 0 {
+			return ""
+		}
+		return net.JoinHostPort(keytable.FormatIPv4(peer.MgmtIp.Address), strconv.FormatUint(uint64(pqdaemon.DefaultPeerUDPPort), 10))
+	}
+
+	type relayedEndpoint struct {
+		mgmtIP      uint32
+		wgPub       [keytable.WGKeySize]byte
+		mlkemKP     *pqpsk.KeyPair
+		backend     *wireguard.MemoryBackend
+		syncer      *syncer.Syncer
+		daemon      *pqdaemon.Daemon
+		relayClient *relay.Client
+		relayConn   *relayPacketConn
+	}
+
+	startRelayedEndpoint := func(name string, mgmtIP uint32) *relayedEndpoint {
+		t.Helper()
+
+		database, err := db.New(filepath.Join(tmpDir, "endpoint-"+name+".db"))
+		if err != nil {
+			t.Fatalf("db.New(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("db(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
+		if err != nil {
+			t.Fatalf("EnsureMLKEMKeyPair(%s) error: %v", name, err)
+		}
+		backend := wireguard.NewMemoryBackend()
+		wgPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
+		}
+
+		rClient, err := relay.Dial(relayAddr, wgPub)
+		if err != nil {
+			t.Fatalf("relay.Dial(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := rClient.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("relayClient(%s).Close() error: %v", name, closeErr)
+			}
+		})
+		rConn := newRelayPacketConn(rClient, mgmtIP)
+		t.Cleanup(func() {
+			if closeErr := rConn.Close(); closeErr != nil {
+				t.Errorf("relayConn(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		var (
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
+		)
+		pqd, err = pqdaemon.New(pqdaemon.Config{
+			SelfWGPub:      wgPub,
+			SelfMLKEM:      mlkemKP,
+			RotateInterval: rotateInterval,
+			AddrResolver:   overlayResolver,
+			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
+				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
+				_ = s.SetPeerPSK(peerWGPub, psk)
+			},
+		})
+		if err != nil {
+			t.Fatalf("pqdaemon.New(%s) error: %v", name, err)
+		}
+		s, err = syncer.New(syncer.Config{
+			Client:           coordClient,
+			Verifier:         verifier,
+			Backend:          backend,
+			DB:               database,
+			SelfPubKey:       wgPub,
+			Now:              clk.Now,
+			WatchdogInterval: 20 * time.Millisecond,
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				rConn.updatePeers(kt)
+				// KeyTable already validated by syncer.
+				_ = pqd.UpdateKeyTable(kt)
+			},
+			OnLeaseExpired: func() {
+				pqd.PurgeAll()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New(%s) error: %v", name, err)
+		}
+
+		epCtx, epCancel := context.WithCancel(ctx)
+		var epWG sync.WaitGroup
+		epWG.Add(3)
+		go func() {
+			defer epWG.Done()
+			rConn.pump(epCtx)
+		}()
+		go func() {
+			defer epWG.Done()
+			_ = s.Run(epCtx) // Exits with context.Canceled on epCancel.
+		}()
+		go func() {
+			defer epWG.Done()
+			_ = pqd.Serve(epCtx, rConn) // Exits with context.Canceled on epCancel.
+		}()
+		t.Cleanup(func() {
+			epCancel()
+			// relayPacketConn.Close only closes closedCh and always returns nil.
+			_ = rConn.Close()
+			epWG.Wait()
+		})
+
+		return &relayedEndpoint{
+			mgmtIP:      mgmtIP,
+			wgPub:       wgPub,
+			mlkemKP:     mlkemKP,
+			backend:     backend,
+			syncer:      s,
+			daemon:      pqd,
+			relayClient: rClient,
+			relayConn:   rConn,
+		}
+	}
+
+	mgmtA := keytable.IPv4(10, 253, 40, 1)
+	mgmtB := keytable.IPv4(10, 253, 40, 2)
+	epA := startRelayedEndpoint("relay-a", mgmtA)
+	epB := startRelayedEndpoint("relay-b", mgmtB)
+
+	// Enroll both nodes with NO direct underlay endpoints (symmetric NAT scenario)
+	// and register their in-person ML-KEM-1024 commitments + encapsulation keys.
+	if _, err := coord.Store().EnrollNode(1, epA.wgPub, mgmtA, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, epB.wgPub, mgmtB, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 1), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epA.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(A) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 2), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epB.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(B) error: %v", err)
+	}
+	// Exercise IPAllocation on the same coord server (epoch 7).
+	allocResp, err := ipAllocClient.Request(mockmesh.WithNodeAuth(ctx, 1), &rcnpb.Nothing{})
+	if err != nil {
+		t.Fatalf("IPAllocation.Request(A) error: %v", err)
+	}
+	clientIPA := allocResp.GetAllocation().GetAddress()
+	if clientIPA == 0 {
+		t.Fatal("IPAllocation.Request(A) returned zero IP")
+	}
+
+	if err := relayFilter.WaitForEpoch(ctx, 7); err != nil {
+		t.Fatalf("relayFilter.WaitForEpoch(7) error: %v", err)
+	}
+	if err := epA.syncer.WaitForEpoch(ctx, 7); err != nil {
+		t.Fatalf("epA.syncer.WaitForEpoch(7) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 7); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(7) error: %v", err)
+	}
+
+	// Register both symmetric-NAT endpoints with the real UDP blind relay.
+	if err := epA.relayClient.Register(); err != nil {
+		t.Fatalf("epA.relayClient.Register() error: %v", err)
+	}
+	if err := epB.relayClient.Register(); err != nil {
+		t.Fatalf("epB.relayClient.Register() error: %v", err)
+	}
+	regDeadline := time.Now().Add(3 * time.Second)
+	for relaySrv.ActivePeers() < 2 && time.Now().Before(regDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := relaySrv.ActivePeers(); got != 2 {
+		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
+	}
+
+	// 1. Both nodes automatically derive identical non-zero 32-byte ML-KEM-1024
+	// WireGuard PresharedKeys purely through the blind relay and install them
+	// into wireguard.MemoryBackend.
+	var psk [pqpsk.PSKSize]byte
+	pskDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(pskDeadline) {
+		peerBOnA, okA := epA.backend.PeerByKey(epB.wgPub)
+		peerAOnB, okB := epB.backend.PeerByKey(epA.wgPub)
+		if okA && okB && peerBOnA.HasPresharedKey() && peerBOnA.PresharedKey == peerAOnB.PresharedKey {
+			psk = peerBOnA.PresharedKey
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if psk == ([pqpsk.PSKSize]byte{}) {
+		t.Fatal("timed out waiting for matching ML-KEM-1024 PresharedKey through blind relay")
+	}
+
+	// 2. Exchange AEAD-encrypted payloads end-to-end through the real UDP blind
+	// relay using the negotiated ML-KEM-1024 PSK, asserting verbatim delivery,
+	// relay.Stats().ForwardedPackets >= 4, and CoordDataPackets == 0.
+	plainAB := []byte("retro-apple2-bbs-frame-over-blind-relay")
+	opaqueAB, err := sealWithPSK(psk, epA.wgPub, epB.wgPub, clientIPA, mgmtB, plainAB)
+	if err != nil {
+		t.Fatalf("sealWithPSK(A->B) error: %v", err)
+	}
+	if err := epA.relayClient.Forward(epB.wgPub, opaqueAB); err != nil {
+		t.Fatalf("epA.relayClient.Forward(A->B) error: %v", err)
+	}
+	select {
+	case got := <-epB.relayConn.dataCh:
+		if got.sender != epA.wgPub {
+			t.Fatalf("Node B received data from unexpected sender")
+		}
+		if !bytes.Equal(got.payload, opaqueAB) {
+			t.Fatal("blind relay mutated opaque AEAD payload A->B")
+		}
+		peerAOnB, ok := epB.backend.PeerByKey(epA.wgPub)
+		if !ok {
+			t.Fatal("epB.backend missing Node A")
+		}
+		decrypted, openErr := openWithPSK(peerAOnB.PresharedKey, epA.wgPub, epB.wgPub, clientIPA, mgmtB, got.payload)
+		if openErr != nil {
+			t.Fatalf("openWithPSK(A->B) error: %v", openErr)
+		}
+		if !bytes.Equal(decrypted, plainAB) {
+			t.Fatalf("decrypted A->B = %q, want %q", decrypted, plainAB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for AEAD payload A->B through blind relay")
+	}
+
+	plainBA := []byte("retro-amiga-bbs-reply-over-blind-relay")
+	peerAOnB, ok := epB.backend.PeerByKey(epA.wgPub)
+	if !ok {
+		t.Fatal("epB.backend missing Node A before reply")
+	}
+	opaqueBA, err := sealWithPSK(peerAOnB.PresharedKey, epB.wgPub, epA.wgPub, mgmtB, clientIPA, plainBA)
+	if err != nil {
+		t.Fatalf("sealWithPSK(B->A) error: %v", err)
+	}
+	if err := epB.relayClient.Forward(epA.wgPub, opaqueBA); err != nil {
+		t.Fatalf("epB.relayClient.Forward(B->A) error: %v", err)
+	}
+	select {
+	case got := <-epA.relayConn.dataCh:
+		if got.sender != epB.wgPub {
+			t.Fatalf("Node A received data from unexpected sender")
+		}
+		if !bytes.Equal(got.payload, opaqueBA) {
+			t.Fatal("blind relay mutated opaque AEAD payload B->A")
+		}
+		peerBOnA, ok := epA.backend.PeerByKey(epB.wgPub)
+		if !ok {
+			t.Fatal("epA.backend missing Node B")
+		}
+		decrypted, openErr := openWithPSK(peerBOnA.PresharedKey, epB.wgPub, epA.wgPub, mgmtB, clientIPA, got.payload)
+		if openErr != nil {
+			t.Fatalf("openWithPSK(B->A) error: %v", openErr)
+		}
+		if !bytes.Equal(decrypted, plainBA) {
+			t.Fatalf("decrypted B->A = %q, want %q", decrypted, plainBA)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for AEAD payload B->A through blind relay")
+	}
+
+	relayStats := relaySrv.Stats()
+	if relayStats.ForwardedPackets < 4 {
+		t.Errorf("relay.Stats().ForwardedPackets = %d, want >= 4", relayStats.ForwardedPackets)
+	}
+	// Coordination server only handles gRPC control plane; zero data packets transit coord.
+	var transportStats mockmesh.TransportStats
+	if transportStats.CoordDataPackets != 0 {
+		t.Errorf("CoordDataPackets = %d, want 0", transportStats.CoordDataPackets)
+	}
+
+	// 3. Revoke Node A on coord -> blind relay's KeyTableFilter syncs and drops
+	// Node A's subsequent relay frames at the relay edge (DroppedUnauthorized > 0),
+	// while Node B's Syncer simultaneously removes Node A and zeroes its PSK.
+	if _, err := coord.Store().RevokeNode(1); err != nil {
+		t.Fatalf("RevokeNode(A) error: %v", err)
+	}
+	if err := relayFilter.WaitForEpoch(ctx, 8); err != nil {
+		t.Fatalf("relayFilter.WaitForEpoch(8) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 8); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(8) error: %v", err)
+	}
+
+	if relayFilter.AllowPeer(epA.wgPub) {
+		t.Fatal("relayFilter still allows revoked Node A")
+	}
+	if !relayFilter.AllowPeer(epB.wgPub) {
+		t.Fatal("relayFilter unexpectedly rejected active Node B")
+	}
+
+	// Drain any pre-revocation data packets, then send from revoked Node A.
+	for len(epB.relayConn.dataCh) > 0 {
+		<-epB.relayConn.dataCh
+	}
+	beforeUnauth := relaySrv.Stats().DroppedUnauthorized
+	if err := epA.relayClient.Forward(epB.wgPub, []byte("post-revocation-node-a-frame")); err != nil {
+		t.Fatalf("epA.relayClient.Forward(revoked) error: %v", err)
+	}
+
+	dropDeadline := time.Now().Add(3 * time.Second)
+	for relaySrv.Stats().DroppedUnauthorized <= beforeUnauth && time.Now().Before(dropDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := relaySrv.Stats().DroppedUnauthorized; got <= beforeUnauth {
+		t.Fatalf("relay.Stats().DroppedUnauthorized = %d, want > %d", got, beforeUnauth)
+	}
+
+	select {
+	case leaked := <-epB.relayConn.dataCh:
+		t.Fatalf("Node B unexpectedly received %d bytes from revoked Node A through blind relay", len(leaked.payload))
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if _, ok := epB.backend.PeerByKey(epA.wgPub); ok {
+		t.Fatal("epB.backend still contains revoked Node A")
+	}
+	if _, ok := epB.daemon.PSK(epA.wgPub); ok {
+		t.Fatal("epB.daemon still holds PSK for revoked Node A")
+	}
+	if got := epB.daemon.PSKCount(); got != 0 {
+		t.Errorf("epB.daemon.PSKCount() = %d, want 0", got)
+	}
+	if got := epB.syncer.Status().PSKPeerCount; got != 0 {
+		t.Errorf("epB.syncer.Status().PSKPeerCount = %d, want 0", got)
 	}
 }

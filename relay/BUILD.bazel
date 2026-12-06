@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "relay",
+    srcs = [
+        "client.go",
+        "protocol.go",
+        "server.go",
+    ],
+    importpath = "retrocomp.network/relay",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//librcn-api:go",
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "relay_test",
+    srcs = ["relay_test.go"],
+    deps = [
+        ":relay",
+        "//coord/server",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//test/bufconn",
+    ],
+)

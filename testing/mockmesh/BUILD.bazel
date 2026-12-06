@@ -34,6 +34,7 @@ go_test(
         "//librcn-api:go",
         "//pkg/keytable",
         "//pkg/pqpsk",
+        "//relay",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//credentials/insecure",
