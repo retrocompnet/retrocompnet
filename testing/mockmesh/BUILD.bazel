@@ -28,6 +28,7 @@ go_test(
         "//coord/server",
         "//coord/store",
         "//endpoint/db",
+        "//endpoint/pqdaemon",
         "//endpoint/syncer",
         "//endpoint/wireguard",
         "//librcn-api:go",

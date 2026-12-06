@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/endpoint/db"
+	"retrocomp.network/endpoint/pqdaemon"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
@@ -1321,5 +1323,321 @@ func TestTwoNodeOptionAMLKEMCommitmentAndWireGuardPSK(t *testing.T) {
 	wantPSKLine := "PresharedKey = " + base64.StdEncoding.EncodeToString(pskA[:])
 	if !strings.Contains(wgCfg, wantPSKLine) {
 		t.Fatalf("RenderWGConfig() missing %q:\n%s", wantPSKLine, wgCfg)
+	}
+}
+
+func TestTwoNodeLiveUDPPQPSKDaemon(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		leaseTTL       = 30 * time.Minute
+		rotateInterval = 150 * time.Millisecond
+	)
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-pqdaemon-live-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-pqdaemon.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error: %v", err)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(conn)
+
+	underlayResolver := func(peer *rcnpb.PeerRecord) string {
+		if peer == nil || len(peer.UnderlayEndpoints) == 0 {
+			return ""
+		}
+		ep := peer.UnderlayEndpoints[0]
+		return net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10))
+	}
+
+	type liveEndpoint struct {
+		db      *db.Database
+		backend *wireguard.MemoryBackend
+		wgPub   [keytable.WGKeySize]byte
+		mlkemKP *pqpsk.KeyPair
+		syncer  *syncer.Syncer
+		daemon  *pqdaemon.Daemon
+		udpConn net.PacketConn
+		udpPort uint32
+		cancel  context.CancelFunc
+		done    chan struct{}
+	}
+
+	startLiveEndpoint := func(name string) *liveEndpoint {
+		t.Helper()
+
+		database, err := db.New(filepath.Join(tmpDir, "endpoint-"+name+".db"))
+		if err != nil {
+			t.Fatalf("db.New(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("db(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
+		if err != nil {
+			t.Fatalf("EnsureMLKEMKeyPair(%s) error: %v", name, err)
+		}
+		backend := wireguard.NewMemoryBackend()
+		wgPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
+		}
+
+		udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := udpConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("udpConn(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		var (
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
+		)
+		pqd, err = pqdaemon.New(pqdaemon.Config{
+			SelfWGPub:      wgPub,
+			SelfMLKEM:      mlkemKP,
+			RotateInterval: rotateInterval,
+			AddrResolver:   underlayResolver,
+			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
+				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
+				_ = s.SetPeerPSK(peerWGPub, psk)
+			},
+		})
+		if err != nil {
+			t.Fatalf("pqdaemon.New(%s) error: %v", name, err)
+		}
+		s, err = syncer.New(syncer.Config{
+			Client:           coordClient,
+			Verifier:         verifier,
+			Backend:          backend,
+			DB:               database,
+			SelfPubKey:       wgPub,
+			Now:              clk.Now,
+			WatchdogInterval: 20 * time.Millisecond,
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				// KeyTable already validated by syncer.
+				_ = pqd.UpdateKeyTable(kt)
+			},
+			OnLeaseExpired: func() {
+				pqd.PurgeAll()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New(%s) error: %v", name, err)
+		}
+
+		epCtx, epCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		var epWG sync.WaitGroup
+		epWG.Add(2)
+		go func() {
+			defer epWG.Done()
+			_ = s.Run(epCtx) // Exits with context.Canceled on epCancel.
+		}()
+		go func() {
+			defer epWG.Done()
+			_ = pqd.Serve(epCtx, udpConn) // Exits with context.Canceled on epCancel.
+		}()
+		go func() {
+			epWG.Wait()
+			close(done)
+		}()
+
+		t.Cleanup(func() {
+			epCancel()
+			<-done
+		})
+
+		return &liveEndpoint{
+			db:      database,
+			backend: backend,
+			wgPub:   wgPub,
+			mlkemKP: mlkemKP,
+			syncer:  s,
+			daemon:  pqd,
+			udpConn: udpConn,
+			udpPort: uint32(udpConn.LocalAddr().(*net.UDPAddr).Port),
+			cancel:  epCancel,
+			done:    done,
+		}
+	}
+
+	epA := startLiveEndpoint("a")
+	epB := startLiveEndpoint("b")
+
+	// Enroll Node A and Node B with in-person ML-KEM-1024 commitments and their real loopback UDP ports.
+	if _, err := coord.Store().EnrollNode(1, epA.wgPub, keytable.IPv4(10, 253, 30, 1), []*rcnpb.UnderlayEndpoint{{Host: "127.0.0.1", Port: epA.udpPort}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, epB.wgPub, keytable.IPv4(10, 253, 30, 2), []*rcnpb.UnderlayEndpoint{{Host: "127.0.0.1", Port: epB.udpPort}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
+	}
+
+	// Register both ML-KEM-1024 encapsulation keys over real gRPC -> epochs 5 and 6.
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 1), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epA.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(A) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 2), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epB.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(B) error: %v", err)
+	}
+
+	if err := epA.syncer.WaitForEpoch(ctx, 6); err != nil {
+		t.Fatalf("epA.syncer.WaitForEpoch(6) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 6); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(6) error: %v", err)
+	}
+
+	waitMatchingBackendPSK := func(left, right *liveEndpoint, prev [pqpsk.PSKSize]byte) [pqpsk.PSKSize]byte {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			peerR, okL := left.backend.PeerByKey(right.wgPub)
+			peerL, okR := right.backend.PeerByKey(left.wgPub)
+			if okL && okR &&
+				peerR.HasPresharedKey() &&
+				peerR.PresharedKey == peerL.PresharedKey &&
+				peerR.PresharedKey != prev {
+				return peerR.PresharedKey
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		peerR, okL := left.backend.PeerByKey(right.wgPub)
+		peerL, okR := right.backend.PeerByKey(left.wgPub)
+		t.Fatalf("timed out waiting for matching backend PSK (okL=%v okR=%v pskL=%x pskR=%x prev=%x)",
+			okL, okR, peerR.PresharedKey, peerL.PresharedKey, prev)
+		return [pqpsk.PSKSize]byte{}
+	}
+
+	// 1. Both WireGuard MemoryBackends automatically receive identical non-zero 32-byte PSKs over live UDP.
+	firstPSK := waitMatchingBackendPSK(epA, epB, [pqpsk.PSKSize]byte{})
+	if got := epA.syncer.Status().PSKPeerCount; got != 1 {
+		t.Errorf("epA.syncer.Status().PSKPeerCount = %d, want 1", got)
+	}
+	if got := epB.syncer.Status().PSKPeerCount; got != 1 {
+		t.Errorf("epB.syncer.Status().PSKPeerCount = %d, want 1", got)
+	}
+
+	// 2. Subsequent rotation tick installs a fresh, different matching 32-byte PSK on both nodes.
+	secondPSK := waitMatchingBackendPSK(epA, epB, firstPSK)
+	if secondPSK == firstPSK {
+		t.Fatalf("rotated PSK did not change: %x", secondPSK)
+	}
+
+	// 3. Revoking Node A automatically removes Node A and zeroes its PSK on Node B.
+	if _, err := coord.Store().RevokeNode(1); err != nil {
+		t.Fatalf("RevokeNode(A) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 7); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(7) error: %v", err)
+	}
+	if _, ok := epB.backend.PeerByKey(epA.wgPub); ok {
+		t.Fatal("epB.backend still contains revoked Node A")
+	}
+	if _, ok := epB.daemon.PSK(epA.wgPub); ok {
+		t.Fatal("epB.daemon still holds PSK for revoked Node A")
+	}
+	if got := epB.daemon.PSKCount(); got != 0 {
+		t.Errorf("epB.daemon.PSKCount() after Node A revocation = %d, want 0", got)
+	}
+	if got := epB.syncer.Status().PSKPeerCount; got != 0 {
+		t.Errorf("epB.syncer.Status().PSKPeerCount after Node A revocation = %d, want 0", got)
+	}
+
+	// 4. Enroll Node C, establish live UDP PSK with Node B, partition Node B, advance
+	// clock past LEASE_TTL, and verify CheckLease purges BOTH backend peers AND daemon PSKs.
+	epC := startLiveEndpoint("c")
+	if _, err := coord.Store().EnrollNode(3, epC.wgPub, keytable.IPv4(10, 253, 30, 3), []*rcnpb.UnderlayEndpoint{{Host: "127.0.0.1", Port: epC.udpPort}}, "eu-west"); err != nil {
+		t.Fatalf("EnrollNode(C) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(3, epC.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(C) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 3), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epC.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(C) error: %v", err)
+	}
+
+	if err := epB.syncer.WaitForEpoch(ctx, 10); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(10) error: %v", err)
+	}
+	if err := epC.syncer.WaitForEpoch(ctx, 10); err != nil {
+		t.Fatalf("epC.syncer.WaitForEpoch(10) error: %v", err)
+	}
+	_ = waitMatchingBackendPSK(epB, epC, [pqpsk.PSKSize]byte{})
+	if got := epB.daemon.PSKCount(); got != 1 {
+		t.Fatalf("epB.daemon.PSKCount() with Node C = %d, want 1", got)
+	}
+
+	// Partition Node B from coord and UDP network, then expire its lease fail-closed.
+	epB.cancel()
+	<-epB.done
+
+	clk.Advance(leaseTTL + time.Second)
+	expired, err := epB.syncer.CheckLease()
+	if err != nil || !expired {
+		t.Fatalf("epB.syncer.CheckLease() = (%v, %v), want (true, nil)", expired, err)
+	}
+	if got := epB.backend.Peers(); len(got) != 0 {
+		t.Errorf("epB.backend.Peers() after lease expiry = %+v, want empty", got)
+	}
+	if got := epB.daemon.PSKCount(); got != 0 {
+		t.Errorf("epB.daemon.PSKCount() after lease expiry = %d, want 0", got)
+	}
+	if st := epB.syncer.Status(); !st.LeaseExpired || st.PeerCount != 0 || st.PSKPeerCount != 0 {
+		t.Errorf("epB.syncer.Status() after lease expiry = %+v, want LeaseExpired=true PeerCount=0 PSKPeerCount=0", st)
 	}
 }
