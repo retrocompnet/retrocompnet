@@ -149,6 +149,28 @@ func TestValidateConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid_compact_and_concurrency_flags",
+			mutate: func(c *config) {
+				c.compactBroadcast = true
+				c.maxConcurrentFullSyncs = 32
+				c.reaperConcurrency = 8
+			},
+		},
+		{
+			name: "negative_max_concurrent_full_syncs",
+			mutate: func(c *config) {
+				c.maxConcurrentFullSyncs = -1
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative_reaper_concurrency",
+			mutate: func(c *config) {
+				c.reaperConcurrency = -1
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

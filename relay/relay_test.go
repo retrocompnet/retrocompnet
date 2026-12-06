@@ -926,7 +926,7 @@ func TestKeyTableFilterWatchLiveCoord(t *testing.T) {
 		t.Fatal("filter did not allow enrolled peers A and B")
 	}
 
-	// Revoke Node A and verify live Watch stream immediately cuts off A.
+	// Revoke Node A and verify live Watch stream immediately cuts off A via delta sync.
 	if _, err := st.RevokeNode(1); err != nil {
 		t.Fatalf("RevokeNode(A) error: %v", err)
 	}
@@ -938,6 +938,29 @@ func TestKeyTableFilterWatchLiveCoord(t *testing.T) {
 	}
 	if !filter.AllowPeer(keyB) {
 		t.Fatal("filter unexpectedly revoked active peer B")
+	}
+	if filter.DeltasApplied() == 0 {
+		t.Errorf("filter.DeltasApplied() = 0, want >= 1 via WatchKeyTableUpdates")
+	}
+
+	// Tampered delta must be rejected fail-closed without mutating epoch or allowlist.
+	if _, err := st.RefreshLease(); err != nil {
+		t.Fatalf("RefreshLease(epoch 4) error: %v", err)
+	}
+	if err := filter.WaitForEpoch(ctx, 4); err != nil {
+		t.Fatalf("filter.WaitForEpoch(4) error: %v", err)
+	}
+	if delta, ok := st.DeltaSince(3); ok {
+		badPayload := append([]byte(nil), delta.CanonicalPayload...)
+		badPayload[0] ^= 0xff
+		badDelta := &rcnpb.SignedKeyTableDelta{
+			CanonicalPayload: badPayload,
+			Signatures:       delta.Signatures,
+			SuiteVersion:     delta.SuiteVersion,
+		}
+		if err := filter.ApplySignedDelta(badDelta); err == nil {
+			t.Error("ApplySignedDelta(tampered) = nil error, want error")
+		}
 	}
 }
 

@@ -103,6 +103,9 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 	if len(p.MlkemPubkeySha256) > 0 && len(p.MlkemPubkeySha256) != MLKEMCommitmentSize {
 		return fmt.Errorf("%w: got %d bytes", ErrInvalidMLKEMCommitment, len(p.MlkemPubkeySha256))
 	}
+	if p.MlkemKeyRegistered && len(p.MlkemPubkeySha256) != MLKEMCommitmentSize {
+		return fmt.Errorf("%w: node %d", ErrMLKEMCommitmentMissing, p.NodeId)
+	}
 	if len(p.MlkemPublicKey) > 0 {
 		if len(p.MlkemPubkeySha256) != MLKEMCommitmentSize {
 			return fmt.Errorf("%w: node %d", ErrMLKEMCommitmentMissing, p.NodeId)

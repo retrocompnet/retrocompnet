@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
@@ -25,8 +30,8 @@ const (
 
 	serveReadDeadline       = 50 * time.Millisecond
 	udpReadBufferSize       = 65535
-	initialReconnectBackoff = 50 * time.Millisecond
-	maxReconnectBackoff     = 2 * time.Second
+	initialReconnectBackoff = 200 * time.Millisecond
+	maxReconnectBackoff     = 30 * time.Second
 	maxPruneInterval        = 30 * time.Second
 )
 
@@ -78,13 +83,16 @@ type KeyTableFilter struct {
 	verifier *keytable.Verifier
 	now      func() time.Time
 
-	applyMu sync.Mutex
+	applyMu      sync.Mutex
+	currentTable *rcnpb.KeyTable
 
-	mu          sync.RWMutex
-	epoch       uint64
-	expiresAt   time.Time
-	activePeers map[[keytable.WGKeySize]byte]struct{}
-	epochNotify chan struct{}
+	mu                sync.RWMutex
+	epoch             uint64
+	expiresAt         time.Time
+	activePeers       map[[keytable.WGKeySize]byte]struct{}
+	epochNotify       chan struct{}
+	deltasApplied     uint64
+	fullTablesApplied uint64
 }
 
 // NewKeyTableFilter constructs a KeyTableFilter backed by verifier. If now is
@@ -117,7 +125,46 @@ func (f *KeyTableFilter) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	if err != nil {
 		return err
 	}
+	f.applyVerifiedTableLocked(kt, false)
+	return nil
+}
 
+// ApplySignedDelta verifies sdelta fail-closed against the current verified
+// KeyTable, CRYPTO_SUITE_VERSION_V1, non-expired lease validity, strict epoch
+// monotonicity, and canonical full-table SHA-384 equivalence, then updates the
+// active allowlist.
+func (f *KeyTableFilter) ApplySignedDelta(sdelta *rcnpb.SignedKeyTableDelta) error {
+	f.applyMu.Lock()
+	defer f.applyMu.Unlock()
+
+	kt, err := f.verifier.VerifyAndApplyDelta(f.currentTable, sdelta, f.now())
+	if err != nil {
+		return err
+	}
+	if kt.Epoch <= f.Epoch() {
+		return fmt.Errorf("%w: got %d, last seen %d", keytable.ErrEpochRollback, kt.Epoch, f.Epoch())
+	}
+	f.applyVerifiedTableLocked(kt, true)
+	return nil
+}
+
+// ApplyUpdate applies either a full SignedKeyTable snapshot or a
+// SignedKeyTableDelta received from WatchKeyTableUpdates.
+func (f *KeyTableFilter) ApplyUpdate(upd *rcnpb.KeyTableUpdate) error {
+	if upd == nil {
+		return errors.New("relay: key table update is nil")
+	}
+	switch u := upd.Update.(type) {
+	case *rcnpb.KeyTableUpdate_FullTable:
+		return f.ApplySignedTable(u.FullTable)
+	case *rcnpb.KeyTableUpdate_Delta:
+		return f.ApplySignedDelta(u.Delta)
+	default:
+		return errors.New("relay: empty key table update")
+	}
+}
+
+func (f *KeyTableFilter) applyVerifiedTableLocked(kt *rcnpb.KeyTable, isDelta bool) {
 	nextPeers := make(map[[keytable.WGKeySize]byte]struct{}, len(kt.Peers))
 	for _, p := range kt.Peers {
 		var wgPub [keytable.WGKeySize]byte
@@ -125,14 +172,20 @@ func (f *KeyTableFilter) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 		nextPeers[wgPub] = struct{}{}
 	}
 
+	f.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+
 	f.mu.Lock()
 	f.epoch = kt.Epoch
 	f.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
 	f.activePeers = nextPeers
+	if isDelta {
+		f.deltasApplied++
+	} else {
+		f.fullTablesApplied++
+	}
 	close(f.epochNotify)
 	f.epochNotify = make(chan struct{})
 	f.mu.Unlock()
-	return nil
 }
 
 // AllowPeer reports whether wgPub is present in the latest verified KeyTable
@@ -151,37 +204,101 @@ func (f *KeyTableFilter) AllowPeer(wgPub [keytable.WGKeySize]byte) bool {
 	return ok
 }
 
-// Watch streams signed KeyTable updates from client via WatchKeyTable with
-// exponential reconnect backoff until ctx is canceled.
+// Watch streams signed KeyTable updates from client via WatchKeyTableUpdates
+// (delta sync with seamless full-snapshot fallback, falling back to
+// WatchKeyTable if unimplemented) using truncated exponential reconnect backoff
+// (200ms..30s) with full jitter until ctx is canceled.
 func (f *KeyTableFilter) Watch(ctx context.Context, client rcnpb.CoordinationClient) error {
 	if client == nil {
 		return ErrNilClient
 	}
 
-	backoff := initialReconnectBackoff
+	attempt := 0
+	forceFullSync := false
+	useLegacyWatch := false
 	for ctx.Err() == nil {
-		progressed, err := f.watchOnce(ctx, client)
+		var (
+			progressed bool
+			needFull   bool
+			err        error
+		)
+		if useLegacyWatch {
+			progressed, err = f.watchOnceLegacy(ctx, client)
+		} else {
+			progressed, needFull, err = f.watchOnceUpdates(ctx, client, forceFullSync)
+			if status.Code(err) == codes.Unimplemented {
+				useLegacyWatch = true
+				continue
+			}
+		}
 		if ctx.Err() != nil {
 			break
 		}
 		if progressed {
-			backoff = initialReconnectBackoff
+			attempt = 0
+			forceFullSync = false
 		}
-		// Keep retrying on stream errors or EOF until ctx is canceled.
-		_ = err
+		if needFull {
+			forceFullSync = true
+		}
 
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
+		delay := fullJitterBackoff(initialReconnectBackoff, maxReconnectBackoff, attempt)
+		attempt++
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
-		backoff = min(backoff*2, maxReconnectBackoff)
 	}
 	return ctx.Err()
 }
 
-func (f *KeyTableFilter) watchOnce(ctx context.Context, client rcnpb.CoordinationClient) (bool, error) {
+func (f *KeyTableFilter) deltaBaseEpoch() uint64 {
+	f.applyMu.Lock()
+	defer f.applyMu.Unlock()
+	if f.currentTable == nil {
+		return 0
+	}
+	return f.currentTable.Epoch
+}
+
+func (f *KeyTableFilter) watchOnceUpdates(ctx context.Context, client rcnpb.CoordinationClient, forceFullSync bool) (bool, bool, error) {
+	reqEpoch := uint64(0)
+	if !forceFullSync {
+		reqEpoch = f.deltaBaseEpoch()
+	}
+	stream, err := client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{
+		LastSeenEpoch: reqEpoch,
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("watch key table updates: %w", err)
+	}
+
+	progressed := false
+	for {
+		upd, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return progressed, false, io.EOF
+			}
+			return progressed, false, err
+		}
+		if applyErr := f.ApplyUpdate(upd); applyErr != nil {
+			if errors.Is(applyErr, keytable.ErrNilKeyTable) || errors.Is(applyErr, keytable.ErrDeltaBaseEpochMismatch) {
+				return progressed, true, applyErr
+			}
+			// Ignore invalid, rolled-back, or expired updates while keeping
+			// the stream open for a subsequent valid epoch (e.g. RefreshLease).
+			continue
+		}
+		progressed = true
+	}
+}
+
+func (f *KeyTableFilter) watchOnceLegacy(ctx context.Context, client rcnpb.CoordinationClient) (bool, error) {
 	stream, err := client.WatchKeyTable(ctx, &rcnpb.SyncRequest{
 		LastSeenEpoch: f.Epoch(),
 	})
@@ -205,6 +322,40 @@ func (f *KeyTableFilter) watchOnce(ctx context.Context, client rcnpb.Coordinatio
 		}
 		progressed = true
 	}
+}
+
+func fullJitterBackoff(base, maxDelay time.Duration, attempt int) time.Duration {
+	if base <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	capDelay := base
+	for range attempt {
+		if capDelay >= maxDelay/2 {
+			capDelay = maxDelay
+			break
+		}
+		capDelay *= 2
+	}
+	return time.Duration(rand.Int64N(int64(capDelay)))
+}
+
+// DeltasApplied returns the total number of verified SignedKeyTableDelta
+// updates applied by this filter.
+func (f *KeyTableFilter) DeltasApplied() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.deltasApplied
+}
+
+// FullTablesApplied returns the total number of verified full SignedKeyTable
+// snapshots applied by this filter.
+func (f *KeyTableFilter) FullTablesApplied() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.fullTablesApplied
 }
 
 // Epoch returns the highest verified KeyTable epoch applied by this filter.

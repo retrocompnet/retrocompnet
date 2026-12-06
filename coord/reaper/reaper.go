@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,10 @@ const (
 	// DefaultEndpointMetricsPort is the default TCP port where enrolled
 	// endpoints serve OpenMetrics telemetry at /metrics.
 	DefaultEndpointMetricsPort = 80
+
+	// DefaultMaxConcurrency is the default maximum number of peers scraped
+	// concurrently during a single Reaper sweep.
+	DefaultMaxConcurrency = 16
 
 	defaultHTTPTimeout  = 10 * time.Second
 	maxMetricsBodyBytes = 1 << 20
@@ -104,6 +109,14 @@ type Config struct {
 	// before automatic revocation. Zero defaults to DefaultNeglectTTL (30d).
 	NeglectTTL time.Duration
 
+	// MaxConcurrency bounds the number of concurrent peer scrapes during a
+	// sweep. Zero defaults to DefaultMaxConcurrency (16).
+	MaxConcurrency int
+
+	// ScrapeJitter optionally adds a uniform random delay in [0, ScrapeJitter)
+	// before each peer scrape to smooth request bursts. Zero disables jitter.
+	ScrapeJitter time.Duration
+
 	// Now returns the current clock time. When nil, defaults to time.Now.
 	Now func() time.Time
 
@@ -134,12 +147,14 @@ type Stats struct {
 // TTL transitions and revoke peers that remain unreachable strictly past
 // NeglectTTL. A Reaper is safe for concurrent use.
 type Reaper struct {
-	store      store.Store
-	scrape     ScrapeFunc
-	interval   time.Duration
-	neglectTTL time.Duration
-	now        func() time.Time
-	logger     *slog.Logger
+	store          store.Store
+	scrape         ScrapeFunc
+	interval       time.Duration
+	neglectTTL     time.Duration
+	maxConcurrency int
+	scrapeJitter   time.Duration
+	now            func() time.Time
+	logger         *slog.Logger
 
 	sweepMu  sync.Mutex
 	lastSeen map[uint64]time.Time
@@ -161,6 +176,12 @@ func New(cfg Config) (*Reaper, error) {
 	if cfg.NeglectTTL < 0 {
 		return nil, fmt.Errorf("%w: neglect TTL must be non-negative", ErrInvalidConfig)
 	}
+	if cfg.MaxConcurrency < 0 {
+		return nil, fmt.Errorf("%w: max concurrency must be non-negative", ErrInvalidConfig)
+	}
+	if cfg.ScrapeJitter < 0 {
+		return nil, fmt.Errorf("%w: scrape jitter must be non-negative", ErrInvalidConfig)
+	}
 
 	interval := cfg.Interval
 	if interval == 0 {
@@ -169,6 +190,10 @@ func New(cfg Config) (*Reaper, error) {
 	neglectTTL := cfg.NeglectTTL
 	if neglectTTL == 0 {
 		neglectTTL = DefaultNeglectTTL
+	}
+	maxConcurrency := cfg.MaxConcurrency
+	if maxConcurrency == 0 {
+		maxConcurrency = DefaultMaxConcurrency
 	}
 	scrape := cfg.Scrape
 	if scrape == nil {
@@ -184,13 +209,15 @@ func New(cfg Config) (*Reaper, error) {
 	}
 
 	return &Reaper{
-		store:      cfg.Store,
-		scrape:     scrape,
-		interval:   interval,
-		neglectTTL: neglectTTL,
-		now:        nowFn,
-		logger:     logger,
-		lastSeen:   make(map[uint64]time.Time),
+		store:          cfg.Store,
+		scrape:         scrape,
+		interval:       interval,
+		neglectTTL:     neglectTTL,
+		maxConcurrency: maxConcurrency,
+		scrapeJitter:   cfg.ScrapeJitter,
+		now:            nowFn,
+		logger:         logger,
+		lastSeen:       make(map[uint64]time.Time),
 	}, nil
 }
 
@@ -220,10 +247,12 @@ func (r *Reaper) SweepOnce(ctx context.Context) (SweepResult, error) {
 	}
 
 	activeIDs := make(map[uint64]struct{}, len(peers))
+	validPeers := make([]*rcnpb.PeerRecord, 0, len(peers))
 	for _, peer := range peers {
 		if peer == nil {
 			continue
 		}
+		validPeers = append(validPeers, peer)
 		activeIDs[peer.NodeId] = struct{}{}
 		if _, seen := r.lastSeen[peer.NodeId]; !seen {
 			r.lastSeen[peer.NodeId] = now
@@ -235,31 +264,75 @@ func (r *Reaper) SweepOnce(ctx context.Context) (SweepResult, error) {
 		}
 	}
 
+	type scrapeOutcome struct {
+		peer    *rcnpb.PeerRecord
+		scraped bool
+		metrics *EndpointMetrics
+		err     error
+	}
+	outcomes := make([]scrapeOutcome, len(validPeers))
+
+	workers := min(r.maxConcurrency, len(validPeers))
+	if workers > 0 {
+		jobs := make(chan int, len(validPeers))
+		for i := range validPeers {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					if r.scrapeJitter > 0 {
+						delay := time.Duration(rand.Int64N(int64(r.scrapeJitter)))
+						if delay > 0 && !sleepContext(ctx, delay) {
+							return
+						}
+					}
+					peer := validPeers[idx]
+					metrics, scrapeErr := r.scrape(ctx, peer)
+					outcomes[idx] = scrapeOutcome{
+						peer:    peer,
+						scraped: true,
+						metrics: metrics,
+						err:     scrapeErr,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	var (
 		res  SweepResult
 		errs []error
 	)
+	if err := ctx.Err(); err != nil {
+		// Context cancellation is a local shutdown signal, not peer neglect.
+		return res, err
+	}
 
-	for _, peer := range peers {
-		if peer == nil {
+	for _, out := range outcomes {
+		if !out.scraped {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
 
+		peer := out.peer
 		res.PeersScraped++
-		metrics, scrapeErr := r.scrape(ctx, peer)
-		if scrapeErr != nil && ctx.Err() != nil {
-			// Context cancellation is a local shutdown signal, not peer neglect.
-			return res, ctx.Err()
-		}
-
-		if scrapeErr == nil && metrics != nil && metrics.Up {
+		if out.err == nil && out.metrics != nil && out.metrics.Up {
 			r.lastSeen[peer.NodeId] = now
 			res.PeersAlive++
 
-			if evalErr := r.evaluatePeerAllocations(peer.NodeId, now, metrics, &res); evalErr != nil {
+			if evalErr := r.evaluatePeerAllocations(peer.NodeId, now, out.metrics, &res); evalErr != nil {
 				errs = append(errs, evalErr)
 			}
 			continue
@@ -289,6 +362,17 @@ func (r *Reaper) SweepOnce(ctx context.Context) (SweepResult, error) {
 
 	r.sweeps.Add(1)
 	return res, errors.Join(errs...)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (r *Reaper) evaluatePeerAllocations(nodeID uint64, now time.Time, metrics *EndpointMetrics, res *SweepResult) error {

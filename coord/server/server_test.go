@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,7 +75,11 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	return k
 }
 
-func startTestServer(t *testing.T) (rcnpb.CoordinationClient, *store.MemoryStore, *keytable.Verifier, *testClock) {
+func startTestServerWithOpts(
+	t *testing.T,
+	wrapStore func(store.Store) store.Store,
+	opts ...server.Option,
+) (rcnpb.CoordinationClient, *server.Server, *store.MemoryStore, *keytable.Verifier, *testClock) {
 	t.Helper()
 
 	signer, err := keytable.GenerateSignerV1("coord-e2e-v1")
@@ -86,12 +91,16 @@ func startTestServer(t *testing.T) (rcnpb.CoordinationClient, *store.MemoryStore
 		t.Fatalf("NewVerifier() error: %v", err)
 	}
 	clk := &testClock{now: time.Unix(1_700_000_000, 0).UTC()}
-	st, err := store.NewMemoryStore(signer, 24*time.Hour, clk.Now)
+	memStore, err := store.NewMemoryStore(signer, 24*time.Hour, clk.Now)
 	if err != nil {
 		t.Fatalf("NewMemoryStore() error: %v", err)
 	}
+	var st store.Store = memStore
+	if wrapStore != nil {
+		st = wrapStore(st)
+	}
 
-	srv, err := server.New(st, metadataNodeAuth{})
+	srv, err := server.New(st, metadataNodeAuth{}, opts...)
 	if err != nil {
 		t.Fatalf("server.New() error: %v", err)
 	}
@@ -130,7 +139,13 @@ func startTestServer(t *testing.T) (rcnpb.CoordinationClient, *store.MemoryStore
 		<-serveDone
 	})
 
-	return rcnpb.NewCoordinationClient(conn), st, verifier, clk
+	return rcnpb.NewCoordinationClient(conn), srv, memStore, verifier, clk
+}
+
+func startTestServer(t *testing.T) (rcnpb.CoordinationClient, *store.MemoryStore, *keytable.Verifier, *testClock) {
+	t.Helper()
+	client, _, st, verifier, clk := startTestServerWithOpts(t, nil)
+	return client, st, verifier, clk
 }
 
 func TestNewServerValidation(t *testing.T) {
@@ -439,5 +454,343 @@ func TestRegisterMLKEMKeyRPC(t *testing.T) {
 	}
 	if len(kt.Peers) != 1 || !bytes.Equal(kt.Peers[0].MlkemPublicKey, ek1) || !bytes.Equal(kt.Peers[0].MlkemPubkeySha256, commit1[:]) {
 		t.Fatalf("verified peer missing expected ML-KEM key/commitment: %+v", kt.Peers)
+	}
+}
+
+func TestGetPeerMLKEMKeyRPC(t *testing.T) {
+	t.Parallel()
+
+	client, _, st, verifier, clk := startTestServerWithOpts(t, nil)
+	st.SetCompactBroadcast(true)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	wgKey1 := testWGKey(71)
+	if _, err := st.EnrollNode(1, wgKey1, keytable.IPv4(10, 253, 7, 1), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	// Invalid args -> InvalidArgument.
+	if _, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("GetPeerMLKEMKey(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{WgPublicKey: []byte{1, 2, 3}}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("GetPeerMLKEMKey(short wg key) code = %v, want InvalidArgument", status.Code(err))
+	}
+
+	// Unknown or unregistered peer -> NotFound.
+	if _, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{NodeId: 404}); status.Code(err) != codes.NotFound {
+		t.Errorf("GetPeerMLKEMKey(unknown) code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{NodeId: 1}); status.Code(err) != codes.NotFound {
+		t.Errorf("GetPeerMLKEMKey(unregistered) code = %v, want NotFound", status.Code(err))
+	}
+
+	dk1, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024() error: %v", err)
+	}
+	ek1 := dk1.EncapsulationKey().Bytes()
+	commit1 := sha256.Sum256(ek1)
+
+	if _, err := st.SetMLKEMCommitment(1, commit1); err != nil {
+		t.Fatalf("SetMLKEMCommitment(1) error: %v", err)
+	}
+	if _, err := st.RegisterMLKEMKey(1, ek1); err != nil {
+		t.Fatalf("RegisterMLKEMKey(1) error: %v", err)
+	}
+
+	// Compact broadcast omits raw 1,568-byte key while flagging MlkemKeyRegistered.
+	skt, err := client.GetKeyTable(ctx, &rcnpb.SyncRequest{})
+	if err != nil {
+		t.Fatalf("GetKeyTable() error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable() error: %v", err)
+	}
+	if len(kt.Peers) != 1 || !kt.Peers[0].MlkemKeyRegistered || len(kt.Peers[0].MlkemPublicKey) != 0 {
+		t.Fatalf("compact GetKeyTable peer = %+v, want registered without raw key", kt.Peers[0])
+	}
+
+	// Fetch by node_id and by wg_public_key.
+	respByID, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{NodeId: 1})
+	if err != nil {
+		t.Fatalf("GetPeerMLKEMKey(node_id=1) error: %v", err)
+	}
+	if respByID.NodeId != 1 || !bytes.Equal(respByID.MlkemPublicKey, ek1) || !bytes.Equal(respByID.MlkemPubkeySha256, commit1[:]) {
+		t.Fatalf("GetPeerMLKEMKey(node_id=1) returned mismatched key/commit")
+	}
+
+	respByWG, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{WgPublicKey: wgKey1[:]})
+	if err != nil {
+		t.Fatalf("GetPeerMLKEMKey(wg_public_key) error: %v", err)
+	}
+	if respByWG.NodeId != 1 || !bytes.Equal(respByWG.MlkemPublicKey, ek1) || !bytes.Equal(respByWG.MlkemPubkeySha256, commit1[:]) {
+		t.Fatalf("GetPeerMLKEMKey(wg_public_key) returned mismatched key/commit")
+	}
+
+	// Revoked peer -> NotFound.
+	if _, err := st.RevokeNode(1); err != nil {
+		t.Fatalf("RevokeNode(1) error: %v", err)
+	}
+	if _, err := client.GetPeerMLKEMKey(ctx, &rcnpb.GetPeerMLKEMKeyRequest{NodeId: 1}); status.Code(err) != codes.NotFound {
+		t.Errorf("GetPeerMLKEMKey(revoked) code = %v, want NotFound", status.Code(err))
+	}
+}
+
+func TestWatchKeyTableUpdatesDeltaAndFallback(t *testing.T) {
+	t.Parallel()
+
+	client, srv, st, verifier, clk := startTestServerWithOpts(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Epoch 1: enroll node 1 before client connects.
+	if _, err := st.EnrollNode(1, testWGKey(81), keytable.IPv4(10, 253, 8, 1), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	stream, err := client.WatchKeyTableUpdates(watchCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates() error: %v", err)
+	}
+
+	// Initial frame for last_seen_epoch=0 must be a full SignedKeyTable snapshot.
+	upd1, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(initial) error: %v", err)
+	}
+	full := upd1.GetFullTable()
+	if full == nil {
+		t.Fatalf("initial update = %T, want FullTable", upd1.Update)
+	}
+	curKT, err := verifier.VerifySignedKeyTable(full, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(initial) error: %v", err)
+	}
+	if curKT.Epoch != 1 {
+		t.Fatalf("initial epoch = %d, want 1", curKT.Epoch)
+	}
+
+	// Epoch 2: enroll node 2 -> must arrive as SignedKeyTableDelta.
+	if _, err := st.EnrollNode(2, testWGKey(82), keytable.IPv4(10, 253, 8, 2), nil, "eu-central"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	upd2, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(epoch 2) error: %v", err)
+	}
+	delta2 := upd2.GetDelta()
+	if delta2 == nil {
+		t.Fatalf("epoch 2 update = %T, want Delta", upd2.Update)
+	}
+	curKT, err = verifier.VerifyAndApplyDelta(curKT, delta2, clk.Now())
+	if err != nil {
+		t.Fatalf("VerifyAndApplyDelta(epoch 2) error: %v", err)
+	}
+	if curKT.Epoch != 2 || len(curKT.Peers) != 2 {
+		t.Fatalf("after delta 2: epoch=%d peers=%d, want epoch=2 peers=2", curKT.Epoch, len(curKT.Peers))
+	}
+
+	// Epoch 3: revoke node 2 -> must arrive as SignedKeyTableDelta.
+	if _, err := st.RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	upd3, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(epoch 3) error: %v", err)
+	}
+	delta3 := upd3.GetDelta()
+	if delta3 == nil {
+		t.Fatalf("epoch 3 update = %T, want Delta", upd3.Update)
+	}
+	curKT, err = verifier.VerifyAndApplyDelta(curKT, delta3, clk.Now())
+	if err != nil {
+		t.Fatalf("VerifyAndApplyDelta(epoch 3) error: %v", err)
+	}
+	if curKT.Epoch != 3 || len(curKT.Peers) != 1 {
+		t.Fatalf("after delta 3: epoch=%d peers=%d, want epoch=3 peers=1", curKT.Epoch, len(curKT.Peers))
+	}
+	watchCancel()
+
+	// Catchup stream starting from epoch 1 receives contiguous deltas 1->2 and 2->3.
+	catchupCtx, catchupCancel := context.WithCancel(ctx)
+	defer catchupCancel()
+	catchupStream, err := client.WatchKeyTableUpdates(catchupCtx, &rcnpb.SyncRequest{LastSeenEpoch: 1})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates(catchup) error: %v", err)
+	}
+	catchupKT, err := verifier.VerifySignedKeyTable(full, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(base) error: %v", err)
+	}
+	for wantEp := uint64(2); wantEp <= 3; wantEp++ {
+		upd, err := catchupStream.Recv()
+		if err != nil {
+			t.Fatalf("catchup.Recv(epoch %d) error: %v", wantEp, err)
+		}
+		if upd.GetDelta() == nil {
+			t.Fatalf("catchup epoch %d update = %T, want Delta", wantEp, upd.Update)
+		}
+		catchupKT, err = verifier.VerifyAndApplyDelta(catchupKT, upd.GetDelta(), clk.Now())
+		if err != nil {
+			t.Fatalf("VerifyAndApplyDelta(catchup epoch %d) error: %v", wantEp, err)
+		}
+		if catchupKT.Epoch != wantEp {
+			t.Fatalf("catchup epoch = %d, want %d", catchupKT.Epoch, wantEp)
+		}
+	}
+	catchupCancel()
+
+	// Advance past DefaultDeltaHistorySize (64) to evict epoch 1 from ring buffer.
+	for range store.DefaultDeltaHistorySize + 5 {
+		if _, err := st.RefreshLease(); err != nil {
+			t.Fatalf("RefreshLease() error: %v", err)
+		}
+	}
+
+	// Lagged client requesting LastSeenEpoch=1 must fall back to FullTable snapshot.
+	lagCtx, lagCancel := context.WithCancel(ctx)
+	defer lagCancel()
+	lagStream, err := client.WatchKeyTableUpdates(lagCtx, &rcnpb.SyncRequest{LastSeenEpoch: 1})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates(lagged) error: %v", err)
+	}
+	lagUpd, err := lagStream.Recv()
+	if err != nil {
+		t.Fatalf("lagStream.Recv() error: %v", err)
+	}
+	if lagUpd.GetFullTable() == nil {
+		t.Fatalf("lagged client update = %T, want FullTable fallback", lagUpd.Update)
+	}
+	lagKT, err := verifier.VerifySignedKeyTable(lagUpd.GetFullTable(), clk.Now(), 1)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(lagged fallback) error: %v", err)
+	}
+	if lagKT.Epoch != uint64(3+store.DefaultDeltaHistorySize+5) {
+		t.Fatalf("lagged fallback epoch = %d, want %d", lagKT.Epoch, 3+store.DefaultDeltaHistorySize+5)
+	}
+
+	stats := srv.Stats()
+	if stats.FullSyncsServed < 2 {
+		t.Errorf("Stats().FullSyncsServed = %d, want >= 2", stats.FullSyncsServed)
+	}
+	if stats.DeltasServed < 4 {
+		t.Errorf("Stats().DeltasServed = %d, want >= 4", stats.DeltasServed)
+	}
+}
+
+type blockingLatestStore struct {
+	store.Store
+	entered chan struct{}
+	release chan struct{}
+	active  atomic.Int32
+	peak    atomic.Int32
+	block   atomic.Bool
+}
+
+func (b *blockingLatestStore) Latest() *rcnpb.SignedKeyTable {
+	if b.block.Load() {
+		cur := b.active.Add(1)
+		for {
+			prev := b.peak.Load()
+			if cur <= prev || b.peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		b.entered <- struct{}{}
+		<-b.release
+		b.active.Add(-1)
+	}
+	return b.Store.Latest()
+}
+
+func TestFullSyncBackpressureSemaphore(t *testing.T) {
+	t.Parallel()
+
+	// Validate invalid semaphore option values in server.New.
+	signer, err := keytable.GenerateSignerV1("opt-check")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	memSt, err := store.NewMemoryStore(signer, time.Hour, nil)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	if _, err := server.New(memSt, metadataNodeAuth{}, server.WithMaxConcurrentFullSyncs(0)); err == nil {
+		t.Error("server.New(maxConcurrentFullSyncs=0) = nil error, want error")
+	}
+	if _, err := server.New(memSt, metadataNodeAuth{}, server.WithFullSyncWaitTimeout(-time.Second)); err == nil {
+		t.Error("server.New(fullSyncWaitTimeout=-1s) = nil error, want error")
+	}
+
+	blocker := &blockingLatestStore{
+		entered: make(chan struct{}, 4),
+		release: make(chan struct{}),
+	}
+	blocker.block.Store(true)
+
+	client, srv, _, _, _ := startTestServerWithOpts(
+		t,
+		func(st store.Store) store.Store {
+			blocker.Store = st
+			return blocker
+		},
+		server.WithMaxConcurrentFullSyncs(2),
+		server.WithFullSyncWaitTimeout(30*time.Millisecond),
+	)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Saturate both full-sync slots.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, callErr := client.GetKeyTable(ctx, &rcnpb.SyncRequest{})
+			errCh <- callErr
+		}()
+	}
+	for range 2 {
+		select {
+		case <-blocker.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for full sync holders to enter Latest()")
+		}
+	}
+
+	// Third concurrent full sync must time out on the semaphore with ResourceExhausted.
+	if _, err := client.GetKeyTable(ctx, &rcnpb.SyncRequest{}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("GetKeyTable(saturated) code = %v, want ResourceExhausted", status.Code(err))
+	}
+	if got := blocker.peak.Load(); got > 2 {
+		t.Errorf("peak concurrent full syncs = %d, want <= 2", got)
+	}
+	if drops := srv.Stats().FullSyncBackpressureDrops; drops != 1 {
+		t.Errorf("FullSyncBackpressureDrops = %d, want 1", drops)
+	}
+
+	// Release holders and verify normal requests succeed again.
+	blocker.block.Store(false)
+	close(blocker.release)
+	wg.Wait()
+	close(errCh)
+	for callErr := range errCh {
+		if callErr != nil {
+			t.Errorf("held GetKeyTable() error = %v, want nil", callErr)
+		}
+	}
+
+	if _, err := client.GetKeyTable(ctx, &rcnpb.SyncRequest{}); err != nil {
+		t.Fatalf("GetKeyTable(after release) error: %v", err)
+	}
+	if served := srv.Stats().FullSyncsServed; served != 3 {
+		t.Errorf("FullSyncsServed = %d, want 3", served)
 	}
 }

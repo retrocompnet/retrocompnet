@@ -289,12 +289,16 @@ func (v *Verifier) VerifyPayloadV1(domain, keyID string, payload, ecdsaSig, mlds
 }
 
 func (v *Verifier) verifyV1Signatures(skt *rcnpb.SignedKeyTable) error {
-	if len(skt.Signatures) != 2 {
-		return fmt.Errorf("%w: V1 requires exactly 2 signatures, got %d", ErrInvalidSignatureSet, len(skt.Signatures))
+	return v.verifyV1SignaturesForDomain(V1DomainContext, skt.CanonicalPayload, skt.Signatures)
+}
+
+func (v *Verifier) verifyV1SignaturesForDomain(domain string, payload []byte, sigs []*rcnpb.Signature) error {
+	if len(sigs) != 2 {
+		return fmt.Errorf("%w: V1 requires exactly 2 signatures, got %d", ErrInvalidSignatureSet, len(sigs))
 	}
 
 	var ecdsaSig, mldsaSig *rcnpb.Signature
-	for _, sig := range skt.Signatures {
+	for _, sig := range sigs {
 		if sig == nil {
 			return fmt.Errorf("%w: nil signature entry", ErrInvalidSignatureSet)
 		}
@@ -320,7 +324,7 @@ func (v *Verifier) verifyV1Signatures(skt *rcnpb.SignedKeyTable) error {
 		return fmt.Errorf("%w: mismatched or empty key_id (%q vs %q)", ErrInvalidSignatureSet, ecdsaSig.KeyId, mldsaSig.KeyId)
 	}
 
-	return v.VerifyPayloadV1(V1DomainContext, ecdsaSig.KeyId, skt.CanonicalPayload, ecdsaSig.Signature, mldsaSig.Signature)
+	return v.VerifyPayloadV1(domain, ecdsaSig.KeyId, payload, ecdsaSig.Signature, mldsaSig.Signature)
 }
 
 func v1ECDSADigestForDomain(domain string, payload []byte) [sha512.Size384]byte {

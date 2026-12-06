@@ -23,6 +23,7 @@ go_test(
     srcs = [
         "generative_test.go",
         "mesh_test.go",
+        "thundering_herd_test.go",
     ],
     deps = [
         ":mockmesh",

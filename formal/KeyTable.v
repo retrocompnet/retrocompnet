@@ -317,3 +317,50 @@ Proof.
   - exact (lookup_by_node_complete commit_fn kt r1 Hwf Hin1).
   - exact (lookup_by_key_complete commit_fn kt r1 Hwf Hin1).
 Qed.
+
+(** ** Incremental Signed Key Table Deltas *)
+
+Record KeyTableDelta := {
+  kd_base_epoch : nat;
+  kd_new_epoch : nat;
+  kd_issued_at : nat;
+  kd_expires_at : nat;
+  kd_upserts : list PeerRecord;
+  kd_removals : list NodeId;
+}.
+
+Definition remove_nodes_from_list
+    (removals : list NodeId) (entries : list PeerRecord) : list PeerRecord :=
+  filter (fun r => negb (existsb (Nat.eqb r.(pr_node)) removals)) entries.
+
+Fixpoint upsert_peer (u : PeerRecord) (entries : list PeerRecord) : list PeerRecord :=
+  match entries with
+  | nil => [u]
+  | r :: rest =>
+      if Nat.eqb r.(pr_node) u.(pr_node)
+      then u :: rest
+      else r :: upsert_peer u rest
+  end.
+
+Fixpoint upsert_peers (upserts entries : list PeerRecord) : list PeerRecord :=
+  match upserts with
+  | nil => entries
+  | u :: rest => upsert_peers rest (upsert_peer u entries)
+  end.
+
+Definition apply_delta (base : KeyTable) (d : KeyTableDelta) : KeyTable := {|
+  kt_epoch := d.(kd_new_epoch);
+  kt_issued_at := d.(kd_issued_at);
+  kt_expires_at := d.(kd_expires_at);
+  kt_entries :=
+    upsert_peers d.(kd_upserts)
+      (remove_nodes_from_list d.(kd_removals) base.(kt_entries));
+|}.
+
+Definition DeltaValidFor
+    (commit_fn : MLKEMPubKey -> MLKEMCommit)
+    (base next : KeyTable) (d : KeyTableDelta) : Prop :=
+  d.(kd_base_epoch) = base.(kt_epoch) /\
+  base.(kt_epoch) < d.(kd_new_epoch) /\
+  apply_delta base d = next /\
+  WF_KeyTable commit_fn next.

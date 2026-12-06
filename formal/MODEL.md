@@ -7,11 +7,11 @@ All symbol names, state records, operational transitions, and theorem identifier
 | Module | File | Role |
 | :--- | :--- | :--- |
 | `RCN.Types` | `formal/Types.v` | Core identifier domains (including `MLKEMPubKey` & `MLKEMCommit`), IPv4 arithmetic, RFC1918 `10.0.0.0/8` subnet partition, CIDR bug proofs |
-| `RCN.KeyTable` | `formal/KeyTable.v` | Peer records (with Option A ML-KEM commitment & key fields), time-leased versioned key tables (`LEASE_TTL := 24`), well-formedness (`WF_KeyTable commit_fn`), cryptokey routing lookups |
+| `RCN.KeyTable` | `formal/KeyTable.v` | Peer records (with Option A ML-KEM commitment & key fields), time-leased versioned key tables (`LEASE_TTL := 24`), incremental `KeyTableDelta` / `apply_delta` / `DeltaValidFor`, well-formedness (`WF_KeyTable commit_fn`), cryptokey routing lookups |
 | `RCN.AllocationTTL` | `formal/AllocationTTL.v` | Dynamic client IP exponential TTL state machine and reclamation bounds |
-| `RCN.DistributedNetwork` | `formal/DistributedNetwork.v` | Asynchronous distributed state space (discrete clock + direct P2P + blind relay + Option A ML-KEM commitment binding) and 22-rule small-step operational semantics |
-| `RCN.Proofs` | `formal/Proofs.v` | Global inductive invariant (`SysInv commit_fn`) and 18 distributed safety, security, Option A ML-KEM binding, lease-bounded revocation, and connectivity theorems |
-| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 39 exported theorems |
+| `RCN.DistributedNetwork` | `formal/DistributedNetwork.v` | Asynchronous distributed state space (discrete clock + full snapshots + signed incremental deltas `DeltaMsg`/`net_deltas` + direct P2P + blind relay + Option A ML-KEM commitment binding) and 26-rule small-step operational semantics |
+| `RCN.Proofs` | `formal/Proofs.v` | Global inductive invariant (`SysInv commit_fn`) and 20 distributed safety, security, Option A ML-KEM binding, lease-bounded revocation, incremental delta sync, and connectivity theorems |
+| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 41 exported theorems |
 
 ---
 
@@ -21,11 +21,11 @@ RCN is a **distributed public-key overlay network** separated cleanly into two p
 
 1. **Control Plane (Central Coordination & Key-Distribution Server):**
    - Acts as the sole authority for subscriber enrollment, WireGuard public-key registration, key rotation, revocation, RFC1918 overlay IP allocation, and peer underlay endpoint (`IP:port`) discovery.
-   - Publishes **cryptographically signed, monotonically versioned, time-leased key tables** $T = (e, t_{\text{issued}}, t_{\text{expires}}, R)$ onto an untrusted, asynchronous control network, where every freshly minted table carries a fixed lease duration `LEASE_TTL := 24` and fails closed once `sys_time > kt_expires_at`.
+   - Publishes **cryptographically signed, monotonically versioned, time-leased key tables** $T = (e, t_{\text{issued}}, t_{\text{expires}}, R)$ and **signed incremental deltas** (`KeyTableDelta` bound to their authoritative target table via `full_table_sha384`) onto an untrusted, asynchronous control network, where every freshly minted table carries a fixed lease duration `LEASE_TTL := 24` and fails closed once `sys_time > kt_expires_at`.
    - **Never forwards or terminates subscriber data-plane packets.**
 
 2. **Data Plane (Direct Peer-to-Peer WireGuard Endpoint Mesh + Untrusted Blind Relay Fallback):**
-   - Each enrolled Endpoint synchronizes its local WireGuard peer table from authentic, unexpired control-plane snapshots whose epoch strictly exceeds its local high-water mark (`nd_max_epoch`).
+   - Each enrolled Endpoint synchronizes its local WireGuard peer table either from authentic, unexpired full control-plane snapshots (`Step_NodeSync`) or from authentic, unexpired signed incremental deltas (`Step_NodeSyncDelta`) whose epoch strictly exceeds its local high-water mark (`nd_max_epoch`) and whose resulting table matches the signed target digest (`full_table_sha384`).
    - Endpoints exchange encrypted traffic **directly peer-to-peer** (`DirectP2P`) over the underlay network using WireGuard **cryptokey routing**: every incoming and outgoing packet is bound to a unique peer public key and its `AllowedIPs` list (`pr_mgmt_ip :: pr_client_ips`).
    - When symmetric NAT or ISP CGNAT blocks direct UDP hole punching, Endpoints can route opaque, end-to-end encrypted WireGuard packets through a **DERP-style untrusted blind relay** (`BlindRelay`). The blind relay holds no registered node keys, never terminates WireGuard encryption, and never mutates central server state.
    - There are **no** centralized Ingress routers or BIRD Core transit routers in the data path.
@@ -136,6 +136,29 @@ Every table minted by the coordination server at global clock time $t = \text{sy
 
 Under `WF_KeyTable commit_fn T`, the three lookup functions—`lookup_by_node`, `lookup_by_key`, and `lookup_by_ip`—are both **sound** and **complete**, forming a well-defined cryptokey-routing correspondence between `(NodeId, PubKey)` and disjoint sets of overlay IPs. In particular, any management IP uniquely identifies the owning peer record, its `NodeId`, and its `PubKey` (`mgmt_ip_authenticates_node`).
 
+#### Incremental Signed Key Table Deltas (`KeyTableDelta`, `apply_delta`, `DeltaValidFor`)
+
+To avoid re-transmitting the entire peer table on every control-plane update, `KeyTable.v` formalizes incremental deltas:
+
+```coq
+Record KeyTableDelta := {
+  kd_base_epoch : nat;
+  kd_new_epoch : nat;
+  kd_issued_at : nat;
+  kd_expires_at : nat;
+  kd_upserts : list PeerRecord;
+  kd_removals : list NodeId;
+}.
+```
+
+Pure delta application `apply_delta (base : KeyTable) (d : KeyTableDelta) : KeyTable` removes all nodes listed in `kd_removals` from `base.(kt_entries)` (`remove_nodes_from_list`), replaces existing records or appends new records from `kd_upserts` (`upsert_peers` / `upsert_peer`), and updates `kt_epoch := d.(kd_new_epoch)`, `kt_issued_at := d.(kd_issued_at)`, and `kt_expires_at := d.(kd_expires_at)`.
+
+A delta `d` is valid between authentic tables `base` and `next` (`DeltaValidFor commit_fn base next d`) iff:
+
+$$d.\text{kd\_base\_epoch} = \text{base}.\text{kt\_epoch} \;\land\; \text{base}.\text{kt\_epoch} < d.\text{kd\_new\_epoch} \;\land\; \text{apply\_delta}(\text{base}, d) = \text{next} \;\land\; \text{WF\_KeyTable}(\text{commit\_fn}, \text{next}),$$
+
+directly modeling the Go verifier's cryptographic `full_table_sha384` + `ValidateKeyTable` checks.
+
 ---
 
 ### 2.3 Dynamic Allocation Exponential TTL State Machine (`AllocationTTL.v`)
@@ -173,7 +196,7 @@ Inductive TransitMode : Type :=
 | BlindRelay.
 ```
 
-The global system state `SysState` is a 6-tuple $\Sigma = (t, S, M, C, D, B)$:
+The global system state `SysState` is a 7-tuple $\Sigma = (t, S, M, C, \Delta, D, B)$:
 
 1. **Global Discrete Clock $t$ (`sys_time : nat`):**
    - Monotonically increasing discrete time (advanced by `Step_Tick`), used to timestamp issued leases (`kt_issued_at`, `kt_expires_at`) and key revocations (`t_rev`), and to enforce fail-closed lease expiry on Endpoints.
@@ -196,18 +219,21 @@ The global system state `SysState` is a 6-tuple $\Sigma = (t, S, M, C, D, B)$:
 4. **Asynchronous Control Network Pool $C$ (`net_ctrl : list ControlMsg`):**
    Each control message is `ControlMsg := { cm_signed : bool; cm_table : KeyTable }`, where `cm_signed = true` models an unforgeable cryptographic signature by the coordination server.
 
-5. **Asynchronous Data Network Pool $D$ (`net_data : list DataPacket`):**
+5. **Asynchronous Incremental Delta Pool $\Delta$ (`net_deltas : list DeltaMsg`):**
+   Each incremental delta message is `DeltaMsg := { dm_signed : bool; dm_delta : KeyTableDelta; dm_target : KeyTable }`, where an authentic signed delta (`dm_signed = true`) carries the authoritative target `dm_target ∈ srv_history` satisfying `DeltaValidFor commit_fn base dm_target dm_delta`, modeling cryptographic `full_table_sha384` binding to the exact post-delta table.
+
+6. **Asynchronous Data Network Pool $D$ (`net_data : list DataPacket`):**
    Each WireGuard data-plane packet is:
    `DataPacket := { dp_sender_pk; dp_receiver_pk; dp_src_ip; dp_dst_ip; dp_payload; dp_mode }`,
    where `dp_mode : TransitMode` distinguishes direct peer-to-peer underlay frames (`DirectP2P`) from frames relayed through the untrusted blind relay (`BlindRelay`).
 
-6. **Untrusted Blind Relay Queue $B$ (`net_relay : list DataPacket`):**
+7. **Untrusted Blind Relay Queue $B$ (`net_relay : list DataPacket`):**
    Models a DERP-style stateless encrypted packet relay. Endpoints behind symmetric NAT/CGNAT deposit `BlindRelay`-tagged encrypted packets into `net_relay` (`Step_SendViaBlindRelay`), and the relay blindly forwards opaque packets into `net_data` (`Step_BlindRelayForward`) without holding any node private keys or terminating tunnels.
 
 **Initial State (`init_state`):**
 - `sys_time = 0`.
 - `srv_epoch = 0`, `srv_table = empty_key_table` (`kt_epoch = 0, kt_issued_at = 0, kt_expires_at = 0, kt_entries = []`), `srv_revoked = []`, `srv_ever_keys = []`, `srv_history = [empty_key_table]`.
-- `nodes = fun _ => None`, `net_ctrl = []`, `net_data = []`, `net_relay = []`.
+- `nodes = fun _ => None`, `net_ctrl = []`, `net_deltas = []`, `net_data = []`, `net_relay = []`.
 
 ---
 
@@ -216,12 +242,13 @@ The global system state `SysState` is a 6-tuple $\Sigma = (t, S, M, C, D, B)$:
 The operational semantics `Step` explicitly models a hostile asynchronous network combining network faults, eclipses/partitions, an untrusted blind relay, and active Dolev-Yao adversaries:
 
 1. **Asynchronous Unreliable Network (Drop, Duplicate, Reorder, Partition):**
-   - Messages in `net_ctrl`, `net_data`, and `net_relay` are stored in unordered pools and read via set membership (`In cm st.(net_ctrl)`, `In pkt st.(net_data)`, `In pkt st.(net_relay)`) *without* removing them on receipt. This natively models arbitrary **reordering**, arbitrary **delay**, and unbounded **duplication / replay** across control, direct data, and relay channels.
-   - `Step_NetworkDropCtrl`, `Step_NetworkDropData`, and `Step_NetworkDropRelay` allow the network (or an active eclipse attacker) to drop any in-flight control, data, or relay message at any time—including indefinitely partitioning a victim Endpoint from the coordination server while `Step_Tick` advances `sys_time`.
+   - Messages in `net_ctrl`, `net_deltas`, `net_data`, and `net_relay` are stored in unordered pools and read via set membership (`In cm st.(net_ctrl)`, `In dm st.(net_deltas)`, `In pkt st.(net_data)`, `In pkt st.(net_relay)`) *without* removing them on receipt. This natively models arbitrary **reordering**, arbitrary **delay**, and unbounded **duplication / replay** across control, delta, direct data, and relay channels.
+   - `Step_NetworkDropCtrl`, `Step_NetworkDropDelta`, `Step_NetworkDropData`, and `Step_NetworkDropRelay` allow the network (or an active eclipse attacker) to drop any in-flight full control snapshot, incremental delta, data packet, or relay message at any time—including indefinitely partitioning a victim Endpoint from the coordination server while `Step_Tick` advances `sys_time`.
 
-2. **Control-Plane Forgery & Rollback / Replay Attacks:**
+2. **Control-Plane & Delta Forgery / Rollback / Replay Attacks:**
    - `Step_AdversaryForgeControl` allows an attacker to inject an **arbitrary** `KeyTable` (`forged_table`, even malformed or containing attacker keys or forged expiry timestamps) into `net_ctrl` with `cm_signed = false`.
-   - Because authentic older snapshots remain in `net_ctrl`, an attacker can also replay any previously signed stale key table (`cm_signed = true`, older `kt_epoch`) to attempt a **rollback attack** (e.g., to reinstate a revoked peer). `Step_NodeSync` defends against forgery, rollback, and expired-table replay by requiring `cm_signed = true`, `nd_max_epoch < cm_table.kt_epoch`, and `sys_time <= cm_table.kt_expires_at`.
+   - `Step_AdversaryForgeDelta` allows an attacker to inject an **arbitrary** `KeyTableDelta` and `forged_target` into `net_deltas` with `dm_signed = false`.
+   - Because authentic older snapshots and deltas remain in `net_ctrl` and `net_deltas`, an attacker can also replay any previously signed stale snapshot or delta to attempt a **rollback attack** (e.g., to reinstate a revoked peer) or apply an out-of-order delta against a mismatched base table. `Step_NodeSync` and `Step_NodeSyncDelta` defeat forgery, rollback, mismatched base application, and expired-lease replay by requiring `cm_signed = true` / `dm_signed = true`, strict epoch increase (`nd_max_epoch < kt_epoch` / `kd_base_epoch = nd_max_epoch /\ nd_max_epoch < kd_new_epoch`), unexpired leases (`sys_time <= kt_expires_at` / `kd_expires_at`), and exact target equality (`apply_delta nd_local_table dm_delta = dm_target`, modeling `full_table_sha384`).
 
 3. **Outsider & Untrusted-Relay Data-Plane Spoofing:**
    - `Step_AdversarySpoofData` allows an active attacker (including a malicious blind relay) holding any public key `adv_pk` never admitted by the server (`~ In adv_pk srv_ever_keys`) to inject arbitrary data packets claiming any `src_ip`, `dst_ip`, `recv_pk`, `payload`, and `dp_mode` (`DirectP2P` or `BlindRelay`).
@@ -239,7 +266,7 @@ The operational semantics `Step` explicitly models a hostile asynchronous networ
 
 The single-step relation `Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -> Prop`, its reflexive-transitive closure `Steps commit_fn : SysState -> SysState -> Prop` (`Steps_Refl`, `Steps_Snoc`), and reachability `Reachable commit_fn st := Steps commit_fn init_state st` are universally parameterized over an arbitrary commitment function `commit_fn`.
 
-All **22 transitions** of `Step commit_fn` are summarized below:
+All **26 transitions** of `Step commit_fn` are summarized below:
 
 | # | Transition | Category | Key Preconditions / Guards | State Effect |
 | :-: | :--- | :--- | :--- | :--- |
@@ -252,19 +279,23 @@ All **22 transitions** of `Step commit_fn` are summarized below:
 | 7 | `Step_SetMLKEMCommitment` | Server Control (Option A) | `lookup_by_node srv_table nid = Some r`; `r.(pr_mlkem_key) = None` | `srv_epoch++`; mint leased table recording NOC in-person commitment `pr_mlkem_commit := Some h` for `nid`; append to `srv_history`; emit signed `ControlMsg` |
 | 8 | `Step_RegisterMLKEMKey` | Server Control (Option A) | `lookup_by_node srv_table nid = Some r`; `r.(pr_mlkem_commit) = Some h`; `commit_fn mk = h`; `forall r' ∈ srv_table, r'.pr_node <> nid -> r'.pr_mlkem_key <> Some mk` | `srv_epoch++`; mint leased table registering `pr_mlkem_key := Some mk` for `nid`; append to `srv_history`; emit signed `ControlMsg` |
 | 9 | `Step_RefreshLease` | Server Control | *(none)* | `srv_epoch++`; re-sign current `kt_entries` with fresh lease `kt_issued_at := sys_time`, `kt_expires_at := sys_time + LEASE_TTL`; append to `srv_history`; emit signed `ControlMsg` |
-| 10 | `Step_Tick` | Clock | *(none)* | Advance global discrete clock `sys_time := S sys_time` (all other state unchanged) |
-| 11 | `Step_NodeSync` | Node Control | `nodes nid = Some nd`; `cm ∈ net_ctrl`; `cm.cm_signed = true`; `nd.nd_max_epoch < cm.cm_table.kt_epoch`; `sys_time <= cm.cm_table.kt_expires_at` | Install `nd_local_table := cm.cm_table` and advance `nd_max_epoch := cm.cm_table.kt_epoch` |
-| 12 | `Step_SendDirect` | Data Plane | `nodes nid = Some nd`; `sys_time <= nd_local_table.kt_expires_at`; `lookup_by_key nd_local_table nd_pubkey = Some self_rec`; `peer_owns_ip self_rec src_ip`; `lookup_by_ip nd_local_table dst_ip = Some peer_rec` | Emit `DataPacket` with `dp_sender_pk = nd_pubkey`, `dp_receiver_pk = peer_rec.pr_pubkey`, `dp_mode = DirectP2P` onto `net_data` (`server` unchanged) |
-| 13 | `Step_SendViaBlindRelay` | Data Plane (Relay) | Same guards as `Step_SendDirect` (including unexpired local lease `sys_time <= nd_local_table.kt_expires_at`) | Emit `DataPacket` with `dp_sender_pk = nd_pubkey`, `dp_receiver_pk = peer_rec.pr_pubkey`, `dp_mode = BlindRelay` onto `net_relay` (`server` unchanged) |
-| 14 | `Step_BlindRelayForward` | Data Plane (Relay) | `pkt ∈ net_relay`; `pkt.dp_mode = BlindRelay` | Forward opaque ciphertext `pkt` unmodified from `net_relay` to `net_data` (`server` and `nodes` unchanged) |
-| 15 | `Step_ReceiveDirect` | Data Plane | `nodes nid = Some nd`; `pkt ∈ net_data`; `sys_time <= nd_local_table.kt_expires_at`; `pkt.dp_receiver_pk = nd_pubkey`; `lookup_by_key nd_local_table pkt.dp_sender_pk = Some sender_rec`; `peer_owns_ip sender_rec pkt.dp_src_ip`; `lookup_by_key nd_local_table nd_pubkey = Some self_rec`; `peer_owns_ip self_rec pkt.dp_dst_ip` | Append `pkt` (whether `DirectP2P` or `BlindRelay`) to `nd.nd_delivered` (`server` unchanged) |
-| 16 | `Step_RevokedOrCompromisedSend` | Adversary | `(pk, e_rev, t_rev) ∈ srv_revoked` | Inject `DataPacket` with `dp_sender_pk = pk`, arbitrary `recv_pk, src_ip, dst_ip, payload, mode` into `net_data` |
-| 17 | `Step_RevokedOrCompromisedSendRelay` | Adversary | `(pk, e_rev, t_rev) ∈ srv_revoked` | Inject `DataPacket` with `dp_sender_pk = pk`, arbitrary `recv_pk, src_ip, dst_ip, payload`, `dp_mode = BlindRelay` into `net_relay` |
-| 18 | `Step_AdversaryForgeControl` | Adversary | *(none)* | Inject arbitrary `forged_table` with `cm_signed = false` into `net_ctrl` |
-| 19 | `Step_AdversarySpoofData` | Adversary | `adv_pk ∉ srv_ever_keys` | Inject `DataPacket` with `dp_sender_pk = adv_pk`, arbitrary `recv_pk, src_ip, dst_ip, payload, mode` into `net_data` |
-| 20 | `Step_NetworkDropCtrl` | Network Fault | `net_ctrl = l1 ++ cm :: l2` | Remove `cm` from `net_ctrl` (`net_ctrl := l1 ++ l2`) |
-| 21 | `Step_NetworkDropData` | Network Fault | `net_data = l1 ++ pkt :: l2` | Remove `pkt` from `net_data` (`net_data := l1 ++ l2`) |
-| 22 | `Step_NetworkDropRelay` | Network Fault | `net_relay = l1 ++ pkt :: l2` | Remove `pkt` from `net_relay` (`net_relay := l1 ++ l2`) |
+| 10 | `Step_PublishDelta` | Server Control (Delta) | `base ∈ srv_history`; `next ∈ srv_history`; `DeltaValidFor commit_fn base next d` | Emit signed `DeltaMsg` `{ dm_signed := true; dm_delta := d; dm_target := next }` onto `net_deltas` (`server` unchanged) |
+| 11 | `Step_Tick` | Clock | *(none)* | Advance global discrete clock `sys_time := S sys_time` (all other state unchanged) |
+| 12 | `Step_NodeSync` | Node Control | `nodes nid = Some nd`; `cm ∈ net_ctrl`; `cm.cm_signed = true`; `nd.nd_max_epoch < cm.cm_table.kt_epoch`; `sys_time <= cm.cm_table.kt_expires_at` | Install `nd_local_table := cm.cm_table` and advance `nd_max_epoch := cm.cm_table.kt_epoch` |
+| 13 | `Step_NodeSyncDelta` | Node Control (Delta) | `nodes nid = Some nd`; `dm ∈ net_deltas`; `dm.dm_signed = true`; `dm.dm_delta.kd_base_epoch = nd.nd_max_epoch`; `nd.nd_max_epoch < dm.dm_delta.kd_new_epoch`; `sys_time <= dm.dm_delta.kd_expires_at`; `apply_delta nd.nd_local_table dm.dm_delta = dm.dm_target` | Install `nd_local_table := apply_delta nd.nd_local_table dm.dm_delta` and advance `nd_max_epoch := dm.dm_delta.kd_new_epoch` |
+| 14 | `Step_SendDirect` | Data Plane | `nodes nid = Some nd`; `sys_time <= nd_local_table.kt_expires_at`; `lookup_by_key nd_local_table nd_pubkey = Some self_rec`; `peer_owns_ip self_rec src_ip`; `lookup_by_ip nd_local_table dst_ip = Some peer_rec` | Emit `DataPacket` with `dp_sender_pk = nd_pubkey`, `dp_receiver_pk = peer_rec.pr_pubkey`, `dp_mode = DirectP2P` onto `net_data` (`server` unchanged) |
+| 15 | `Step_SendViaBlindRelay` | Data Plane (Relay) | Same guards as `Step_SendDirect` (including unexpired local lease `sys_time <= nd_local_table.kt_expires_at`) | Emit `DataPacket` with `dp_sender_pk = nd_pubkey`, `dp_receiver_pk = peer_rec.pr_pubkey`, `dp_mode = BlindRelay` onto `net_relay` (`server` unchanged) |
+| 16 | `Step_BlindRelayForward` | Data Plane (Relay) | `pkt ∈ net_relay`; `pkt.dp_mode = BlindRelay` | Forward opaque ciphertext `pkt` unmodified from `net_relay` to `net_data` (`server` and `nodes` unchanged) |
+| 17 | `Step_ReceiveDirect` | Data Plane | `nodes nid = Some nd`; `pkt ∈ net_data`; `sys_time <= nd_local_table.kt_expires_at`; `pkt.dp_receiver_pk = nd_pubkey`; `lookup_by_key nd_local_table pkt.dp_sender_pk = Some sender_rec`; `peer_owns_ip sender_rec pkt.dp_src_ip`; `lookup_by_key nd_local_table nd_pubkey = Some self_rec`; `peer_owns_ip self_rec pkt.dp_dst_ip` | Append `pkt` (whether `DirectP2P` or `BlindRelay`) to `nd.nd_delivered` (`server` unchanged) |
+| 18 | `Step_RevokedOrCompromisedSend` | Adversary | `(pk, e_rev, t_rev) ∈ srv_revoked` | Inject `DataPacket` with `dp_sender_pk = pk`, arbitrary `recv_pk, src_ip, dst_ip, payload, mode` into `net_data` |
+| 19 | `Step_RevokedOrCompromisedSendRelay` | Adversary | `(pk, e_rev, t_rev) ∈ srv_revoked` | Inject `DataPacket` with `dp_sender_pk = pk`, arbitrary `recv_pk, src_ip, dst_ip, payload`, `dp_mode = BlindRelay` into `net_relay` |
+| 20 | `Step_AdversaryForgeControl` | Adversary | *(none)* | Inject arbitrary `forged_table` with `cm_signed = false` into `net_ctrl` |
+| 21 | `Step_AdversaryForgeDelta` | Adversary | *(none)* | Inject arbitrary `forged_delta` and `forged_target` with `dm_signed = false` into `net_deltas` |
+| 22 | `Step_AdversarySpoofData` | Adversary | `adv_pk ∉ srv_ever_keys` | Inject `DataPacket` with `dp_sender_pk = adv_pk`, arbitrary `recv_pk, src_ip, dst_ip, payload, mode` into `net_data` |
+| 23 | `Step_NetworkDropCtrl` | Network Fault | `net_ctrl = l1 ++ cm :: l2` | Remove `cm` from `net_ctrl` (`net_ctrl := l1 ++ l2`) |
+| 24 | `Step_NetworkDropDelta` | Network Fault | `net_deltas = l1 ++ dm :: l2` | Remove `dm` from `net_deltas` (`net_deltas := l1 ++ l2`) |
+| 25 | `Step_NetworkDropData` | Network Fault | `net_data = l1 ++ pkt :: l2` | Remove `pkt` from `net_data` (`net_data := l1 ++ l2`) |
+| 26 | `Step_NetworkDropRelay` | Network Fault | `net_relay = l1 ++ pkt :: l2` | Remove `pkt` from `net_relay` (`net_relay := l1 ++ l2`) |
 
 ---
 
@@ -272,7 +303,7 @@ All **22 transitions** of `Step commit_fn` are summarized below:
 
 ### 5.1 Global Inductive Invariant (`SysInv` in `Proofs.v`)
 
-The core verification result is `SysInv_reachable : forall commit_fn st, Reachable commit_fn st -> SysInv commit_fn st`, established by proving `SysInv_init` and `SysInv_step` across all **22 transitions**. `SysInv commit_fn st` bundles **13 structural invariants**:
+The core verification result is `SysInv_reachable : forall commit_fn st, Reachable commit_fn st -> SysInv commit_fn st`, established by proving `SysInv_init` and `SysInv_step` across all **26 transitions**. `SysInv commit_fn st` bundles **14 structural invariants**:
 
 1. `inv_empty_in_history` — `empty_key_table ∈ srv_history`.
 2. `inv_srv_table_in_history` — The server's current `srv_table` is in `srv_history`.
@@ -285,14 +316,15 @@ The core verification result is `SysInv_reachable : forall commit_fn st, Reachab
 9. `inv_revoked_enforced` — For every `(pk, e_rev, t_rev) ∈ srv_revoked` and every `kt ∈ srv_history` with `e_rev <= kt.kt_epoch`, `lookup_by_key kt pk = None`.
 10. `inv_revoked_pre_expiry` — For every `(pk, e_rev, t_rev) ∈ srv_revoked` and every pre-revocation table `kt ∈ srv_history` with `kt.kt_epoch < e_rev`, `kt.kt_expires_at <= t_rev + LEASE_TTL`.
 11. `inv_signed_ctrl_in_history` — Every signed message in `net_ctrl` (`cm_signed = true`) carries a table in `srv_history`.
-12. `inv_net_relay_mode` — Every in-flight packet queued in `net_relay` carries `dp_mode = BlindRelay`.
-13. `inv_nodes` — Every enrolled node `nd` holds `nd_local_table ∈ srv_history` with `nd_local_table.kt_epoch = nd_max_epoch`, and every delivered packet in `nd_delivered` is authenticated against some historical `kt ∈ srv_history` where `lookup_by_key kt dp_sender_pk = Some sender_rec` and `peer_owns_ip sender_rec dp_src_ip`.
+12. `inv_signed_delta_in_history` — Every signed delta in `net_deltas` (`dm_signed = true`) has some authentic `base ∈ srv_history` and authentic `dm_target ∈ srv_history` satisfying `DeltaValidFor commit_fn base dm_target dm_delta`.
+13. `inv_net_relay_mode` — Every in-flight packet queued in `net_relay` carries `dp_mode = BlindRelay`.
+14. `inv_nodes` — Every enrolled node `nd` holds `nd_local_table ∈ srv_history` with `nd_local_table.kt_epoch = nd_max_epoch`, and every delivered packet in `nd_delivered` is authenticated against some historical `kt ∈ srv_history` where `lookup_by_key kt dp_sender_pk = Some sender_rec` and `peer_owns_ip sender_rec dp_src_ip`.
 
 ---
 
-### 5.2 Complete Catalog of All 39 Verified Theorems
+### 5.2 Complete Catalog of All 41 Verified Theorems
 
-All **39 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
+All **41 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
 
 #### A. Addressing & CIDR Partition (`Types.v` — 7 Theorems)
 
@@ -330,7 +362,7 @@ All **39 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 20 | `ttl_unhealthy_dealloc_bound` | From any bucket `idx <= 5`, `S idx <= 6` consecutive unhealthy periods guarantee deallocation (`None`). |
 | 21 | `ttl_max_reclamation_days` | Worst-case step-down reclamation from bucket `5` takes exactly **596 days** (`365+148+54+20+7+2`). |
 
-#### D. Distributed Protocol Safety, Security, Option A ML-KEM Binding, Partitioned Revocation & Connectivity (`Proofs.v` — 18 Theorems)
+#### D. Distributed Protocol Safety, Security, Option A ML-KEM Binding, Incremental Delta Sync, Partitioned Revocation & Connectivity (`Proofs.v` — 20 Theorems)
 
 | # | Theorem Name | What It Proves & Engineering Significance |
 | :-: | :--- | :--- |
@@ -352,6 +384,8 @@ All **39 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 37 | `lease_refresh_restores_sync` | Even after arbitrary clock advancement (when all previously issued tables have expired), the server can execute `Step_RefreshLease` and any reachable node can immediately sync in 2 steps (`Step_RefreshLease` → `Step_NodeSync`) to a freshly leased, unexpired table. |
 | 38 | `mlkem_registration_preserves_commitment` | **Option A Commitment Binding:** For every `commit_fn`, every reachable state, every authentic table `kt ∈ srv_history`, and every synced node's `nd_local_table`, any peer record with `pr_mlkem_key = Some mk` MUST satisfy `pr_mlkem_commit = Some (commit_fn mk)`. No peer can ever inject an uncommitted or mismatched ML-KEM-1024 key into the mesh. |
 | 39 | `mlkem_keys_globally_unique` | **Option A Key Uniqueness:** For every `commit_fn`, every reachable state, every authentic table `kt ∈ srv_history`, and every synced node's `nd_local_table`, no two distinct peer records share the same registered ML-KEM-1024 public key. |
+| 40 | `delta_sync_preserves_authenticity_and_wf` | **Signed Incremental Delta Safety:** Applying any accepted `Step_NodeSyncDelta` yields a reachable state whose node local table (`apply_delta nd_local_table dm_delta`) lies in `srv_history`, satisfies `WF_KeyTable commit_fn`, and strictly increases `nd_max_epoch`. Every signed delta in `net_deltas` binds to an authentic well-formed target in `srv_history`, and unsigned/forged deltas injected via `Step_AdversaryForgeDelta` can never install an unauthenticated table onto any node. |
+| 41 | `delta_sync_enforces_revocation` | **Delta-Synced Revocation Enforcement:** Whenever a node advances via `Step_NodeSyncDelta` to `kd_new_epoch >= e_rev`, any revoked key `(pk, e_rev, t_rev)` is absent from `apply_delta nd_local_table d` (`lookup_by_key ... pk = None`), remains absent across all subsequent reachable states, and can never deliver packets to or receive packets routed from the synced node. |
 
 ---
 
@@ -399,6 +433,12 @@ Because an ML-KEM-1024 encapsulation key is 1,568 bytes (too large to transcribe
 2. **Online Full-Key Registration (`Step_RegisterMLKEMKey`):** Once online, the Endpoint uploads its full 1,568-byte ML-KEM-1024 public key `mk`. The coordination server accepts the registration if and only if the peer already has a recorded commitment `Some h`, `commit_fn mk = h`, and `mk` is not already registered to any other peer.
 3. **Verified Guarantees:** `mlkem_registration_preserves_commitment` and `mlkem_keys_globally_unique` prove (universally over *every* commitment function `commit_fn`, with zero axioms) that in every reachable state and every authentic server or node key table, every published ML-KEM-1024 public key matches the peer's in-person commitment and belongs to a unique peer—preventing post-quantum PSK-exchange key substitution even if an adversary later compromises the WireGuard classical layer before PQ registration.
 
+### 6.5 Signed Incremental `KeyTableDelta` Synchronization (`delta_sync_preserves_authenticity_and_wf`, `delta_sync_enforces_revocation`)
+Transmitting full `KeyTable` snapshots on every churn event scales poorly as mesh size grows, whereas naive unsigned or unanchored diffs risk state divergence or dropped revocations. The formal model captures RCN's signed incremental delta protocol:
+1. **Server-Side Target Binding (`Step_PublishDelta`, `DeltaValidFor`):** Every signed `DeltaMsg` emitted by the server binds `dm_delta` to an authentic target table `dm_target ∈ srv_history` satisfying `apply_delta base dm_delta = dm_target` and `WF_KeyTable commit_fn dm_target` (corresponding to the Go implementation's `full_table_sha384` + `ValidateKeyTable` check).
+2. **Endpoint Verification (`Step_NodeSyncDelta`):** An Endpoint accepts a delta only if `dm_signed = true`, `kd_base_epoch = nd_max_epoch`, `nd_max_epoch < kd_new_epoch`, `sys_time <= kd_expires_at`, and `apply_delta nd_local_table dm_delta = dm_target`. On any mismatch (e.g., missed intermediate delta or corrupted base state), the Endpoint rejects the delta and falls back to a full signed `KeyTable` sync (`Step_NodeSync`).
+3. **Verified Guarantees:** `delta_sync_preserves_authenticity_and_wf` proves that accepted deltas preserve authenticity (`srv_history`), well-formedness (`WF_KeyTable commit_fn`), strict epoch progress, and immunity to `Step_AdversaryForgeDelta`; `delta_sync_enforces_revocation` proves that delta-synced revocations take immediate and permanent effect across all future reachable states.
+
 ---
 
 ## 7. Building & Verifying the Formalization
@@ -413,7 +453,7 @@ make verify
 `make verify` runs three stages:
 1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, and `Verify.v`.
 2. `make check` — Runs the standalone `rocq check` kernel verifier across all six `.vo` object files.
-3. Re-runs `Verify.v` and prints `Closed under the global context` for all **39 theorems**, confirming zero axioms and zero admitted proofs.
+3. Re-runs `Verify.v` and prints `Closed under the global context` for all **41 theorems**, confirming zero axioms and zero admitted proofs.
 
 To clean compiled artifacts:
 

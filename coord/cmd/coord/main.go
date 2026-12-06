@@ -42,54 +42,60 @@ const (
 )
 
 var (
-	listenAddr          = flag.String("listen", ":9443", "gRPC listen address")
-	stunListenAddr      = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
-	dnsListenAddr       = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
-	endpointDNSPort     = flag.Uint("endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
-	dbPath              = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
-	keyFile             = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
-	autoGenKey          = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
-	pubOut              = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
-	leaseTTL            = flag.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
-	keyID               = flag.String("key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
-	maxIPsPerNode       = flag.Int("max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
-	tlsCert             = flag.String("tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
-	tlsKey              = flag.String("tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
-	tlsClientCA         = flag.String("tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
-	authMode            = flag.String("auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
-	enableReaper        = flag.Bool("enable-reaper", false, "enable automated client IP allocation TTL and 30-day peer neglect reaper")
-	reaperInterval      = flag.Duration("reaper-interval", reaper.DefaultInterval, "interval between allocation TTL and neglect reaper sweeps")
-	neglectTTL          = flag.Duration("neglect-ttl", reaper.DefaultNeglectTTL, "duration an unreachable peer may remain active before neglect revocation")
-	endpointMetricsPort = flag.Int("endpoint-metrics-port", reaper.DefaultEndpointMetricsPort, "TCP port where enrolled endpoints serve /metrics for the reaper")
+	listenAddr             = flag.String("listen", ":9443", "gRPC listen address")
+	stunListenAddr         = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	dnsListenAddr          = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
+	endpointDNSPort        = flag.Uint("endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
+	dbPath                 = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
+	keyFile                = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
+	autoGenKey             = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
+	pubOut                 = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
+	leaseTTL               = flag.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
+	keyID                  = flag.String("key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
+	maxIPsPerNode          = flag.Int("max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
+	tlsCert                = flag.String("tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
+	tlsKey                 = flag.String("tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
+	tlsClientCA            = flag.String("tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
+	authMode               = flag.String("auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
+	enableReaper           = flag.Bool("enable-reaper", false, "enable automated client IP allocation TTL and 30-day peer neglect reaper")
+	reaperInterval         = flag.Duration("reaper-interval", reaper.DefaultInterval, "interval between allocation TTL and neglect reaper sweeps")
+	neglectTTL             = flag.Duration("neglect-ttl", reaper.DefaultNeglectTTL, "duration an unreachable peer may remain active before neglect revocation")
+	endpointMetricsPort    = flag.Int("endpoint-metrics-port", reaper.DefaultEndpointMetricsPort, "TCP port where enrolled endpoints serve /metrics for the reaper")
+	compactBroadcast       = flag.Bool("compact-broadcast", false, "omit 1,568-byte ML-KEM-1024 public keys from broadcast KeyTables and deltas (peers fetch on demand via GetPeerMLKEMKey)")
+	maxConcurrentFullSyncs = flag.Int("max-concurrent-full-syncs", server.DefaultMaxConcurrentFullSyncs, "maximum concurrent full KeyTable snapshot syncs served simultaneously")
+	reaperConcurrency      = flag.Int("reaper-concurrency", reaper.DefaultMaxConcurrency, "maximum concurrent endpoint metrics scrapes during a reaper sweep")
 )
 
 type config struct {
-	listenAddr          string
-	stunListenAddr      string
-	dnsListenAddr       string
-	endpointDNSPort     uint
-	dnsAddrResolver     func(peer *rcnpb.PeerRecord) string
-	dnsReady            chan<- string
-	dnsZoneReady        chan<- *rcndns.ZoneStore
-	dnsSyncerReady      chan<- *dnsync.Syncer
-	storeReady          chan<- store.Store
-	dbPath              string
-	keyFile             string
-	autoGenKey          bool
-	pubOut              string
-	leaseTTL            time.Duration
-	keyID               string
-	maxIPsPerNode       int
-	tlsCert             string
-	tlsKey              string
-	tlsClientCA         string
-	authMode            string
-	enableReaper        bool
-	reaperInterval      time.Duration
-	neglectTTL          time.Duration
-	endpointMetricsPort int
-	reaperScrape        reaper.ScrapeFunc
-	reaperReady         chan<- *reaper.Reaper
+	listenAddr             string
+	stunListenAddr         string
+	dnsListenAddr          string
+	endpointDNSPort        uint
+	dnsAddrResolver        func(peer *rcnpb.PeerRecord) string
+	dnsReady               chan<- string
+	dnsZoneReady           chan<- *rcndns.ZoneStore
+	dnsSyncerReady         chan<- *dnsync.Syncer
+	storeReady             chan<- store.Store
+	dbPath                 string
+	keyFile                string
+	autoGenKey             bool
+	pubOut                 string
+	leaseTTL               time.Duration
+	keyID                  string
+	maxIPsPerNode          int
+	compactBroadcast       bool
+	maxConcurrentFullSyncs int
+	reaperConcurrency      int
+	tlsCert                string
+	tlsKey                 string
+	tlsClientCA            string
+	authMode               string
+	enableReaper           bool
+	reaperInterval         time.Duration
+	neglectTTL             time.Duration
+	endpointMetricsPort    int
+	reaperScrape           reaper.ScrapeFunc
+	reaperReady            chan<- *reaper.Reaper
 }
 
 func main() {
@@ -100,25 +106,28 @@ func main() {
 	defer stop()
 
 	cfg := config{
-		listenAddr:          *listenAddr,
-		stunListenAddr:      *stunListenAddr,
-		dnsListenAddr:       *dnsListenAddr,
-		endpointDNSPort:     *endpointDNSPort,
-		dbPath:              *dbPath,
-		keyFile:             *keyFile,
-		autoGenKey:          *autoGenKey,
-		pubOut:              *pubOut,
-		leaseTTL:            *leaseTTL,
-		keyID:               *keyID,
-		maxIPsPerNode:       *maxIPsPerNode,
-		tlsCert:             *tlsCert,
-		tlsKey:              *tlsKey,
-		tlsClientCA:         *tlsClientCA,
-		authMode:            *authMode,
-		enableReaper:        *enableReaper,
-		reaperInterval:      *reaperInterval,
-		neglectTTL:          *neglectTTL,
-		endpointMetricsPort: *endpointMetricsPort,
+		listenAddr:             *listenAddr,
+		stunListenAddr:         *stunListenAddr,
+		dnsListenAddr:          *dnsListenAddr,
+		endpointDNSPort:        *endpointDNSPort,
+		dbPath:                 *dbPath,
+		keyFile:                *keyFile,
+		autoGenKey:             *autoGenKey,
+		pubOut:                 *pubOut,
+		leaseTTL:               *leaseTTL,
+		keyID:                  *keyID,
+		maxIPsPerNode:          *maxIPsPerNode,
+		tlsCert:                *tlsCert,
+		tlsKey:                 *tlsKey,
+		tlsClientCA:            *tlsClientCA,
+		authMode:               *authMode,
+		enableReaper:           *enableReaper,
+		reaperInterval:         *reaperInterval,
+		neglectTTL:             *neglectTTL,
+		endpointMetricsPort:    *endpointMetricsPort,
+		compactBroadcast:       *compactBroadcast,
+		maxConcurrentFullSyncs: *maxConcurrentFullSyncs,
+		reaperConcurrency:      *reaperConcurrency,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("coordination server exited with error", "err", err)
@@ -132,6 +141,12 @@ func validateConfig(cfg config) error {
 	}
 	if cfg.maxIPsPerNode <= 0 {
 		return fmt.Errorf("max-ips-per-node must be positive, got %d", cfg.maxIPsPerNode)
+	}
+	if cfg.maxConcurrentFullSyncs < 0 {
+		return fmt.Errorf("max-concurrent-full-syncs must be non-negative, got %d", cfg.maxConcurrentFullSyncs)
+	}
+	if cfg.reaperConcurrency < 0 {
+		return fmt.Errorf("reaper-concurrency must be non-negative, got %d", cfg.reaperConcurrency)
 	}
 	if cfg.endpointDNSPort > 65535 {
 		return fmt.Errorf("endpoint-dns-port must be <= 65535, got %d", cfg.endpointDNSPort)
@@ -224,17 +239,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 	var st store.Store
 	if cfg.dbPath == "" {
-		st, err = store.NewMemoryStore(signer, cfg.leaseTTL, time.Now)
-		if err != nil {
-			return fmt.Errorf("initialize memory store: %w", err)
+		memStore, memErr := store.NewMemoryStore(signer, cfg.leaseTTL, time.Now)
+		if memErr != nil {
+			return fmt.Errorf("initialize memory store: %w", memErr)
 		}
-		logger.Info("using ephemeral in-memory coordination store")
+		memStore.SetCompactBroadcast(cfg.compactBroadcast)
+		st = memStore
+		logger.Info("using ephemeral in-memory coordination store", "compact_broadcast", cfg.compactBroadcast)
 	} else {
-		st, err = store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, time.Now)
-		if err != nil {
-			return fmt.Errorf("initialize sqlite store %q: %w", cfg.dbPath, err)
+		sqlStore, sqlErr := store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, time.Now)
+		if sqlErr != nil {
+			return fmt.Errorf("initialize sqlite store %q: %w", cfg.dbPath, sqlErr)
 		}
-		logger.Info("using persistent SQLite coordination store", "db_path", cfg.dbPath)
+		sqlStore.SetCompactBroadcast(cfg.compactBroadcast)
+		st = sqlStore
+		logger.Info("using persistent SQLite coordination store", "db_path", cfg.dbPath, "compact_broadcast", cfg.compactBroadcast)
 	}
 	defer func() {
 		if closeErr := st.Close(); closeErr != nil {
@@ -253,11 +272,13 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		return fmt.Errorf("initialize node authenticator: %w", err)
 	}
 
-	coordSrv, err := server.New(
-		st,
-		authn,
+	srvOpts := []server.Option{
 		server.WithMaxAllocationsPerNode(cfg.maxIPsPerNode),
-	)
+	}
+	if cfg.maxConcurrentFullSyncs > 0 {
+		srvOpts = append(srvOpts, server.WithMaxConcurrentFullSyncs(cfg.maxConcurrentFullSyncs))
+	}
+	coordSrv, err := server.New(st, authn, srvOpts...)
 	if err != nil {
 		return fmt.Errorf("initialize coordination server: %w", err)
 	}
@@ -348,15 +369,19 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	var allocReaper *reaper.Reaper
 	if cfg.enableReaper {
 		scrapeFn := cfg.reaperScrape
+		var scrapeJitter time.Duration
 		if scrapeFn == nil {
 			scrapeFn = reaper.HTTPScraper(nil, cfg.endpointMetricsPort)
+			scrapeJitter = 50 * time.Millisecond
 		}
 		allocReaper, err = reaper.New(reaper.Config{
-			Store:      st,
-			Scrape:     scrapeFn,
-			Interval:   cfg.reaperInterval,
-			NeglectTTL: cfg.neglectTTL,
-			Logger:     logger,
+			Store:          st,
+			Scrape:         scrapeFn,
+			Interval:       cfg.reaperInterval,
+			NeglectTTL:     cfg.neglectTTL,
+			MaxConcurrency: cfg.reaperConcurrency,
+			ScrapeJitter:   scrapeJitter,
+			Logger:         logger,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize allocation reaper: %w", err)

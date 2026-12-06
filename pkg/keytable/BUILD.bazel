@@ -4,6 +4,7 @@ go_library(
     name = "keytable",
     srcs = [
         "crypto.go",
+        "delta.go",
         "keyfile.go",
         "subnets.go",
         "ttl.go",
@@ -20,6 +21,7 @@ go_library(
 go_test(
     name = "keytable_test",
     srcs = [
+        "delta_test.go",
         "fuzz_test.go",
         "generative_test.go",
         "keyfile_test.go",

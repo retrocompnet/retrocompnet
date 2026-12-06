@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/mlkem"
 	"crypto/sha256"
@@ -73,11 +74,14 @@ type SQLiteStore struct {
 	leaseTTL time.Duration
 	now      func() time.Time
 
-	mu        sync.RWMutex
-	epoch     uint64
-	latest    *rcnpb.SignedKeyTable
-	subs      map[uint64]chan *rcnpb.SignedKeyTable
-	nextSubID uint64
+	mu               sync.RWMutex
+	epoch            uint64
+	latest           *rcnpb.SignedKeyTable
+	latestKT         *rcnpb.KeyTable
+	deltas           *deltaRing
+	compactBroadcast bool
+	subs             map[uint64]chan *rcnpb.SignedKeyTable
+	nextSubID        uint64
 }
 
 // NewSQLiteStore opens or creates the SQLite coordination database at dbPath.
@@ -124,6 +128,7 @@ func NewSQLiteStore(dbPath string, signer *keytable.SignerV1, leaseTTL time.Dura
 		signer:   signer,
 		leaseTTL: leaseTTL,
 		now:      now,
+		deltas:   newDeltaRing(DefaultDeltaHistorySize),
 		subs:     make(map[uint64]chan *rcnpb.SignedKeyTable),
 	}
 
@@ -132,6 +137,16 @@ func NewSQLiteStore(dbPath string, signer *keytable.SignerV1, leaseTTL time.Dura
 		return nil, err
 	}
 	return s, nil
+}
+
+// SetCompactBroadcast configures whether subsequent broadcast KeyTables and
+// KeyTableDeltas omit 1,568-byte ML-KEM-1024 public keys while keeping
+// MlkemKeyRegistered and the 32-byte SHA-256 commitment. Full ML-KEM keys
+// remain persisted in SQLite for GetPeerMLKEMKey.
+func (s *SQLiteStore) SetCompactBroadcast(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.compactBroadcast = enabled
 }
 
 func (s *SQLiteStore) initSchemaAndLoadMeta() error {
@@ -181,6 +196,7 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 		committed = true
 		s.epoch = 0
 		s.latest = signed
+		s.latestKT = initTable
 		return nil
 
 	case err != nil:
@@ -205,6 +221,7 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	committed = true
 	s.epoch = persistedEpoch
 	s.latest = signed
+	s.latestKT = kt
 	return nil
 }
 
@@ -281,7 +298,7 @@ func (s *SQLiteStore) EnrollNode(
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -289,8 +306,8 @@ func (s *SQLiteStore) EnrollNode(
 		return nil, fmt.Errorf("commit enroll tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // AllocateClientIP assigns clientIP to nodeID atomically in SQLite.
@@ -334,7 +351,7 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 		return nil, fmt.Errorf("insert allocation: %w", err)
 	}
 
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -342,8 +359,8 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 		return nil, fmt.Errorf("commit allocate tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // AllocateNextClientIP picks the lowest unused client host IP starting at
@@ -392,7 +409,7 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 		return AllocationInfo{}, nil, fmt.Errorf("insert next allocation: %w", err)
 	}
 
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return AllocationInfo{}, nil, err
 	}
@@ -400,7 +417,7 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 		return AllocationInfo{}, nil, fmt.Errorf("commit allocate-next tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
+	s.publishCommittedLocked(cand)
 
 	info := AllocationInfo{
 		Address:         nextIP,
@@ -409,7 +426,7 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 		BucketIdx:       0,
 		LastEvaluatedAt: ts,
 	}
-	return info, cloneSignedKeyTable(signed), nil
+	return info, cloneSignedKeyTable(cand.signed), nil
 }
 
 // ReleaseClientIP releases clientIP owned by nodeID atomically in SQLite.
@@ -446,7 +463,7 @@ func (s *SQLiteStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.Si
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -454,8 +471,8 @@ func (s *SQLiteStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.Si
 		return nil, fmt.Errorf("commit release tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // ListAllocations returns all client IP allocations held by nodeID sorted by
@@ -554,7 +571,7 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 		return false, 0, nil, fmt.Errorf("delete expired allocation: %w", err)
 	}
 	newEpoch := s.epoch + 1
-	signedTable, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return false, 0, nil, err
 	}
@@ -562,8 +579,8 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 		return false, 0, nil, fmt.Errorf("commit ttl deallocation tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signedTable)
-	return true, 0, cloneSignedKeyTable(signedTable), nil
+	s.publishCommittedLocked(cand)
+	return true, 0, cloneSignedKeyTable(cand.signed), nil
 }
 
 // UpdateUnderlay replaces nodeID's advertised underlay endpoints atomically.
@@ -601,7 +618,7 @@ func (s *SQLiteStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -609,8 +626,8 @@ func (s *SQLiteStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 		return nil, fmt.Errorf("commit update-underlay tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // SetMLKEMCommitment records or updates nodeID's in-person enrolled 32-byte
@@ -670,7 +687,7 @@ func (s *SQLiteStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -678,8 +695,8 @@ func (s *SQLiteStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 		return nil, fmt.Errorf("commit set-mlkem-commitment tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RegisterMLKEMKey verifies that mlkemPubKey is a valid 1,568-byte ML-KEM-1024
@@ -740,7 +757,7 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -748,8 +765,8 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 		return nil, fmt.Errorf("commit register-mlkem-key tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // SetUsername assigns or clears nodeID's optional DNS username label
@@ -802,7 +819,7 @@ func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -810,8 +827,8 @@ func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 		return nil, fmt.Errorf("commit set-username tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RevokeNode removes nodeID (cascading its allocations) and permanently
@@ -849,7 +866,7 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("insert revoked key: %w", err)
 	}
 
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -857,8 +874,8 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("commit revoke tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RotateKey atomically replaces nodeID's WireGuard public key with a fresh
@@ -907,7 +924,7 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, fmt.Errorf("insert rotated-out key into revoked_keys: %w", err)
 	}
 
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -915,8 +932,8 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, fmt.Errorf("commit rotate-key tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RefreshLease advances the epoch and persists a freshly signed KeyTable lease.
@@ -933,7 +950,7 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 
 	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
-	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -941,8 +958,8 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("commit refresh-lease tx: %w", err)
 	}
 	committed = true
-	s.publishCommittedLocked(newEpoch, signed)
-	return cloneSignedKeyTable(signed), nil
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // Latest returns a defensive copy of the most recently committed SignedKeyTable.
@@ -950,6 +967,66 @@ func (s *SQLiteStore) Latest() *rcnpb.SignedKeyTable {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneSignedKeyTable(s.latest)
+}
+
+// DeltaSince returns a defensive copy of the signed incremental delta from
+// baseEpoch to baseEpoch+1 if it is still present in the bounded delta ring
+// buffer.
+func (s *SQLiteStore) DeltaSince(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.deltas.get(baseEpoch)
+}
+
+// GetPeerMLKEMKey looks up an active non-revoked peer in SQLite by nodeID (or
+// by wgPubKey when nodeID == 0) and returns its registered 1,568-byte
+// ML-KEM-1024 encapsulation key and 32-byte SHA-256 commitment.
+func (s *SQLiteStore) GetPeerMLKEMKey(nodeID uint64, wgPubKey []byte) (resolvedNodeID uint64, mlkemPubKey []byte, commitment []byte, err error) {
+	if err := validatePeerMLKEMLookupArgs(nodeID, wgPubKey); err != nil {
+		return 0, nil, nil, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var (
+		nidInt      int64
+		dbWGKey     []byte
+		mlkemPub    []byte
+		mlkemCommit []byte
+	)
+	if nodeID != 0 {
+		err = s.db.QueryRow(
+			"SELECT node_id, wg_public_key, mlkem_public_key, mlkem_pubkey_sha256 FROM peers WHERE node_id = ?",
+			int64(nodeID),
+		).Scan(&nidInt, &dbWGKey, &mlkemPub, &mlkemCommit)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil, nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+		}
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("query peer mlkem key: %w", err)
+		}
+		if len(wgPubKey) == keytable.WGKeySize && !bytes.Equal(dbWGKey, wgPubKey) {
+			return 0, nil, nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+		}
+	} else {
+		err = s.db.QueryRow(
+			"SELECT node_id, wg_public_key, mlkem_public_key, mlkem_pubkey_sha256 FROM peers WHERE wg_public_key = ?",
+			wgPubKey,
+		).Scan(&nidInt, &dbWGKey, &mlkemPub, &mlkemCommit)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil, nil, ErrNodeNotFound
+		}
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("query peer mlkem key by wg key: %w", err)
+		}
+	}
+
+	resolved := uint64(nidInt)
+	if len(mlkemPub) == 0 {
+		return 0, nil, nil, fmt.Errorf("%w: node %d", ErrMLKEMKeyNotRegistered, resolved)
+	}
+	return resolved, append([]byte(nil), mlkemPub...), append([]byte(nil), mlkemCommit...), nil
 }
 
 // IsRevoked reports whether wgPubKey was permanently revoked.
@@ -1050,10 +1127,10 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
-func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.Time) (*rcnpb.SignedKeyTable, error) {
+func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.Time) (signedCandidate, error) {
 	peers, err := loadPeersQuerier(tx)
 	if err != nil {
-		return nil, err
+		return signedCandidate{}, err
 	}
 	kt := &rcnpb.KeyTable{
 		Epoch:         newEpoch,
@@ -1062,24 +1139,44 @@ func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.
 		Peers:         peers,
 		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
 	}
+	if s.compactBroadcast {
+		kt = keytable.CompactKeyTable(kt)
+	}
 	signed, err := s.signer.SignKeyTable(kt)
 	if err != nil {
-		return nil, err
+		return signedCandidate{}, err
+	}
+	delta, err := keytable.ComputeDelta(s.latestKT, kt)
+	if err != nil {
+		return signedCandidate{}, fmt.Errorf("compute key table delta: %w", err)
+	}
+	signedDelta, err := s.signer.SignKeyTableDelta(delta)
+	if err != nil {
+		return signedCandidate{}, fmt.Errorf("sign key table delta: %w", err)
 	}
 	pbBytes, err := proto.Marshal(signed)
 	if err != nil {
-		return nil, fmt.Errorf("marshal signed key table: %w", err)
+		return signedCandidate{}, fmt.Errorf("marshal signed key table: %w", err)
 	}
 	if _, err := tx.Exec("UPDATE meta SET epoch = ?, latest_signed_pb = ? WHERE id = 1", int64(newEpoch), pbBytes); err != nil {
-		return nil, fmt.Errorf("update meta: %w", err)
+		return signedCandidate{}, fmt.Errorf("update meta: %w", err)
 	}
-	return signed, nil
+	return signedCandidate{
+		epoch:       newEpoch,
+		ts:          ts,
+		kt:          kt,
+		signed:      signed,
+		signedDelta: signedDelta,
+	}, nil
 }
 
-func (s *SQLiteStore) publishCommittedLocked(newEpoch uint64, signed *rcnpb.SignedKeyTable) {
-	s.epoch = newEpoch
-	s.latest = signed
-	broadcastSubscribers(s.subs, signed)
+func (s *SQLiteStore) publishCommittedLocked(c signedCandidate) {
+	baseEpoch := s.epoch
+	s.epoch = c.epoch
+	s.latest = c.signed
+	s.latestKT = c.kt
+	s.deltas.put(baseEpoch, c.signedDelta)
+	broadcastSubscribers(s.subs, c.signed)
 }
 
 type sqlQuerier interface {
@@ -1124,6 +1221,7 @@ func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
 		}
 		if len(mlkemPub) > 0 {
 			rec.MlkemPublicKey = append([]byte(nil), mlkemPub...)
+			rec.MlkemKeyRegistered = true
 		}
 		byNode[nid] = rec
 		peers = append(peers, rec)

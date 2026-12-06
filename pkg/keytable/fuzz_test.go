@@ -297,3 +297,83 @@ func FuzzLoadPublicKeyV1(f *testing.F) {
 		}
 	})
 }
+
+func FuzzVerifySignedDelta(f *testing.F) {
+	signer, err := keytable.GenerateSignerV1("coord-fuzz-delta-v1")
+	if err != nil {
+		f.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		f.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	base := makeValidKeyTable(1, now.Unix(), now.Add(time.Hour).Unix())
+	next := proto.Clone(base).(*rcnpb.KeyTable)
+	next.Epoch = 2
+	next.Peers[0].RelayRegion = "eu-central"
+
+	validDelta, err := keytable.ComputeDelta(base, next)
+	if err != nil {
+		f.Fatalf("ComputeDelta() error: %v", err)
+	}
+	validSigned, err := signer.SignKeyTableDelta(validDelta)
+	if err != nil {
+		f.Fatalf("SignKeyTableDelta() error: %v", err)
+	}
+
+	tamperedPayload := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	tamperedPayload.CanonicalPayload[0] ^= 0x01
+
+	tamperedECDSA := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	tamperedECDSA.Signatures[0].Signature[0] ^= 0xff
+
+	tamperedMLDSA := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	tamperedMLDSA.Signatures[1].Signature[0] ^= 0xff
+
+	strippedSig := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	strippedSig.Signatures = strippedSig.Signatures[:1]
+
+	downgraded := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	downgraded.SuiteVersion = rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_UNSPECIFIED
+
+	for _, sd := range []*rcnpb.SignedKeyTableDelta{
+		validSigned,
+		tamperedPayload,
+		tamperedECDSA,
+		tamperedMLDSA,
+		strippedSig,
+		downgraded,
+	} {
+		raw, marshalErr := proto.Marshal(sd)
+		if marshalErr != nil {
+			f.Fatalf("marshal seed SignedKeyTableDelta: %v", marshalErr)
+		}
+		f.Add(raw)
+	}
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		sd := &rcnpb.SignedKeyTableDelta{}
+		if err := proto.Unmarshal(data, sd); err != nil {
+			return
+		}
+		got, err := verifier.VerifyAndApplyDelta(base, sd, now)
+		if err != nil {
+			return
+		}
+		if err := keytable.ValidateKeyTable(got); err != nil {
+			t.Fatalf("VerifyAndApplyDelta accepted invalid KeyTable: %v", err)
+		}
+		if got.Epoch <= base.Epoch {
+			t.Fatalf("VerifyAndApplyDelta accepted non-monotonic epoch %d <= %d", got.Epoch, base.Epoch)
+		}
+		if got.SuiteVersion != rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1 {
+			t.Fatalf("VerifyAndApplyDelta accepted suite_version=%v, want V1", got.SuiteVersion)
+		}
+		if got.ExpiresAtUnix < now.Unix() {
+			t.Fatalf("VerifyAndApplyDelta accepted expired lease: expires=%d < now=%d", got.ExpiresAtUnix, now.Unix())
+		}
+	})
+}

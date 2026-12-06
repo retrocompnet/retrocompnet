@@ -989,3 +989,62 @@ func FuzzParseOpenMetrics(f *testing.F) {
 		}
 	})
 }
+
+func TestReaperBoundedConcurrencyAndJitter(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	st, _ := newTestStore(t, clock, 24*time.Hour)
+
+	if _, err := reaper.New(reaper.Config{Store: st, MaxConcurrency: -1}); !errors.Is(err, reaper.ErrInvalidConfig) {
+		t.Errorf("New(MaxConcurrency=-1) error = %v, want %v", err, reaper.ErrInvalidConfig)
+	}
+	if _, err := reaper.New(reaper.Config{Store: st, ScrapeJitter: -time.Millisecond}); !errors.Is(err, reaper.ErrInvalidConfig) {
+		t.Errorf("New(ScrapeJitter=-1ms) error = %v, want %v", err, reaper.ErrInvalidConfig)
+	}
+
+	const (
+		peerCount      = 24
+		maxConcurrency = 4
+	)
+	for i := uint64(1); i <= peerCount; i++ {
+		if _, err := st.EnrollNode(i, makeWGKey(500+i), keytable.IPv4(10, 253, 9, byte(i)), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(%d) error: %v", i, err)
+		}
+	}
+
+	var inFlight, peak atomic.Int32
+	r, err := reaper.New(reaper.Config{
+		Store:          st,
+		MaxConcurrency: maxConcurrency,
+		ScrapeJitter:   2 * time.Millisecond,
+		Now:            clock.Now,
+		Scrape: func(_ context.Context, _ *rcnpb.PeerRecord) (*reaper.EndpointMetrics, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+			inFlight.Add(-1)
+			return &reaper.EndpointMetrics{Up: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("reaper.New() error: %v", err)
+	}
+
+	res, err := r.SweepOnce(t.Context())
+	if err != nil {
+		t.Fatalf("SweepOnce() error: %v", err)
+	}
+	if res.PeersScraped != peerCount || res.PeersAlive != peerCount {
+		t.Fatalf("SweepOnce() = scraped:%d alive:%d, want %d/%d", res.PeersScraped, res.PeersAlive, peerCount, peerCount)
+	}
+	gotPeak := peak.Load()
+	if gotPeak < 2 || gotPeak > maxConcurrency {
+		t.Errorf("peak concurrent scrapes = %d, want in [2, %d]", gotPeak, maxConcurrency)
+	}
+}

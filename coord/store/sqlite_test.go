@@ -858,3 +858,271 @@ func TestSQLiteStatefulGenerativeModelConformance(t *testing.T) {
 		return st
 	})
 }
+
+func TestStoreDeltaRingAndEviction(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, verifier, clk := newTestStore(t)
+				return st, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, verifier, clk := b.make(t)
+
+			// Epoch 1: enroll node 1.
+			skt1, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, "us-west")
+			if err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			kt, err := verifier.VerifySignedKeyTable(skt1, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(epoch 1) error: %v", err)
+			}
+
+			// Epoch 2..70: exceed DefaultDeltaHistorySize (64) to trigger ring eviction.
+			totalEpochs := uint64(store.DefaultDeltaHistorySize + 6)
+			for ep := uint64(2); ep <= totalEpochs; ep++ {
+				if ep == 2 {
+					if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, "eu-central"); err != nil {
+						t.Fatalf("EnrollNode(2) error: %v", err)
+					}
+				} else if ep == 3 {
+					if _, err := st.RevokeNode(2); err != nil {
+						t.Fatalf("RevokeNode(2) error: %v", err)
+					}
+				} else {
+					if _, err := st.RefreshLease(); err != nil {
+						t.Fatalf("RefreshLease(epoch %d) error: %v", ep, err)
+					}
+				}
+			}
+
+			// Oldest retained base epoch is totalEpochs - DefaultDeltaHistorySize.
+			oldestRetained := totalEpochs - store.DefaultDeltaHistorySize
+			for evicted := uint64(0); evicted < oldestRetained; evicted++ {
+				if sd, ok := st.DeltaSince(evicted); ok || sd != nil {
+					t.Errorf("DeltaSince(%d) = (%v, %v), want (nil, false) after eviction", evicted, sd, ok)
+				}
+			}
+			for base := oldestRetained; base < totalEpochs; base++ {
+				if sd, ok := st.DeltaSince(base); !ok || sd == nil {
+					t.Errorf("DeltaSince(%d) = (%v, %v), want retained delta", base, sd, ok)
+				}
+			}
+			// Future epoch has no delta.
+			if sd, ok := st.DeltaSince(totalEpochs); ok || sd != nil {
+				t.Errorf("DeltaSince(%d) = (%v, %v), want (nil, false)", totalEpochs, sd, ok)
+			}
+
+			// Verify incremental chain from a fresh snapshot applies identically to Latest().
+			baseKT, err := verifier.VerifySignedKeyTable(st.Latest(), clk.Now(), kt.Epoch)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(latest) error: %v", err)
+			}
+			if _, err := st.EnrollNode(3, testWGKey(3), keytable.IPv4(10, 253, 0, 3), nil, "ap-east"); err != nil {
+				t.Fatalf("EnrollNode(3) error: %v", err)
+			}
+			if _, err := st.AllocateClientIP(3, keytable.IPv4(10, 128, 0, 10)); err != nil {
+				t.Fatalf("AllocateClientIP(3) error: %v", err)
+			}
+			if _, err := st.RevokeNode(3); err != nil {
+				t.Fatalf("RevokeNode(3) error: %v", err)
+			}
+
+			cur := baseKT
+			for e := baseKT.Epoch; e < baseKT.Epoch+3; e++ {
+				sd, ok := st.DeltaSince(e)
+				if !ok {
+					t.Fatalf("DeltaSince(%d) missing", e)
+				}
+				cur, err = verifier.VerifyAndApplyDelta(cur, sd, clk.Now())
+				if err != nil {
+					t.Fatalf("VerifyAndApplyDelta(base=%d) error: %v", e, err)
+				}
+			}
+
+			latestKT, err := verifier.VerifySignedKeyTable(st.Latest(), clk.Now(), baseKT.Epoch)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(final) error: %v", err)
+			}
+			wantDigest, err := keytable.CanonicalKeyTableSHA384(latestKT)
+			if err != nil {
+				t.Fatalf("CanonicalKeyTableSHA384(latest) error: %v", err)
+			}
+			gotDigest, err := keytable.CanonicalKeyTableSHA384(cur)
+			if err != nil {
+				t.Fatalf("CanonicalKeyTableSHA384(cur) error: %v", err)
+			}
+			if gotDigest != wantDigest {
+				t.Fatal("delta-applied KeyTable digest does not match Latest() snapshot")
+			}
+		})
+	}
+}
+
+func TestStoreGetPeerMLKEMKeyAndCompactBroadcast(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, func(bool), *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, func(bool), *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, verifier, clk := newTestStore(t)
+				return st, st.SetCompactBroadcast, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, func(bool), *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, st.SetCompactBroadcast, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, setCompact, verifier, clk := b.make(t)
+			setCompact(true)
+
+			key1 := testWGKey(10)
+			key2 := testWGKey(20)
+			if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 0, 10), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := st.EnrollNode(2, key2, keytable.IPv4(10, 253, 0, 20), nil, "eu-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			// Invalid lookup args.
+			if _, _, _, err := st.GetPeerMLKEMKey(0, nil); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("GetPeerMLKEMKey(0, nil) error = %v, want %v", err, store.ErrInvalidInput)
+			}
+			if _, _, _, err := st.GetPeerMLKEMKey(0, []byte{1, 2, 3}); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("GetPeerMLKEMKey(0, short) error = %v, want %v", err, store.ErrInvalidInput)
+			}
+			if _, _, _, err := st.GetPeerMLKEMKey(99, nil); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("GetPeerMLKEMKey(unknown) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+			// Enrolled but unregistered ML-KEM key.
+			if _, _, _, err := st.GetPeerMLKEMKey(1, nil); !errors.Is(err, store.ErrMLKEMKeyNotRegistered) {
+				t.Errorf("GetPeerMLKEMKey(unregistered) error = %v, want %v", err, store.ErrMLKEMKeyNotRegistered)
+			}
+
+			dk1, err := mlkem.GenerateKey1024()
+			if err != nil {
+				t.Fatalf("mlkem.GenerateKey1024() error: %v", err)
+			}
+			ek1 := dk1.EncapsulationKey().Bytes()
+			commit1 := sha256.Sum256(ek1)
+
+			sktBeforeReg, err := st.SetMLKEMCommitment(1, commit1)
+			if err != nil {
+				t.Fatalf("SetMLKEMCommitment(1) error: %v", err)
+			}
+			ktBefore, err := verifier.VerifySignedKeyTable(sktBeforeReg, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(before reg) error: %v", err)
+			}
+			if ktBefore.Peers[0].MlkemKeyRegistered {
+				t.Fatal("MlkemKeyRegistered = true before RegisterMLKEMKey")
+			}
+
+			sktAfterReg, err := st.RegisterMLKEMKey(1, ek1)
+			if err != nil {
+				t.Fatalf("RegisterMLKEMKey(1) error: %v", err)
+			}
+			ktAfter, err := verifier.VerifySignedKeyTable(sktAfterReg, clk.Now(), ktBefore.Epoch)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(after reg) error: %v", err)
+			}
+
+			// In compact broadcast mode, MlkemPublicKey is omitted while
+			// MlkemKeyRegistered=true and the 32-byte commitment is preserved.
+			p1 := ktAfter.Peers[0]
+			if len(p1.MlkemPublicKey) != 0 {
+				t.Errorf("compact broadcast peer 1 len(MlkemPublicKey) = %d, want 0", len(p1.MlkemPublicKey))
+			}
+			if !p1.MlkemKeyRegistered {
+				t.Error("compact broadcast peer 1 MlkemKeyRegistered = false, want true")
+			}
+			if !bytes.Equal(p1.MlkemPubkeySha256, commit1[:]) {
+				t.Error("compact broadcast peer 1 MlkemPubkeySha256 mismatch")
+			}
+
+			// Delta from ktBefore -> ktAfter also applies cleanly in compact mode!
+			sdelta, ok := st.DeltaSince(ktBefore.Epoch)
+			if !ok {
+				t.Fatalf("DeltaSince(%d) missing", ktBefore.Epoch)
+			}
+			ktFromDelta, err := verifier.VerifyAndApplyDelta(ktBefore, sdelta, clk.Now())
+			if err != nil {
+				t.Fatalf("VerifyAndApplyDelta(compact) error: %v", err)
+			}
+			if !ktFromDelta.Peers[0].MlkemKeyRegistered || len(ktFromDelta.Peers[0].MlkemPublicKey) != 0 {
+				t.Fatalf("delta-applied compact peer = %+v, want registered without raw key", ktFromDelta.Peers[0])
+			}
+
+			// GetPeerMLKEMKey returns full 1,568-byte key by nodeID and by wgPubKey.
+			resolvedID, gotEK, gotCommit, err := st.GetPeerMLKEMKey(1, nil)
+			if err != nil {
+				t.Fatalf("GetPeerMLKEMKey(1, nil) error: %v", err)
+			}
+			if resolvedID != 1 || !bytes.Equal(gotEK, ek1) || !bytes.Equal(gotCommit, commit1[:]) {
+				t.Fatalf("GetPeerMLKEMKey(1, nil) returned mismatched key/commit (node=%d, ekLen=%d)", resolvedID, len(gotEK))
+			}
+
+			resolvedID, gotEK, gotCommit, err = st.GetPeerMLKEMKey(0, key1[:])
+			if err != nil {
+				t.Fatalf("GetPeerMLKEMKey(0, key1) error: %v", err)
+			}
+			if resolvedID != 1 || !bytes.Equal(gotEK, ek1) || !bytes.Equal(gotCommit, commit1[:]) {
+				t.Fatalf("GetPeerMLKEMKey(0, key1) returned mismatched key/commit")
+			}
+
+			// Mismatched nodeID + wgPubKey is rejected.
+			if _, _, _, err := st.GetPeerMLKEMKey(1, key2[:]); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("GetPeerMLKEMKey(1, key2) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+
+			// Revoked peer must no longer be returned by GetPeerMLKEMKey.
+			if _, err := st.RevokeNode(1); err != nil {
+				t.Fatalf("RevokeNode(1) error: %v", err)
+			}
+			if _, _, _, err := st.GetPeerMLKEMKey(1, nil); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("GetPeerMLKEMKey(revoked by id) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+			if _, _, _, err := st.GetPeerMLKEMKey(0, key1[:]); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("GetPeerMLKEMKey(revoked by wgKey) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+		})
+	}
+}

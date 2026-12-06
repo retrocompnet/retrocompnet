@@ -9,15 +9,16 @@ Open Scope list_scope.
 
     Models:
     - A central control-plane server publishing epoch-monotone, time-leased
-      signed [KeyTable]s;
+      signed [KeyTable]s and signed incremental [KeyTableDelta]s bound to
+      their authoritative target table ([full_table_sha384]);
     - In-person ML-KEM-1024 commitment enrollment and registration binding
       (Option A), parameterized over an arbitrary hash/commitment function
       [commit_fn : MLKEMPubKey -> MLKEMCommit];
     - A global discrete clock [sys_time] with fail-closed lease expiry;
     - Direct WireGuard P2P data transit ([DirectP2P]) and DERP-style untrusted
       blind encrypted relay fallback ([BlindRelay]);
-    - Dolev-Yao control-plane forgery, outsider spoofing, packet loss, and
-      revoked/compromised peer flooding (direct or via the blind relay). *)
+    - Dolev-Yao control-plane and delta forgery, outsider spoofing, packet loss,
+      and revoked/compromised peer flooding (direct or via the blind relay). *)
 
 Inductive TransitMode : Type :=
 | DirectP2P
@@ -34,6 +35,12 @@ Record ServerState := {
 Record ControlMsg := {
   cm_signed : bool;
   cm_table : KeyTable;
+}.
+
+Record DeltaMsg := {
+  dm_signed : bool;
+  dm_delta : KeyTableDelta;
+  dm_target : KeyTable;
 }.
 
 Record DataPacket := {
@@ -58,6 +65,7 @@ Record SysState := {
   server : ServerState;
   nodes : NodeId -> option NodeState;
   net_ctrl : list ControlMsg;
+  net_deltas : list DeltaMsg;
   net_data : list DataPacket;
   net_relay : list DataPacket;
 }.
@@ -84,6 +92,7 @@ Definition init_state : SysState := {|
   server := init_server;
   nodes := fun _ => None;
   net_ctrl := [];
+  net_deltas := [];
   net_data := [];
   net_relay := [];
 |}.
@@ -228,6 +237,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := update_node st.(nodes) nid new_nd;
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -258,6 +268,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -287,6 +298,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -315,6 +327,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -342,6 +355,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -379,6 +393,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := update_node st.(nodes) nid new_nd;
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -408,6 +423,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -441,6 +457,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -466,6 +483,27 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := new_srv;
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_PublishDelta :
+    forall st base next d,
+      In base st.(server).(srv_history) ->
+      In next st.(server).(srv_history) ->
+      DeltaValidFor commit_fn base next d ->
+      let dm := {|
+        dm_signed := true;
+        dm_delta := d;
+        dm_target := next;
+      |} in
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := st.(nodes);
+        net_ctrl := st.(net_ctrl);
+        net_deltas := dm :: st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -477,6 +515,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -500,6 +539,34 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := update_node st.(nodes) nid new_nd;
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_NodeSyncDelta :
+    forall st nid nd dm,
+      st.(nodes) nid = Some nd ->
+      In dm st.(net_deltas) ->
+      dm.(dm_signed) = true ->
+      dm.(dm_delta).(kd_base_epoch) = nd.(nd_max_epoch) ->
+      nd.(nd_max_epoch) < dm.(dm_delta).(kd_new_epoch) ->
+      st.(sys_time) <= dm.(dm_delta).(kd_expires_at) ->
+      apply_delta nd.(nd_local_table) dm.(dm_delta) = dm.(dm_target) ->
+      let next_table := apply_delta nd.(nd_local_table) dm.(dm_delta) in
+      let new_nd := {|
+        nd_id := nd.(nd_id);
+        nd_pubkey := nd.(nd_pubkey);
+        nd_local_table := next_table;
+        nd_max_epoch := dm.(dm_delta).(kd_new_epoch);
+        nd_delivered := nd.(nd_delivered);
+      |} in
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := update_node st.(nodes) nid new_nd;
+        net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -524,6 +591,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := pkt :: st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -548,6 +616,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := pkt :: st.(net_relay);
       |}
@@ -561,6 +630,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := pkt :: st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -587,6 +657,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := update_node st.(nodes) nid new_nd;
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -607,6 +678,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := pkt :: st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -627,6 +699,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := pkt :: st.(net_relay);
       |}
@@ -638,6 +711,23 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := {| cm_signed := false; cm_table := forged_table |} :: st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_AdversaryForgeDelta :
+    forall st forged_delta forged_target,
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := st.(nodes);
+        net_ctrl := st.(net_ctrl);
+        net_deltas := {|
+          dm_signed := false;
+          dm_delta := forged_delta;
+          dm_target := forged_target;
+        |} :: st.(net_deltas);
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -658,6 +748,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := pkt :: st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -670,6 +761,20 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := l1 ++ l2;
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_NetworkDropDelta :
+    forall st l1 dm l2,
+      st.(net_deltas) = l1 ++ dm :: l2 ->
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := st.(nodes);
+        net_ctrl := st.(net_ctrl);
+        net_deltas := l1 ++ l2;
         net_data := st.(net_data);
         net_relay := st.(net_relay);
       |}
@@ -682,6 +787,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := l1 ++ l2;
         net_relay := st.(net_relay);
       |}
@@ -694,6 +800,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         server := st.(server);
         nodes := st.(nodes);
         net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
         net_data := st.(net_data);
         net_relay := l1 ++ l2;
       |}.

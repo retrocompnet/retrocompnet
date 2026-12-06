@@ -48,3 +48,5 @@ Print Assumptions key_table_convergence_step.
 Print Assumptions lease_refresh_restores_sync.
 Print Assumptions mlkem_registration_preserves_commitment.
 Print Assumptions mlkem_keys_globally_unique.
+Print Assumptions delta_sync_preserves_authenticity_and_wf.
+Print Assumptions delta_sync_enforces_revocation.

@@ -304,4 +304,30 @@ bazel test --@rules_go//go/config:race --nocache_test_results --test_output=erro
 
 # Reproduce a specific generative sweep seed:
 bazel test --test_env=RCN_GEN_SEED=12345 //tools/loadmodel/...
+
+# Run the 1,000-node scale and anti-thundering-herd validation suite under -race:
+bazel test --@rules_go//go/config:race --nocache_test_results --test_output=all \
+  --test_arg=-test.v \
+  --test_arg=-test.run='TestScale1000|TestThunderingHerd|TestDebouncedWG|TestPQDaemonStaggered' \
+  //testing/mockmesh:mockmesh_test
 ```
+
+---
+
+## 7. Implemented Scaling & Anti-Thundering-Herd Status
+
+The Phase 1 & Phase 2 control-plane and endpoint optimizations analyzed in Sections 1–5 are now implemented across `coord/store`, `coord/server`, `endpoint/syncer`, `endpoint/wireguard`, and `endpoint/pqdaemon`, and validated end-to-end under the Go race detector (`-race`) in [`testing/mockmesh/thundering_herd_test.go`](../testing/mockmesh/thundering_herd_test.go):
+
+- **Compact broadcast & on-demand ML-KEM-1024 fetch (`SetCompactBroadcast`, `GetPeerMLKEMKey`):** Broadcast snapshots and deltas omit 1,568-byte ML-KEM-1024 public keys while preserving the signed 32-byte SHA-256 commitment and `MlkemKeyRegistered` flag; peers fetch keys lazily and verify them locally via `pqpsk.VerifyCommitment`.
+- **Signed incremental `KeyTableDelta` streaming (`WatchKeyTableUpdates`, `UseDeltaSync`):** Consecutive mutations stream as signed compact deltas carrying `full_table_sha384` integrity checks, eliminating full-snapshot fanout on steady-state churn and post-restart catch-up.
+- **Full-sync concurrency backpressure & full-jitter reconnect backoff (`WithMaxConcurrentFullSyncs`, `WithFullSyncWaitTimeout`, `FullJitterBackoff`):** Bounds simultaneous full-snapshot sends on `coord` and spreads reconnect storms across time.
+- **Debounced `wg syncconf` PSK batching, lazy keepalives & staggered PQ rotation (`PSKApplyDebounce`, `LazyKeepalive`, `StaggeredRotation`):** Coalesces rapid PSK bursts while bypassing debounce immediately on KeyTable updates/revocations, emits `PersistentKeepalive = 25` only for active peers, and paces ML-KEM-1024 rotations across the rotation interval with jitter.
+
+### Measured End-to-End Validation Results (`-race`, `//testing/mockmesh:mockmesh_test`)
+
+| Validation Test | Scenario | Measured Result |
+| :--- | :--- | :--- |
+| `TestScale1000PeersCompactDeltaSyncAndOnDemandMLKEM` | $N = 1{,}000$ compact peers, 15 live mutations (7 IP allocs, 7 underlay updates, 1 revocation) + on-demand `GetPeerMLKEMKey` | Compact full snapshot: **`74,066 B` (`72.3 KiB`)** (< 180 KiB target, **~23×** smaller than 1.63 MiB full snapshot); signed deltas: **`3,536–3,645 B`** (`3,603 B` avg, **>460×** smaller than 1.63 MiB); `15/15` applied as deltas (`full_tables=1`), converged to `999` peers with revoked Node 500 returning `codes.NotFound`. |
+| `TestThunderingHerdReconnectStorm` | 128 concurrent `Syncer` clients (`BackoffBase=15ms`, `BackoffMax=250ms`) vs. `coord` (`MaxConcurrentFullSyncs=16`, `WaitTimeout=500ms`) across simultaneous server crash/restart | **128/128** converged post-restart with zero errors and zero goroutine leaks (`3 -> 3`); full-jitter reconnect spread **`8.566 ms`** (`min=1.463ms`, `median=6.096ms`, `max=10.029ms`); peak concurrent full syncs **`3/16`** initially and **`0/16`** post-restart (`128/128` served via incremental deltas, `FullSyncBackpressureDrops=0`). |
+| `TestDebouncedWGSyncConfUnder200PeerPSKStorm` | 200 peers (`PSKApplyDebounce=120ms`, `LazyKeepalive=true`), 3 active peers, 199 rapid `SetPeerPSK` calls + immediate revocation delta | `PersistentKeepalive = 25` emitted for **`3/199`** peers only; 199 rapid `SetPeerPSK` calls coalesced into **`1`** `ApplyPeers` call; revocation delta for peer #10 bypassed debounce and executed in **`6.221 ms`** (`< 40ms`). |
+| `TestPQDaemonStaggeredRotationAntiHerd` | 100 ML-KEM peers (`RotateInterval=2m`, `StaggeredRotation=true`, `RotationJitterFraction=0.15`), stepped across 12 × 10s intervals | All 4 quartiles populated (`[34, 28, 21, 17]`, max **`34%`** `< 45%`); **`100/100`** initiator-eligible peers rotated smoothly across all 12 intervals (`[14, 10, 10, 10, 8, 10, 7, 6, 8, 7, 6, 7]`). |
