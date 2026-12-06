@@ -1330,10 +1330,13 @@ func TestTwoNodeOptionAMLKEMCommitmentAndWireGuardPSK(t *testing.T) {
 		t.Fatalf("wgBackendA.ApplyPeers() error: %v", err)
 	}
 
-	wgCfg := wireguard.RenderWGConfig("dGVzdC1wcml2YXRlLWtleQ==", wgBackendA.Peers())
+	wgCfg := wireguard.RenderWGConfig("dGVzdC1wcml2YXRlLWtleQ==", wireguard.DefaultListenPort, wgBackendA.Peers())
 	wantPSKLine := "PresharedKey = " + base64.StdEncoding.EncodeToString(pskA[:])
 	if !strings.Contains(wgCfg, wantPSKLine) {
 		t.Fatalf("RenderWGConfig() missing %q:\n%s", wantPSKLine, wgCfg)
+	}
+	if !strings.Contains(wgCfg, "ListenPort = 51820\n") {
+		t.Fatalf("RenderWGConfig() missing ListenPort = 51820:\n%s", wgCfg)
 	}
 }
 
@@ -3003,5 +3006,298 @@ func TestTwoNodeDynamicDNSDelegationLifecycle(t *testing.T) {
 
 	if st := centralSrv.Stats(); st.DelegatedForwards != 1 || st.NXDomains != 2 {
 		t.Errorf("centralSrv.Stats() = %+v, want DelegatedForwards=1 NXDomains=2", st)
+	}
+}
+
+func TestTwoNodeWGBridgeOverLiveBlindRelay(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-wgbridge-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-wgbridge.db"),
+		signerPath: signerPath,
+		leaseTTL:   30 * time.Minute,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	grpcConn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := grpcConn.Close(); closeErr != nil {
+			t.Errorf("grpcConn.Close() error: %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(grpcConn)
+
+	// Start a live blind relay server guarded by a verified KeyTableFilter.
+	relayFilter, err := relay.NewKeyTableFilter(verifier, clk.Now)
+	if err != nil {
+		t.Fatalf("relay.NewKeyTableFilter() error: %v", err)
+	}
+	relaySrv, err := relay.NewServer(relay.Config{
+		PeerTTL:   time.Minute,
+		AllowPeer: relayFilter.AllowPeer,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("relay.NewServer() error: %v", err)
+	}
+	relayPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(relay) error: %v", err)
+	}
+	relayCtx, relayCancel := context.WithCancel(ctx)
+	var relayWG sync.WaitGroup
+	relayWG.Add(2)
+	go func() {
+		defer relayWG.Done()
+		_ = relayFilter.Watch(relayCtx, coordClient) // Exits on relayCancel.
+	}()
+	go func() {
+		defer relayWG.Done()
+		_ = relaySrv.Serve(relayCtx, relayPC) // Exits on relayCancel.
+	}()
+	t.Cleanup(func() {
+		relayCancel()
+		if closeErr := relayPC.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("relayPC.Close() error: %v", closeErr)
+		}
+		relayWG.Wait()
+	})
+	relayAddr := relayPC.LocalAddr().String()
+
+	type bridgedNode struct {
+		nodeID  uint64
+		mgmtIP  uint32
+		pub     [keytable.WGKeySize]byte
+		backend *wireguard.MemoryBackend
+		wgConn  *net.UDPConn
+		relay   *traversal.RelayFallback
+		bridge  *traversal.WGBridge
+		syncer  *syncer.Syncer
+	}
+
+	makeNode := func(name string, nodeID uint64, mgmtIP uint32) *bridgedNode {
+		t.Helper()
+
+		backend := wireguard.NewMemoryBackend()
+		pub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
+		}
+		wgConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(wg %s) error: %v", name, err)
+		}
+		rf, err := traversal.NewRelayFallback(traversal.RelayConfig{
+			RelayAddr:           relayAddr,
+			SelfWGPub:           pub,
+			KeepaliveInterval:   100 * time.Millisecond,
+			DirectFailThreshold: 1,
+		})
+		if err != nil {
+			_ = wgConn.Close()
+			t.Fatalf("NewRelayFallback(%s) error: %v", name, err)
+		}
+		br, err := traversal.NewWGBridge(wgConn.LocalAddr().String(), rf.SendViaRelay)
+		if err != nil {
+			_ = wgConn.Close()
+			t.Fatalf("NewWGBridge(%s) error: %v", name, err)
+		}
+		s, err := syncer.New(syncer.Config{
+			Client:           coordClient,
+			Verifier:         verifier,
+			Backend:          backend,
+			SelfPubKey:       pub,
+			Now:              clk.Now,
+			WatchdogInterval: 20 * time.Millisecond,
+			EndpointOverride: func(peer wireguard.PeerConfig) []string {
+				if rf.PathFor(peer.PublicKey) != traversal.PathBlindRelay {
+					return nil
+				}
+				ep, ensureErr := br.EnsurePeer(peer.PublicKey)
+				if ensureErr != nil {
+					return nil
+				}
+				return []string{ep}
+			},
+		})
+		if err != nil {
+			_ = br.Close()
+			_ = wgConn.Close()
+			t.Fatalf("syncer.New(%s) error: %v", name, err)
+		}
+
+		if err := rf.Connect(ctx); err != nil {
+			_ = br.Close()
+			_ = wgConn.Close()
+			t.Fatalf("rf.Connect(%s) error: %v", name, err)
+		}
+		nodeCtx, nodeCancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = rf.Run(nodeCtx, func(sender [32]byte, payload []byte) ([]byte, error) {
+				return nil, br.DeliverFromRelay(sender, payload)
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = s.Run(nodeCtx)
+		}()
+		t.Cleanup(func() {
+			nodeCancel()
+			wg.Wait()
+			if closeErr := br.Close(); closeErr != nil {
+				t.Errorf("bridge(%s).Close() error: %v", name, closeErr)
+			}
+			if closeErr := wgConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("wgConn(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		return &bridgedNode{
+			nodeID:  nodeID,
+			mgmtIP:  mgmtIP,
+			pub:     pub,
+			backend: backend,
+			wgConn:  wgConn,
+			relay:   rf,
+			bridge:  br,
+			syncer:  s,
+		}
+	}
+
+	mgmtA := keytable.IPv4(10, 253, 60, 1)
+	mgmtB := keytable.IPv4(10, 253, 60, 2)
+	nodeA := makeNode("node-a", 1, mgmtA)
+	nodeB := makeNode("node-b", 2, mgmtB)
+
+	if _, err := coord.Store().EnrollNode(1, nodeA.pub, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, nodeB.pub, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	if err := relayFilter.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("relayFilter.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeA.syncer.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeA.syncer.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeB.syncer.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeB.syncer.WaitForEpoch(2) error: %v", err)
+	}
+
+	// Verify Syncer automatically called EnsureInterface with each node's mgmt IP.
+	if got := nodeA.backend.InterfaceMgmtIP(); got != mgmtA {
+		t.Errorf("nodeA.backend.InterfaceMgmtIP() = %s, want %s", keytable.FormatIPv4(got), keytable.FormatIPv4(mgmtA))
+	}
+	if got := nodeB.backend.InterfaceMgmtIP(); got != mgmtB {
+		t.Errorf("nodeB.backend.InterfaceMgmtIP() = %s, want %s", keytable.FormatIPv4(got), keytable.FormatIPv4(mgmtB))
+	}
+
+	// Wait for both nodes to register on the relay server.
+	regDeadline := time.Now().Add(3 * time.Second)
+	for relaySrv.ActivePeers() < 2 && time.Now().Before(regDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := relaySrv.ActivePeers(); got != 2 {
+		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
+	}
+
+	// Trigger symmetric-NAT failover on both nodes and reapply WireGuard peer endpoints.
+	nodeA.relay.RecordDirectFailure(nodeB.pub)
+	nodeB.relay.RecordDirectFailure(nodeA.pub)
+	if err := nodeA.syncer.ReapplyPeers(); err != nil {
+		t.Fatalf("nodeA.syncer.ReapplyPeers() error: %v", err)
+	}
+	if err := nodeB.syncer.ReapplyPeers(); err != nil {
+		t.Fatalf("nodeB.syncer.ReapplyPeers() error: %v", err)
+	}
+
+	peerBOnA, ok := nodeA.backend.PeerByKey(nodeB.pub)
+	if !ok || len(peerBOnA.Endpoints) != 1 || !strings.HasPrefix(peerBOnA.Endpoints[0], "127.0.0.1:") {
+		t.Fatalf("nodeA peer B endpoints after failover = %+v (ok=%v), want 127.0.0.1:<bridgePort>", peerBOnA.Endpoints, ok)
+	}
+	peerAOnB, ok := nodeB.backend.PeerByKey(nodeA.pub)
+	if !ok || len(peerAOnB.Endpoints) != 1 || !strings.HasPrefix(peerAOnB.Endpoints[0], "127.0.0.1:") {
+		t.Fatalf("nodeB peer A endpoints after failover = %+v (ok=%v), want 127.0.0.1:<bridgePort>", peerAOnB.Endpoints, ok)
+	}
+
+	// Send opaque WireGuard ciphertext from wg0_A -> WGBridge_A -> relay.Server -> WGBridge_B -> wg0_B and back.
+	dstA, err := net.ResolveUDPAddr("udp4", peerBOnA.Endpoints[0])
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(A->B bridge) error: %v", err)
+	}
+	dstB, err := net.ResolveUDPAddr("udp4", peerAOnB.Endpoints[0])
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(B->A bridge) error: %v", err)
+	}
+
+	pktAB := append([]byte{0x04, 0x00, 0x00, 0x00}, []byte("wg-encrypted-frame-a-to-b")...)
+	if _, err := nodeA.wgConn.WriteToUDP(pktAB, dstA); err != nil {
+		t.Fatalf("nodeA.wgConn.WriteToUDP() error: %v", err)
+	}
+	buf := make([]byte, 4096)
+	if err := nodeB.wgConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("nodeB.wgConn.SetReadDeadline() error: %v", err)
+	}
+	n, fromB, err := nodeB.wgConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("nodeB.wgConn.ReadFromUDP() error: %v", err)
+	}
+	if !bytes.Equal(buf[:n], pktAB) {
+		t.Fatalf("nodeB wg0 received %x, want %x", buf[:n], pktAB)
+	}
+	if fromB.String() != peerAOnB.Endpoints[0] {
+		t.Errorf("nodeB wg0 saw src %s, want %s", fromB.String(), peerAOnB.Endpoints[0])
+	}
+
+	pktBA := append([]byte{0x04, 0x00, 0x00, 0x00}, []byte("wg-encrypted-frame-b-to-a")...)
+	if _, err := nodeB.wgConn.WriteToUDP(pktBA, dstB); err != nil {
+		t.Fatalf("nodeB.wgConn.WriteToUDP() error: %v", err)
+	}
+	if err := nodeA.wgConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("nodeA.wgConn.SetReadDeadline() error: %v", err)
+	}
+	n, fromA, err := nodeA.wgConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("nodeA.wgConn.ReadFromUDP() error: %v", err)
+	}
+	if !bytes.Equal(buf[:n], pktBA) {
+		t.Fatalf("nodeA wg0 received %x, want %x", buf[:n], pktBA)
+	}
+	if fromA.String() != peerBOnA.Endpoints[0] {
+		t.Errorf("nodeA wg0 saw src %s, want %s", fromA.String(), peerBOnA.Endpoints[0])
 	}
 }
