@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "loadmodel",
+    srcs = [
+        "format.go",
+        "model.go",
+    ],
+    importpath = "retrocomp.network/tools/loadmodel",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/stun",
+        "//endpoint/pqdaemon",
+        "//librcn-api:go",
+        "//pkg/dns",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+        "//relay",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
+    name = "loadmodel_test",
+    srcs = ["model_test.go"],
+    deps = [
+        ":loadmodel",
+        "//endpoint/pqdaemon",
+        "//relay",
+    ],
+)

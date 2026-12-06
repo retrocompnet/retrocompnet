@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//coord/auth",
         "//coord/dnsync",
+        "//coord/reaper",
         "//coord/server",
         "//coord/store",
         "//coord/stun",
@@ -32,6 +33,7 @@ go_test(
     deps = [
         "//coord/auth",
         "//coord/dnsync",
+        "//coord/reaper",
         "//coord/server",
         "//coord/store",
         "//librcn-api:go",

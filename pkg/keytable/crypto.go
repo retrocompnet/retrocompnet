@@ -22,6 +22,7 @@ const V1DomainContext = "rcn-keytable-v1"
 // Signing and verification sentinel errors.
 var (
 	ErrEmptyKeyID          = errors.New("keytable: key_id must be non-empty")
+	ErrEmptyDomain         = errors.New("keytable: domain context must be non-empty")
 	ErrInvalidKey          = errors.New("keytable: invalid signing or verification key")
 	ErrNilSignedKeyTable   = errors.New("keytable: signed key table is nil")
 	ErrInvalidSuiteVersion = errors.New("keytable: unsupported crypto suite version")
@@ -114,6 +115,27 @@ func (s *SignerV1) PublicKeyV1() *PublicKeyV1 {
 	}
 }
 
+// SignPayloadV1 signs payload under a required non-empty domain-separation
+// context using CRYPTO_SUITE_VERSION_V1 (ECDSA P-384 with SHA-384 plus
+// ML-DSA-65). Signatures produced under one domain cannot verify under another.
+func (s *SignerV1) SignPayloadV1(domain string, payload []byte) (ecdsaSig, mldsaSig []byte, err error) {
+	if domain == "" {
+		return nil, nil, ErrEmptyDomain
+	}
+
+	digest := v1ECDSADigestForDomain(domain, payload)
+	ecdsaSig, err = ecdsa.SignASN1(rand.Reader, s.ecdsaKey, digest[:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("sign ECDSA-P384: %w", err)
+	}
+
+	mldsaSig, err = s.mldsaKey.Sign(rand.Reader, payload, &mldsa.Options{Context: domain})
+	if err != nil {
+		return nil, nil, fmt.Errorf("sign ML-DSA-65: %w", err)
+	}
+	return ecdsaSig, mldsaSig, nil
+}
+
 // SignKeyTable validates kt, deterministically marshals it, and produces a
 // CRYPTO_SUITE_VERSION_V1 SignedKeyTable carrying both ECDSA-P384-SHA384 and
 // ML-DSA-65 signatures.
@@ -130,15 +152,9 @@ func (s *SignerV1) SignKeyTable(kt *rcnpb.KeyTable) (*rcnpb.SignedKeyTable, erro
 		return nil, fmt.Errorf("marshal key table: %w", err)
 	}
 
-	digest := v1ECDSADigest(payload)
-	ecdsaSig, err := ecdsa.SignASN1(rand.Reader, s.ecdsaKey, digest[:])
+	ecdsaSig, mldsaSig, err := s.SignPayloadV1(V1DomainContext, payload)
 	if err != nil {
-		return nil, fmt.Errorf("sign ECDSA-P384: %w", err)
-	}
-
-	mldsaSig, err := s.mldsaKey.Sign(rand.Reader, payload, &mldsa.Options{Context: V1DomainContext})
-	if err != nil {
-		return nil, fmt.Errorf("sign ML-DSA-65: %w", err)
+		return nil, err
 	}
 
 	return &rcnpb.SignedKeyTable{
@@ -243,6 +259,35 @@ func (v *Verifier) VerifySignedKeyTable(skt *rcnpb.SignedKeyTable, now time.Time
 	return kt, nil
 }
 
+// VerifyPayloadV1 verifies both ECDSA-P384-SHA384 and ML-DSA-65 signatures
+// over payload under a required non-empty domain-separation context using the
+// pinned public key identified by keyID.
+func (v *Verifier) VerifyPayloadV1(domain, keyID string, payload, ecdsaSig, mldsaSig []byte) error {
+	if domain == "" {
+		return ErrEmptyDomain
+	}
+	if keyID == "" {
+		return ErrEmptyKeyID
+	}
+
+	pk, ok := v.keys[keyID]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownKeyID, keyID)
+	}
+	if len(ecdsaSig) == 0 || len(mldsaSig) == 0 {
+		return fmt.Errorf("%w: both ECDSA-P384-SHA384 and ML-DSA-65 signatures are required", ErrInvalidSignature)
+	}
+
+	digest := v1ECDSADigestForDomain(domain, payload)
+	if !ecdsa.VerifyASN1(pk.ECDSA, digest[:], ecdsaSig) {
+		return fmt.Errorf("%w: ECDSA-P384-SHA384 check failed", ErrInvalidSignature)
+	}
+	if err := mldsa.Verify(pk.MLDSA, payload, mldsaSig, &mldsa.Options{Context: domain}); err != nil {
+		return fmt.Errorf("%w: ML-DSA-65 check failed: %v", ErrInvalidSignature, err)
+	}
+	return nil
+}
+
 func (v *Verifier) verifyV1Signatures(skt *rcnpb.SignedKeyTable) error {
 	if len(skt.Signatures) != 2 {
 		return fmt.Errorf("%w: V1 requires exactly 2 signatures, got %d", ErrInvalidSignatureSet, len(skt.Signatures))
@@ -275,25 +320,13 @@ func (v *Verifier) verifyV1Signatures(skt *rcnpb.SignedKeyTable) error {
 		return fmt.Errorf("%w: mismatched or empty key_id (%q vs %q)", ErrInvalidSignatureSet, ecdsaSig.KeyId, mldsaSig.KeyId)
 	}
 
-	pk, ok := v.keys[ecdsaSig.KeyId]
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownKeyID, ecdsaSig.KeyId)
-	}
-
-	digest := v1ECDSADigest(skt.CanonicalPayload)
-	if !ecdsa.VerifyASN1(pk.ECDSA, digest[:], ecdsaSig.Signature) {
-		return fmt.Errorf("%w: ECDSA-P384-SHA384 check failed", ErrInvalidSignature)
-	}
-	if err := mldsa.Verify(pk.MLDSA, skt.CanonicalPayload, mldsaSig.Signature, &mldsa.Options{Context: V1DomainContext}); err != nil {
-		return fmt.Errorf("%w: ML-DSA-65 check failed: %v", ErrInvalidSignature, err)
-	}
-	return nil
+	return v.VerifyPayloadV1(V1DomainContext, ecdsaSig.KeyId, skt.CanonicalPayload, ecdsaSig.Signature, mldsaSig.Signature)
 }
 
-func v1ECDSADigest(payload []byte) [sha512.Size384]byte {
+func v1ECDSADigestForDomain(domain string, payload []byte) [sha512.Size384]byte {
 	h := sha512.New384()
 	// hash.Hash.Write never returns an error.
-	_, _ = h.Write([]byte(V1DomainContext))
+	_, _ = h.Write([]byte(domain))
 	_, _ = h.Write([]byte{0x00})
 	_, _ = h.Write(payload)
 	var digest [sha512.Size384]byte

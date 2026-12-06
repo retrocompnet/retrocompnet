@@ -15,6 +15,7 @@ import (
 
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/dnsync"
+	"retrocomp.network/coord/reaper"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
@@ -106,6 +107,45 @@ func TestValidateConfig(t *testing.T) {
 			name: "endpoint_dns_port_out_of_range",
 			mutate: func(c *config) {
 				c.endpointDNSPort = 70000
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid_reaper_enabled",
+			mutate: func(c *config) {
+				c.enableReaper = true
+				c.reaperInterval = reaper.DefaultInterval
+				c.neglectTTL = reaper.DefaultNeglectTTL
+				c.endpointMetricsPort = reaper.DefaultEndpointMetricsPort
+			},
+		},
+		{
+			name: "reaper_non_positive_interval",
+			mutate: func(c *config) {
+				c.enableReaper = true
+				c.reaperInterval = 0
+				c.neglectTTL = reaper.DefaultNeglectTTL
+				c.endpointMetricsPort = reaper.DefaultEndpointMetricsPort
+			},
+			wantErr: true,
+		},
+		{
+			name: "reaper_non_positive_neglect_ttl",
+			mutate: func(c *config) {
+				c.enableReaper = true
+				c.reaperInterval = reaper.DefaultInterval
+				c.neglectTTL = 0
+				c.endpointMetricsPort = reaper.DefaultEndpointMetricsPort
+			},
+			wantErr: true,
+		},
+		{
+			name: "reaper_invalid_metrics_port",
+			mutate: func(c *config) {
+				c.enableReaper = true
+				c.reaperInterval = reaper.DefaultInterval
+				c.neglectTTL = reaper.DefaultNeglectTTL
+				c.endpointMetricsPort = 70000
 			},
 			wantErr: true,
 		},
@@ -403,6 +443,65 @@ func TestRunWithEmbeddedDNSLiveDelegationSync(t *testing.T) {
 	_, rcode, err = rcndns.QueryA(opCtx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
 	if err != nil || rcode != rcndns.RcodeNXDomain {
 		t.Fatalf("QueryA(after RevokeNode) = (rcode=%d, err=%v), want (NXDOMAIN, nil)", rcode, err)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithReaperEnabledAndGracefulShutdown(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	reaperReady := make(chan *reaper.Reaper, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:          "127.0.0.1:0",
+		stunListenAddr:      "",
+		leaseTTL:            time.Hour,
+		keyID:               "coord-reaper-test",
+		maxIPsPerNode:       server.DefaultMaxAllocationsPerNode,
+		authMode:            authModeWGIP,
+		enableReaper:        true,
+		reaperInterval:      15 * time.Millisecond,
+		neglectTTL:          reaper.DefaultNeglectTTL,
+		endpointMetricsPort: reaper.DefaultEndpointMetricsPort,
+		reaperScrape: func(_ context.Context, _ *rcnpb.PeerRecord) (*reaper.EndpointMetrics, error) {
+			return &reaper.EndpointMetrics{Up: true}, nil
+		},
+		reaperReady: reaperReady,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var r *reaper.Reaper
+	select {
+	case r = <-reaperReady:
+	case err := <-errCh:
+		t.Fatalf("run() exited before reaper ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reaper startup")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for r.Stats().Sweeps < 2 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("timed out waiting for reaper sweeps >= 2, got %d", r.Stats().Sweeps)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	cancel()

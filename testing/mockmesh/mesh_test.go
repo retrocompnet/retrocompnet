@@ -9,8 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,11 +32,14 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"retrocomp.network/coord/dnsync"
+	"retrocomp.network/coord/reaper"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/coord/stun"
+	"retrocomp.network/endpoint/controllers"
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/pqdaemon"
+	"retrocomp.network/endpoint/probe"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
@@ -3299,5 +3305,614 @@ func TestTwoNodeWGBridgeOverLiveBlindRelay(t *testing.T) {
 	}
 	if fromA.String() != peerBOnA.Endpoints[0] {
 		t.Errorf("nodeA wg0 saw src %s, want %s", fromA.String(), peerBOnA.Endpoints[0])
+	}
+}
+
+func TestTwoNodeAutoMLKEMBootstrapAndLivePQPSK(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		leaseTTL       = 30 * time.Minute
+		rotateInterval = 100 * time.Millisecond
+	)
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-auto-mlkem-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// Real SQLiteStore + coord/server registering both Coordination and IPAllocation.
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-auto-mlkem.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	underlayResolver := func(peer *rcnpb.PeerRecord) string {
+		if peer == nil || len(peer.UnderlayEndpoints) == 0 {
+			return ""
+		}
+		ep := peer.UnderlayEndpoints[0]
+		return net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10))
+	}
+
+	type autoMLKEMEndpoint struct {
+		nodeID        uint64
+		wgPub         [keytable.WGKeySize]byte
+		mlkemKP       *pqpsk.KeyPair
+		backend       *wireguard.MemoryBackend
+		syncer        *syncer.Syncer
+		daemon        *pqdaemon.Daemon
+		udpConn       net.PacketConn
+		udpPort       uint32
+		registerCalls atomic.Int64
+
+		tableMu      sync.RWMutex
+		lastApplied  *rcnpb.KeyTable
+		startRuntime func()
+	}
+
+	makeEndpoint := func(name string, nodeID uint64) *autoMLKEMEndpoint {
+		t.Helper()
+
+		database, err := db.New(filepath.Join(tmpDir, "ep-"+name+".db"))
+		if err != nil {
+			t.Fatalf("db.New(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("db(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
+		if err != nil {
+			t.Fatalf("EnsureMLKEMKeyPair(%s) error: %v", name, err)
+		}
+		backend := wireguard.NewMemoryBackend()
+		wgPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
+		}
+
+		udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := udpConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("udpConn(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		ep := &autoMLKEMEndpoint{
+			nodeID:  nodeID,
+			wgPub:   wgPub,
+			mlkemKP: mlkemKP,
+			backend: backend,
+			udpConn: udpConn,
+			udpPort: uint32(udpConn.LocalAddr().(*net.UDPAddr).Port),
+		}
+
+		// Per-node gRPC channel attaching node identity metadata and counting
+		// automatic RegisterMLKEMKey RPC invocations.
+		conn, err := grpc.NewClient(
+			"passthrough:///bufnet",
+			grpc.WithContextDialer(coord.dial),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(
+				callCtx context.Context,
+				method string,
+				req, reply any,
+				cc *grpc.ClientConn,
+				invoker grpc.UnaryInvoker,
+				opts ...grpc.CallOption,
+			) error {
+				if strings.HasSuffix(method, "/RegisterMLKEMKey") {
+					ep.registerCalls.Add(1)
+				}
+				return invoker(mockmesh.WithNodeAuth(callCtx, nodeID), method, req, reply, cc, opts...)
+			}),
+		)
+		if err != nil {
+			t.Fatalf("grpc.NewClient(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := conn.Close(); closeErr != nil {
+				t.Errorf("grpcConn(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		var (
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
+		)
+		pqd, err = pqdaemon.New(pqdaemon.Config{
+			SelfWGPub:      wgPub,
+			SelfMLKEM:      mlkemKP,
+			RotateInterval: rotateInterval,
+			AddrResolver:   underlayResolver,
+			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
+				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
+				_ = s.SetPeerPSK(peerWGPub, psk)
+			},
+		})
+		if err != nil {
+			t.Fatalf("pqdaemon.New(%s) error: %v", name, err)
+		}
+
+		s, err = syncer.New(syncer.Config{
+			Client:           rcnpb.NewCoordinationClient(conn),
+			Verifier:         verifier,
+			Backend:          backend,
+			DB:               database,
+			SelfPubKey:       wgPub,
+			SelfMLKEM:        mlkemKP,
+			Now:              clk.Now,
+			WatchdogInterval: 20 * time.Millisecond,
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				ep.tableMu.Lock()
+				ep.lastApplied = kt
+				ep.tableMu.Unlock()
+				// KeyTable is already cryptographically verified by syncer.
+				_ = pqd.UpdateKeyTable(kt)
+			},
+			OnLeaseExpired: func() {
+				pqd.PurgeAll()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New(%s) error: %v", name, err)
+		}
+
+		ep.syncer = s
+		ep.daemon = pqd
+
+		ep.startRuntime = func() {
+			epCtx, epCancel := context.WithCancel(ctx)
+			var epWG sync.WaitGroup
+			epWG.Add(2)
+			go func() {
+				defer epWG.Done()
+				_ = s.Run(epCtx) // Exits with context.Canceled on epCancel.
+			}()
+			go func() {
+				defer epWG.Done()
+				_ = pqd.Serve(epCtx, udpConn) // Exits with context.Canceled on epCancel.
+			}()
+			t.Cleanup(func() {
+				epCancel()
+				if closeErr := udpConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+					t.Errorf("udpConn(%s).Close() error: %v", name, closeErr)
+				}
+				epWG.Wait()
+			})
+		}
+
+		return ep
+	}
+
+	epA := makeEndpoint("node-a", 1)
+	epB := makeEndpoint("node-b", 2)
+
+	// Enroll Node A and Node B with ONLY their 32-byte in-person SHA-256 ML-KEM-1024
+	// commitments (epochs 1..4). Do NOT call RegisterMLKEMKey manually.
+	mgmtA := keytable.IPv4(10, 253, 70, 1)
+	mgmtB := keytable.IPv4(10, 253, 70, 2)
+	if _, err := coord.Store().EnrollNode(1, epA.wgPub, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "127.0.0.1", Port: epA.udpPort}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, epB.wgPub, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "127.0.0.1", Port: epB.udpPort}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
+	}
+
+	// Confirm neither peer has a registered ML-KEM public key prior to starting Syncers.
+	prePeers, err := coord.Store().ListPeers()
+	if err != nil {
+		t.Fatalf("ListPeers(before start) error: %v", err)
+	}
+	if len(prePeers) != 2 {
+		t.Fatalf("len(ListPeers()) = %d, want 2", len(prePeers))
+	}
+	for _, p := range prePeers {
+		if len(p.MlkemPubkeySha256) != pqpsk.CommitmentSize {
+			t.Fatalf("peer %d commitment len = %d, want %d", p.NodeId, len(p.MlkemPubkeySha256), pqpsk.CommitmentSize)
+		}
+		if len(p.MlkemPublicKey) != 0 {
+			t.Fatalf("peer %d unexpectedly has MlkemPublicKey (%d bytes) before Syncer auto-bootstrap", p.NodeId, len(p.MlkemPublicKey))
+		}
+	}
+
+	// Start both Syncers and pqdaemons: each Syncer must automatically invoke
+	// RegisterMLKEMKey (epochs 5 and 6) and learn the remote peer's verified
+	// 1,568-byte ML-KEM-1024 public key via WatchKeyTable.
+	epA.startRuntime()
+	epB.startRuntime()
+
+	if err := epA.syncer.WaitForEpoch(ctx, 6); err != nil {
+		t.Fatalf("epA.syncer.WaitForEpoch(6) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 6); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(6) error: %v", err)
+	}
+
+	if got := epA.registerCalls.Load(); got != 1 {
+		t.Errorf("Node A RegisterMLKEMKey call count = %d, want 1", got)
+	}
+	if got := epB.registerCalls.Load(); got != 1 {
+		t.Errorf("Node B RegisterMLKEMKey call count = %d, want 1", got)
+	}
+
+	verifyPeerMLKEMReceived := func(observer *autoMLKEMEndpoint, targetNodeID uint64, wantKP *pqpsk.KeyPair) {
+		t.Helper()
+		observer.tableMu.RLock()
+		kt := observer.lastApplied
+		observer.tableMu.RUnlock()
+		if kt == nil {
+			t.Fatalf("node %d has nil lastApplied KeyTable", observer.nodeID)
+		}
+		idx, idxErr := keytable.BuildIndex(kt)
+		if idxErr != nil {
+			t.Fatalf("BuildIndex(node %d KeyTable) error: %v", observer.nodeID, idxErr)
+		}
+		peerRec, ok := idx.ByNode(targetNodeID)
+		if !ok {
+			t.Fatalf("node %d KeyTable missing peer %d", observer.nodeID, targetNodeID)
+		}
+		if len(peerRec.MlkemPublicKey) != pqpsk.MLKEM1024PublicKeySize {
+			t.Fatalf("node %d saw peer %d MlkemPublicKey len = %d, want %d", observer.nodeID, targetNodeID, len(peerRec.MlkemPublicKey), pqpsk.MLKEM1024PublicKeySize)
+		}
+		if !bytes.Equal(peerRec.MlkemPublicKey, wantKP.EncapsulationKeyBytes()) {
+			t.Fatalf("node %d saw peer %d MlkemPublicKey mismatch", observer.nodeID, targetNodeID)
+		}
+		if _, verifyErr := pqpsk.VerifyCommitment(peerRec.MlkemPublicKey, wantKP.CommitmentSHA256()); verifyErr != nil {
+			t.Fatalf("VerifyCommitment(node %d -> peer %d) error: %v", observer.nodeID, targetNodeID, verifyErr)
+		}
+	}
+	verifyPeerMLKEMReceived(epA, 2, epB.mlkemKP)
+	verifyPeerMLKEMReceived(epB, 1, epA.mlkemKP)
+
+	// Wait for both pqdaemons to automatically complete a live loopback UDP
+	// ML-KEM-1024 handshake and install identical non-zero 32-byte WireGuard PSKs.
+	var agreedPSK [pqpsk.PSKSize]byte
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		peerBOnA, hasA := epA.backend.PeerByKey(epB.wgPub)
+		peerAOnB, hasB := epB.backend.PeerByKey(epA.wgPub)
+		if hasA && hasB && peerBOnA.HasPresharedKey() && peerBOnA.PresharedKey == peerAOnB.PresharedKey {
+			agreedPSK = peerBOnA.PresharedKey
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if agreedPSK == ([pqpsk.PSKSize]byte{}) {
+		t.Fatal("timed out waiting for automatic live UDP ML-KEM-1024 PresharedKey agreement")
+	}
+
+	if got := epA.syncer.Status().PSKPeerCount; got != 1 {
+		t.Errorf("epA.syncer.Status().PSKPeerCount = %d, want 1", got)
+	}
+	if got := epB.syncer.Status().PSKPeerCount; got != 1 {
+		t.Errorf("epB.syncer.Status().PSKPeerCount = %d, want 1", got)
+	}
+	pskA, okA := epA.daemon.PSK(epB.wgPub)
+	pskB, okB := epB.daemon.PSK(epA.wgPub)
+	if !okA || !okB || pskA != agreedPSK || pskB != agreedPSK {
+		t.Errorf("daemon PSKs = (%x/%v, %x/%v), want both equal to backend PSK %x", pskA, okA, pskB, okB, agreedPSK)
+	}
+}
+
+func TestEndpointProbeMetricsScrapedByCoordReaper(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Use a lease TTL longer than the 30-day neglect window so Latest() remains
+	// verifiable across step-by-step clock advances.
+	const leaseTTL = 60 * 24 * time.Hour
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-reaper-e2e-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// 1. Real SQLiteStore + coord/server with injectable clock.
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-reaper-e2e.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	grpcConn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := grpcConn.Close(); closeErr != nil {
+			t.Errorf("grpcConn.Close() error: %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(grpcConn)
+
+	// 2. Enroll Node A with two client allocations (active retro VAX 10.128.0.1 and
+	// idle/dead client 10.128.0.2), plus Node B which will remain unreachable.
+	keyA := testWGKey(91)
+	keyB := testWGKey(92)
+	mgmtA := keytable.IPv4(10, 253, 80, 1)
+	mgmtB := keytable.IPv4(10, 253, 80, 2)
+	vaxIP := keytable.IPv4(10, 128, 0, 1)
+	deadIP := keytable.IPv4(10, 128, 0, 2)
+
+	if _, err := coord.Store().EnrollNode(1, keyA, mgmtA, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(Node A) error: %v", err)
+	}
+	if _, err := coord.Store().AllocateClientIP(1, vaxIP); err != nil {
+		t.Fatalf("AllocateClientIP(VAX %s) error: %v", keytable.FormatIPv4(vaxIP), err)
+	}
+	if _, err := coord.Store().AllocateClientIP(1, deadIP); err != nil {
+		t.Fatalf("AllocateClientIP(dead %s) error: %v", keytable.FormatIPv4(deadIP), err)
+	}
+	if _, err := coord.Store().EnrollNode(2, keyB, mgmtB, nil, "eu-west"); err != nil {
+		t.Fatalf("EnrollNode(Node B) error: %v", err)
+	}
+
+	// 3. Wire Node A's real endpoint/probe.Prober + endpoint/controllers.MetricsHandler
+	// served over a real httptest.NewServer at /metrics.
+	const (
+		vaxLANIP  = "192.168.10.11"
+		deadLANIP = "192.168.10.12"
+	)
+	var vaxRxPackets atomic.Uint64
+	vaxRxPackets.Store(128)
+
+	prober := probe.New(probe.Config{
+		MappingsProvider: func() []wireguard.NATMapping {
+			return []wireguard.NATMapping{
+				{OverlayClientIP: vaxIP, LocalLANIP: vaxLANIP},
+				{OverlayClientIP: deadIP, LocalLANIP: deadLANIP},
+			}
+		},
+		PingFn: func(_ context.Context, lanIP string) bool {
+			return lanIP == vaxLANIP
+		},
+		CounterFn: func(_ context.Context) (map[uint32]uint64, error) {
+			return map[uint32]uint64{
+				vaxIP:  vaxRxPackets.Load(),
+				deadIP: 0,
+			}, nil
+		},
+		Now: clk.Now,
+	})
+
+	// Record live probe observations: healthy pings + incoming packets for 10.128.0.1,
+	// zero successful pings and zero packets for 10.128.0.2.
+	snap := prober.ProbeOnce(ctx)
+	if len(snap) != 2 {
+		t.Fatalf("prober.ProbeOnce() len = %d, want 2", len(snap))
+	}
+	if snap[0].OverlayIP != vaxIP || snap[0].PingsOK != 1 || snap[0].PingsTotal != 1 || snap[0].RxPackets != 128 {
+		t.Fatalf("prober snapshot[VAX] = %+v, want PingsOK=1 PingsTotal=1 RxPackets=128", snap[0])
+	}
+	if snap[1].OverlayIP != deadIP || snap[1].PingsOK != 0 || snap[1].PingsTotal != 1 || snap[1].RxPackets != 0 {
+		t.Fatalf("prober snapshot[dead] = %+v, want PingsOK=0 PingsTotal=1 RxPackets=0", snap[1])
+	}
+
+	metricsHandler := controllers.NewMetricsHandler(nil, nil)
+	metricsHandler.SetAllocationStatsProvider(prober)
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", metricsHandler)
+
+	nodeASrv := httptest.NewServer(mux)
+	t.Cleanup(nodeASrv.Close)
+
+	nodeAAddr := nodeASrv.Listener.Addr().String()
+	_, portStr, err := net.SplitHostPort(nodeAAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q) error: %v", nodeAAddr, err)
+	}
+	nodeAPort, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi(%q) error: %v", portStr, err)
+	}
+
+	// Reserve and immediately close a loopback TCP port to simulate unreachable Node B.
+	closedLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(closed Node B port) error: %v", err)
+	}
+	closedBAddr := closedLn.Addr().String()
+	if err := closedLn.Close(); err != nil {
+		t.Fatalf("closedLn.Close() error: %v", err)
+	}
+
+	// 4. Wire coord/reaper.Reaper with real reaper.HTTPScraper routing Node A's mgmt IP
+	// to its live httptest /metrics endpoint and Node B's mgmt IP to the closed port.
+	mgmtAStr := keytable.FormatIPv4(mgmtA)
+	mgmtBStr := keytable.FormatIPv4(mgmtB)
+	baseDialer := &net.Dialer{Timeout: 2 * time.Second}
+	scrapeClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, splitErr
+				}
+				switch host {
+				case mgmtAStr:
+					return baseDialer.DialContext(dialCtx, network, nodeAAddr)
+				case mgmtBStr:
+					return baseDialer.DialContext(dialCtx, network, closedBAddr)
+				default:
+					return nil, fmt.Errorf("unexpected scrape target host %q", host)
+				}
+			},
+		},
+	}
+	t.Cleanup(scrapeClient.CloseIdleConnections)
+
+	r, err := reaper.New(reaper.Config{
+		Store:      coord.Store(),
+		Scrape:     reaper.HTTPScraper(scrapeClient, nodeAPort),
+		NeglectTTL: reaper.DefaultNeglectTTL,
+		Now:        clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("reaper.New() error: %v", err)
+	}
+
+	// Step 1 (Day 0): Initial sweep observes Node A alive and initializes Node B's neglect timer.
+	res, err := r.SweepOnce(ctx)
+	if err != nil {
+		t.Fatalf("SweepOnce(day 0) error: %v", err)
+	}
+	if res.PeersScraped != 2 || res.PeersAlive != 1 || res.AllocationsEvaluated != 0 || len(res.NeglectRevoked) != 0 {
+		t.Fatalf("SweepOnce(day 0) = %+v, want PeersScraped=2 PeersAlive=1 AllocationsEvaluated=0 NeglectRevoked=[]", res)
+	}
+
+	// Step 2 (Day 1): Bucket 0 (2 days) has not elapsed yet; neither allocation is evaluated.
+	clk.Advance(24 * time.Hour)
+	res, err = r.SweepOnce(ctx)
+	if err != nil {
+		t.Fatalf("SweepOnce(day 1) error: %v", err)
+	}
+	if res.PeersAlive != 1 || res.AllocationsEvaluated != 0 || len(res.NeglectRevoked) != 0 {
+		t.Fatalf("SweepOnce(day 1) = %+v, want PeersAlive=1 AllocationsEvaluated=0 NeglectRevoked=[]", res)
+	}
+
+	// Step 3 (Day 2): Bucket 0 (2 days) elapses.
+	// - 10.128.0.1 (healthy retro VAX) promotes from bucket 0 (2d) -> bucket 1 (7d).
+	// - 10.128.0.2 (idle/dead client) is deallocated and removed from Latest().
+	clk.Advance(24 * time.Hour)
+	res, err = r.SweepOnce(ctx)
+	if err != nil {
+		t.Fatalf("SweepOnce(day 2) error: %v", err)
+	}
+	if res.PeersAlive != 1 || res.AllocationsEvaluated != 2 || res.AllocationsPromoted != 1 || res.AllocationsDemoted != 0 {
+		t.Fatalf("SweepOnce(day 2) = %+v, want PeersAlive=1 Evaluated=2 Promoted=1 Demoted=0", res)
+	}
+	if !slices.Equal(res.AllocationsDeallocated, []uint32{deadIP}) {
+		t.Fatalf("SweepOnce(day 2) AllocationsDeallocated = %v, want [%s]", res.AllocationsDeallocated, keytable.FormatIPv4(deadIP))
+	}
+
+	allocs, err := coord.Store().ListAllocations(1)
+	if err != nil {
+		t.Fatalf("ListAllocations(Node A) error: %v", err)
+	}
+	if len(allocs) != 1 || allocs[0].Address != vaxIP || allocs[0].BucketIdx != 1 {
+		t.Fatalf("ListAllocations(Node A) after day 2 = %+v, want single allocation %s at bucket 1 (%d days)", allocs, keytable.FormatIPv4(vaxIP), keytable.TTLBuckets[1])
+	}
+
+	day2SKT, err := coordClient.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable(day 2) error: %v", err)
+	}
+	day2KT, err := verifier.VerifySignedKeyTable(day2SKT, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(day 2) error: %v", err)
+	}
+	day2Idx, err := keytable.BuildIndex(day2KT)
+	if err != nil {
+		t.Fatalf("BuildIndex(day 2) error: %v", err)
+	}
+	recA, ok := day2Idx.ByNode(1)
+	if !ok {
+		t.Fatal("day 2 Latest() missing Node A")
+	}
+	if len(recA.ClientIps) != 1 || recA.ClientIps[0].Address != vaxIP {
+		t.Fatalf("day 2 Node A ClientIps = %+v, want only %s (with %s removed)", recA.ClientIps, keytable.FormatIPv4(vaxIP), keytable.FormatIPv4(deadIP))
+	}
+	if _, ok := day2Idx.ByNode(2); !ok {
+		t.Fatal("day 2 Latest() prematurely removed Node B before NeglectTTL")
+	}
+
+	// Step 4 (Day 30 exact): Node B is at the exact 30-day NeglectTTL boundary and
+	// survives until strictly past DefaultNeglectTTL.
+	clk.Advance(28 * 24 * time.Hour)
+	res, err = r.SweepOnce(ctx)
+	if err != nil {
+		t.Fatalf("SweepOnce(day 30 exact) error: %v", err)
+	}
+	if res.PeersAlive != 1 || len(res.NeglectRevoked) != 0 {
+		t.Fatalf("SweepOnce(day 30 exact) = %+v, want PeersAlive=1 NeglectRevoked=[]", res)
+	}
+
+	// Step 5 (Day 30 + 1s > DefaultNeglectTTL): Node B is automatically revoked by Reaper
+	// and removed from Latest(), while Node A remains active and healthy.
+	clk.Advance(time.Second)
+	res, err = r.SweepOnce(ctx)
+	if err != nil {
+		t.Fatalf("SweepOnce(day 30+1s) error: %v", err)
+	}
+	if res.PeersAlive != 1 {
+		t.Errorf("SweepOnce(day 30+1s) PeersAlive = %d, want 1", res.PeersAlive)
+	}
+	if !slices.Equal(res.NeglectRevoked, []uint64{2}) {
+		t.Fatalf("SweepOnce(day 30+1s) NeglectRevoked = %v, want [2]", res.NeglectRevoked)
+	}
+
+	if _, _, revokedB := coord.Store().IsRevoked(keyB); !revokedB {
+		t.Fatal("IsRevoked(Node B) = false, want true")
+	}
+	if _, _, revokedA := coord.Store().IsRevoked(keyA); revokedA {
+		t.Fatal("IsRevoked(Node A) = true, want false")
+	}
+
+	finalKT, err := verifier.VerifySignedKeyTable(coord.Store().Latest(), clk.Now(), day2KT.Epoch)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(after Node B neglect revocation) error: %v", err)
+	}
+	if len(finalKT.Peers) != 1 || finalKT.Peers[0].NodeId != 1 {
+		t.Fatalf("Latest() peers after neglect revocation = %+v, want only Node A (node 1)", finalKT.Peers)
+	}
+	if len(finalKT.Peers[0].ClientIps) != 1 || finalKT.Peers[0].ClientIps[0].Address != vaxIP {
+		t.Fatalf("Latest() Node A ClientIps = %+v, want healthy %s", finalKT.Peers[0].ClientIps, keytable.FormatIPv4(vaxIP))
+	}
+
+	stats := r.Stats()
+	if stats.NeglectRevocations != 1 || stats.AllocationsDeallocated != 1 {
+		t.Errorf("reaper.Stats() = %+v, want NeglectRevocations=1 AllocationsDeallocated=1", stats)
 	}
 }

@@ -1009,3 +1009,190 @@ func TestAllocationTTL(t *testing.T) {
 		t.Errorf("total reclamation days from max bucket = %d, want 596", totalDays)
 	}
 }
+
+func TestSignAndVerifyPayloadV1_DomainSeparation(t *testing.T) {
+	t.Parallel()
+
+	const otaDomain = "rcn-ota-v1"
+
+	signer, err := keytable.GenerateSignerV1("authority-domain-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	otherSigner, err := keytable.GenerateSignerV1("authority-domain-other")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1(other) error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	payload := []byte("version=1.2.3\nartifact=rcn-endpoint\n")
+
+	// Empty domain is strictly rejected on both sign and verify.
+	if _, _, err := signer.SignPayloadV1("", payload); !errors.Is(err, keytable.ErrEmptyDomain) {
+		t.Errorf("SignPayloadV1(empty domain) error = %v, want %v", err, keytable.ErrEmptyDomain)
+	}
+
+	otaECDSA, otaMLDSA, err := signer.SignPayloadV1(otaDomain, payload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(%q) error: %v", otaDomain, err)
+	}
+	if err := verifier.VerifyPayloadV1(otaDomain, signer.KeyID(), payload, otaECDSA, otaMLDSA); err != nil {
+		t.Fatalf("VerifyPayloadV1(valid %q) unexpected error: %v", otaDomain, err)
+	}
+
+	ktECDSA, ktMLDSA, err := signer.SignPayloadV1(keytable.V1DomainContext, payload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(%q) error: %v", keytable.V1DomainContext, err)
+	}
+	if err := verifier.VerifyPayloadV1(keytable.V1DomainContext, signer.KeyID(), payload, ktECDSA, ktMLDSA); err != nil {
+		t.Fatalf("VerifyPayloadV1(valid %q) unexpected error: %v", keytable.V1DomainContext, err)
+	}
+
+	otherECDSA, otherMLDSA, err := otherSigner.SignPayloadV1(otaDomain, payload)
+	if err != nil {
+		t.Fatalf("otherSigner.SignPayloadV1() error: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		domain   string
+		keyID    string
+		payload  []byte
+		ecdsaSig []byte
+		mldsaSig []byte
+		wantErr  error
+	}{
+		{
+			name:     "empty_domain",
+			domain:   "",
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: otaECDSA,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrEmptyDomain,
+		},
+		{
+			name:     "empty_key_id",
+			domain:   otaDomain,
+			keyID:    "",
+			payload:  payload,
+			ecdsaSig: otaECDSA,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrEmptyKeyID,
+		},
+		{
+			name:     "unknown_key_id",
+			domain:   otaDomain,
+			keyID:    otherSigner.KeyID(),
+			payload:  payload,
+			ecdsaSig: otherECDSA,
+			mldsaSig: otherMLDSA,
+			wantErr:  keytable.ErrUnknownKeyID,
+		},
+		{
+			name:     "cross_domain_ota_verified_as_keytable",
+			domain:   keytable.V1DomainContext,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: otaECDSA,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "cross_domain_keytable_verified_as_ota",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: ktECDSA,
+			mldsaSig: ktMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "mixed_domain_ecdsa_ota_mldsa_keytable",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: otaECDSA,
+			mldsaSig: ktMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "mixed_domain_ecdsa_keytable_mldsa_ota",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: ktECDSA,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "missing_ecdsa_sig",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: nil,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "missing_mldsa_sig",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  payload,
+			ecdsaSig: otaECDSA,
+			mldsaSig: nil,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+		{
+			name:     "tampered_payload",
+			domain:   otaDomain,
+			keyID:    signer.KeyID(),
+			payload:  append(append([]byte(nil), payload...), 'x'),
+			ecdsaSig: otaECDSA,
+			mldsaSig: otaMLDSA,
+			wantErr:  keytable.ErrInvalidSignature,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := verifier.VerifyPayloadV1(tt.domain, tt.keyID, tt.payload, tt.ecdsaSig, tt.mldsaSig)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("VerifyPayloadV1(%q, %q) error = %v, want %v", tt.domain, tt.keyID, err, tt.wantErr)
+			}
+		})
+	}
+
+	// Cross-check directly against VerifySignedKeyTable: an OTA-domain signature
+	// over canonical KeyTable bytes must NEVER verify as a SignedKeyTable, and a
+	// SignedKeyTable's signatures must NEVER verify under rcn-ota-v1.
+	baseTime := time.Unix(1_700_000_000, 0).UTC()
+	kt := makeValidKeyTable(1, baseTime.Unix(), baseTime.Add(time.Hour).Unix())
+	skt, err := signer.SignKeyTable(kt)
+	if err != nil {
+		t.Fatalf("SignKeyTable() error: %v", err)
+	}
+	if err := verifier.VerifyPayloadV1(otaDomain, signer.KeyID(), skt.CanonicalPayload, skt.Signatures[0].Signature, skt.Signatures[1].Signature); !errors.Is(err, keytable.ErrInvalidSignature) {
+		t.Errorf("VerifyPayloadV1(otaDomain on KeyTable sigs) error = %v, want %v", err, keytable.ErrInvalidSignature)
+	}
+
+	otaKTecdsa, otaKTmldsa, err := signer.SignPayloadV1(otaDomain, skt.CanonicalPayload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(otaDomain on kt bytes) error: %v", err)
+	}
+	forgedSKT := &rcnpb.SignedKeyTable{
+		CanonicalPayload: skt.CanonicalPayload,
+		SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Signatures: []*rcnpb.Signature{
+			{Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ECDSA_P384_SHA384, KeyId: signer.KeyID(), Signature: otaKTecdsa},
+			{Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ML_DSA_65, KeyId: signer.KeyID(), Signature: otaKTmldsa},
+		},
+	}
+	if _, err := verifier.VerifySignedKeyTable(forgedSKT, baseTime, 0); !errors.Is(err, keytable.ErrInvalidSignature) {
+		t.Errorf("VerifySignedKeyTable(ota-domain sigs) error = %v, want %v", err, keytable.ErrInvalidSignature)
+	}
+}

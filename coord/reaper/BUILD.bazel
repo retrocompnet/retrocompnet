@@ -1,0 +1,27 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "reaper",
+    srcs = [
+        "metrics_parse.go",
+        "reaper.go",
+    ],
+    importpath = "retrocomp.network/coord/reaper",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "reaper_test",
+    srcs = ["reaper_test.go"],
+    deps = [
+        ":reaper",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+    ],
+)
