@@ -28,6 +28,7 @@ import (
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/coord/stun"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -40,6 +41,7 @@ const (
 var (
 	listenAddr     = flag.String("listen", ":9443", "gRPC listen address")
 	stunListenAddr = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	dnsListenAddr  = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
 	dbPath         = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
 	keyFile        = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
 	autoGenKey     = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
@@ -56,6 +58,8 @@ var (
 type config struct {
 	listenAddr     string
 	stunListenAddr string
+	dnsListenAddr  string
+	dnsReady       chan<- string
 	dbPath         string
 	keyFile        string
 	autoGenKey     bool
@@ -79,6 +83,7 @@ func main() {
 	cfg := config{
 		listenAddr:     *listenAddr,
 		stunListenAddr: *stunListenAddr,
+		dnsListenAddr:  *dnsListenAddr,
 		dbPath:         *dbPath,
 		keyFile:        *keyFile,
 		autoGenKey:     *autoGenKey,
@@ -251,6 +256,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		}()
 	}
 
+	var dnsSrv *rcndns.Server
+	var dnsConn net.PacketConn
+	if cfg.dnsListenAddr != "" {
+		lc := net.ListenConfig{}
+		pc, err := lc.ListenPacket(runCtx, "udp", cfg.dnsListenAddr)
+		if err != nil {
+			return fmt.Errorf("listen DNS UDP on %q: %w", cfg.dnsListenAddr, err)
+		}
+		dnsConn = pc
+		dnsSrv = rcndns.NewServer(rcndns.Config{
+			Zone: rcndns.NewCentralRCNZone(),
+		})
+		defer func() {
+			if closeErr := dnsConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close DNS UDP listener", "err", closeErr)
+			}
+		}()
+	}
+
 	grpcServer := grpc.NewServer(grpcOpts...)
 	coordSrv.Register(grpcServer)
 
@@ -278,6 +302,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		logger.Info("embedded STUN server listening", "addr", stunConn.LocalAddr().String())
 	}
 
+	dnsErrCh := make(chan error, 1)
+	if dnsSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := dnsSrv.Serve(runCtx, dnsConn); err != nil && !errors.Is(err, context.Canceled) {
+				dnsErrCh <- err
+			}
+		}()
+		boundDNSAddr := dnsConn.LocalAddr().String()
+		if cfg.dnsReady != nil {
+			select {
+			case cfg.dnsReady <- boundDNSAddr:
+			default:
+			}
+		}
+		logger.Info("embedded internal DNS server listening", "addr", boundDNSAddr)
+	}
+
 	serveErrCh := make(chan error, 1)
 	go func() {
 		serveErrCh <- grpcServer.Serve(lis)
@@ -295,6 +338,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 	var serveErr error
 	var stunErr error
+	var dnsErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down coordination server")
@@ -308,6 +352,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		cancelRun()
 		grpcServer.GracefulStop()
 		serveErr = <-serveErrCh
+	case dnsErr = <-dnsErrCh:
+		logger.Error("embedded DNS server exited unexpectedly", "err", dnsErr)
+		cancelRun()
+		grpcServer.GracefulStop()
+		serveErr = <-serveErrCh
 	}
 
 	wg.Wait()
@@ -318,9 +367,26 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			"invalid_packets", stunSrv.InvalidPackets.Load(),
 		)
 	}
+	if dnsSrv != nil {
+		st := dnsSrv.Stats()
+		logger.Info("embedded internal DNS server stopped",
+			"queries", st.Queries,
+			"authoritative_answers", st.AuthoritativeAnswers,
+			"delegated_forwards", st.DelegatedForwards,
+			"delegation_failures", st.DelegationFailures,
+			"nxdomains", st.NXDomains,
+			"form_errors", st.FormErrors,
+		)
+	}
 	if stunErr == nil {
 		select {
 		case stunErr = <-stunErrCh:
+		default:
+		}
+	}
+	if dnsErr == nil {
+		select {
+		case dnsErr = <-dnsErrCh:
 		default:
 		}
 	}
@@ -330,6 +396,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 	if stunErr != nil {
 		return fmt.Errorf("serve STUN: %w", stunErr)
+	}
+	if dnsErr != nil {
+		return fmt.Errorf("serve DNS: %w", dnsErr)
 	}
 	return nil
 }

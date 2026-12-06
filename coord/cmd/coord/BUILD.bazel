@@ -10,6 +10,7 @@ go_library(
         "//coord/server",
         "//coord/store",
         "//coord/stun",
+        "//pkg/dns",
         "//pkg/keytable",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials",
@@ -30,6 +31,7 @@ go_test(
         "//coord/auth",
         "//coord/server",
         "//coord/store",
+        "//pkg/dns",
         "//pkg/keytable",
     ],
 )

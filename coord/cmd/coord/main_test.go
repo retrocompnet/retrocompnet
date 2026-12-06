@@ -7,12 +7,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -182,6 +184,71 @@ func TestRunWithMTLSAndEmbeddedSTUNShutdown(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	cancel()
 
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithEmbeddedDNS(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dnsReady := make(chan string, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:     "127.0.0.1:0",
+		stunListenAddr: "",
+		dnsListenAddr:  "127.0.0.1:0",
+		dnsReady:       dnsReady,
+		leaseTTL:       time.Hour,
+		keyID:          "coord-dns-test",
+		maxIPsPerNode:  server.DefaultMaxAllocationsPerNode,
+		authMode:       authModeWGIP,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var dnsAddr string
+	select {
+	case dnsAddr = <-dnsReady:
+	case err := <-errCh:
+		t.Fatalf("run() exited before DNS ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for embedded DNS server")
+	}
+
+	queryCtx, queryCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer queryCancel()
+
+	tests := []struct {
+		qname  string
+		wantIP uint32
+	}{
+		{qname: "ns.svc.i.retrocomp.network.", wantIP: keytable.DNSServerIP},
+		{qname: "mgmt.svc.i.retrocomp.network.", wantIP: keytable.RPCServerIP},
+		{qname: "coord.svc.i.retrocomp.network.", wantIP: keytable.RPCServerIP},
+	}
+	for _, tt := range tests {
+		ips, rcode, err := rcndns.QueryA(queryCtx, dnsAddr, tt.qname)
+		if err != nil {
+			t.Fatalf("QueryA(%q) error: %v", tt.qname, err)
+		}
+		if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{tt.wantIP}) {
+			t.Errorf("QueryA(%q) = (%v, %d), want ([%s], NOERROR)", tt.qname, ips, rcode, keytable.FormatIPv4(tt.wantIP))
+		}
+	}
+
+	cancel()
 	select {
 	case err := <-errCh:
 		if err != nil {

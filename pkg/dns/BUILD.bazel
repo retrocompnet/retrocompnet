@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dns",
+    srcs = [
+        "server.go",
+        "wire.go",
+    ],
+    importpath = "retrocomp.network/pkg/dns",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "dns_test",
+    srcs = ["dns_test.go"],
+    deps = [
+        ":dns",
+        "//pkg/keytable",
+    ],
+)

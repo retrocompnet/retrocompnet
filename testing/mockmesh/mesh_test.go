@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,11 +30,14 @@ import (
 
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
+	"retrocomp.network/coord/stun"
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/pqdaemon"
 	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/pkg/pqpsk"
 	"retrocomp.network/relay"
@@ -2295,5 +2299,514 @@ func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
 	}
 	if got := epB.syncer.Status().PSKPeerCount; got != 0 {
 		t.Errorf("epB.syncer.Status().PSKPeerCount = %d, want 0", got)
+	}
+}
+
+func TestTwoNodeSplitHorizonDNSDelegation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	startDNS := func(name string, cfg rcndns.Config) (*rcndns.Server, string, func()) {
+		t.Helper()
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket(%s) error: %v", name, err)
+		}
+		srv := rcndns.NewServer(cfg)
+		srvCtx, srvCancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = srv.Serve(srvCtx, pc) // Exits cleanly on srvCancel/Close.
+		}()
+		var stopOnce sync.Once
+		stop := func() {
+			stopOnce.Do(func() {
+				srvCancel()
+				if closeErr := pc.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+					t.Errorf("%s UDP close error: %v", name, closeErr)
+				}
+				wg.Wait()
+			})
+		}
+		t.Cleanup(stop)
+		return srv, pc.LocalAddr().String(), stop
+	}
+
+	// 1. Central RCN DNS authoritative for i.retrocomp.network.
+	centralZone := rcndns.NewCentralRCNZone()
+	centralSrv, centralAddr, _ := startDNS("central-dns", rcndns.Config{
+		Zone:           centralZone,
+		ForwardTimeout: 250 * time.Millisecond,
+	})
+
+	// 2. Node B's Endpoint DNS authoritative for bob.user.i.retrocomp.network.,
+	// forwarding non-local queries upstream to central DNS.
+	bobZone := rcndns.NewZoneStore("bob.user.i.retrocomp.network.")
+	bobZone.SetRecords("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA, []rcndns.Record{
+		rcndns.ARecord("crystaldragon.bob.user.i.retrocomp.network.", 60, keytable.IPv4(10, 128, 0, 2)),
+	})
+	_, bobDNSAddr, stopBobDNS := startDNS("node-b-dns", rcndns.Config{
+		Zone:           bobZone,
+		UpstreamAddr:   centralAddr,
+		ForwardTimeout: 500 * time.Millisecond,
+	})
+
+	// 3. Node A's Endpoint DNS authoritative for alice.user.i.retrocomp.network.,
+	// forwarding non-local queries upstream to central DNS.
+	aliceZone := rcndns.NewZoneStore("alice.user.i.retrocomp.network.")
+	aliceZone.SetRecords("apple2.alice.user.i.retrocomp.network.", rcndns.TypeA, []rcndns.Record{
+		rcndns.ARecord("apple2.alice.user.i.retrocomp.network.", 60, keytable.IPv4(10, 128, 0, 1)),
+	})
+	aliceSrv, aliceDNSAddr, _ := startDNS("node-a-dns", rcndns.Config{
+		Zone:           aliceZone,
+		UpstreamAddr:   centralAddr,
+		ForwardTimeout: 500 * time.Millisecond,
+	})
+
+	// Delegate bob.user.i.retrocomp.network. on central DNS to Node B's UDP address.
+	centralZone.SetDelegation(rcndns.Delegation{
+		Zone:           "bob.user.i.retrocomp.network.",
+		NameserverAddr: bobDNSAddr,
+		NameserverHost: "ns.bob.user.i.retrocomp.network.",
+		GlueIP:         keytable.IPv4(10, 253, 0, 2),
+	})
+
+	// Verify 1: Querying Node A's DNS for mgmt.svc.i.retrocomp.network. forwards
+	// to central DNS and returns 10.254.254.254.
+	ips, rcode, err := rcndns.QueryA(ctx, aliceDNSAddr, "mgmt.svc.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(Node A -> mgmt) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.RPCServerIP}) {
+		t.Fatalf("QueryA(Node A -> mgmt) = (%v, %d), want ([%s], NOERROR)", ips, rcode, keytable.FormatIPv4(keytable.RPCServerIP))
+	}
+
+	// Verify 2: Querying Node A's DNS for crystaldragon.bob.user.i.retrocomp.network.
+	// forwards to central DNS -> delegates to Node B's DNS -> returns 10.128.0.2.
+	ips, rcode, err = rcndns.QueryA(ctx, aliceDNSAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(Node A -> crystaldragon.bob) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.IPv4(10, 128, 0, 2)}) {
+		t.Fatalf("QueryA(Node A -> crystaldragon.bob) = (%v, %d), want ([10.128.0.2], NOERROR)", ips, rcode)
+	}
+
+	// Verify 3: Shutting down Node B's DNS causes Node A's query for
+	// crystaldragon.bob.user.i.retrocomp.network. to fail fast with SERVFAIL.
+	stopBobDNS()
+
+	start := time.Now()
+	ips, rcode, err = rcndns.QueryA(ctx, aliceDNSAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("QueryA(Node A -> offline bob) error: %v", err)
+	}
+	if rcode != rcndns.RcodeServFail || len(ips) != 0 {
+		t.Fatalf("QueryA(Node A -> offline bob) = (%v, %d), want (nil, SERVFAIL)", ips, rcode)
+	}
+	if elapsed > time.Second {
+		t.Errorf("QueryA(Node A -> offline bob) took %v, want fast SERVFAIL (< 1s)", elapsed)
+	}
+
+	if st := centralSrv.Stats(); st.DelegatedForwards != 2 || st.DelegationFailures != 1 {
+		t.Errorf("centralSrv.Stats() = %+v, want DelegatedForwards=2 DelegationFailures=1", st)
+	}
+	if st := aliceSrv.Stats(); st.UpstreamForwards != 3 {
+		t.Errorf("aliceSrv.Stats() = %+v, want UpstreamForwards=3", st)
+	}
+}
+
+func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		leaseTTL       = 30 * time.Minute
+		rotateInterval = 10 * time.Second
+	)
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-stun-relay-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// 1. Real SQLiteStore + coord/server over bufconn.
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-stun-relay.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	grpcConn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := grpcConn.Close(); closeErr != nil {
+			t.Errorf("grpcConn.Close() error: %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(grpcConn)
+
+	// 2. Real STUN server on loopback UDP.
+	stunPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(stun) error: %v", err)
+	}
+	stunUDP, ok := stunPC.(*net.UDPConn)
+	if !ok {
+		_ = stunPC.Close() // Non-UDP listener cannot serve STUN.
+		t.Fatal("ListenPacket(stun) did not return *net.UDPConn")
+	}
+	stunSrv := stun.NewServer()
+
+	// 3. Real blind relay server on loopback UDP protected by live KeyTableFilter.
+	relayFilter, err := relay.NewKeyTableFilter(verifier, clk.Now)
+	if err != nil {
+		_ = stunUDP.Close()
+		t.Fatalf("relay.NewKeyTableFilter() error: %v", err)
+	}
+	relaySrv, err := relay.NewServer(relay.Config{
+		PeerTTL:   2 * time.Minute,
+		AllowPeer: relayFilter.AllowPeer,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		_ = stunUDP.Close()
+		t.Fatalf("relay.NewServer() error: %v", err)
+	}
+	relayUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		_ = stunUDP.Close()
+		t.Fatalf("ListenPacket(relay) error: %v", err)
+	}
+
+	infraCtx, cancelInfra := context.WithCancel(ctx)
+	var infraWG sync.WaitGroup
+	infraWG.Add(3)
+	go func() {
+		defer infraWG.Done()
+		_ = stunSrv.Serve(infraCtx, stunUDP) // Exits cleanly on cancelInfra.
+	}()
+	go func() {
+		defer infraWG.Done()
+		_ = relayFilter.Watch(infraCtx, coordClient) // Exits cleanly on cancelInfra.
+	}()
+	go func() {
+		defer infraWG.Done()
+		_ = relaySrv.Serve(infraCtx, relayUDP) // Exits cleanly on cancelInfra.
+	}()
+	t.Cleanup(func() {
+		cancelInfra()
+		if closeErr := stunUDP.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("stunUDP.Close() error: %v", closeErr)
+		}
+		if closeErr := relayUDP.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("relayUDP.Close() error: %v", closeErr)
+		}
+		infraWG.Wait()
+	})
+
+	stunAddr := stunUDP.LocalAddr().String()
+	relayAddr := relayUDP.LocalAddr().String()
+
+	type autoTraversalEndpoint struct {
+		nodeID        uint64
+		wgPub         [keytable.WGKeySize]byte
+		mlkemKP       *pqpsk.KeyPair
+		backend       *wireguard.MemoryBackend
+		syncer        *syncer.Syncer
+		daemon        *pqdaemon.Daemon
+		stunRefresher *traversal.STUNRefresher
+		relayFallback *traversal.RelayFallback
+		blockedSends  atomic.Uint64
+	}
+
+	createEndpoint := func(name string, nodeID uint64) *autoTraversalEndpoint {
+		t.Helper()
+
+		database, err := db.New(filepath.Join(tmpDir, "ep-"+name+".db"))
+		if err != nil {
+			t.Fatalf("db.New(%s) error: %v", name, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("db(%s).Close() error: %v", name, closeErr)
+			}
+		})
+
+		mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
+		if err != nil {
+			t.Fatalf("EnsureMLKEMKeyPair(%s) error: %v", name, err)
+		}
+		backend := wireguard.NewMemoryBackend()
+		wgPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
+		}
+
+		stunRef, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+			STUNAddr:    stunAddr,
+			CoordClient: coordClient,
+			Interval:    time.Minute,
+			Timeout:     3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewSTUNRefresher(%s) error: %v", name, err)
+		}
+
+		rf, err := traversal.NewRelayFallback(traversal.RelayConfig{
+			RelayAddr:           relayAddr,
+			SelfWGPub:           wgPub,
+			KeepaliveInterval:   500 * time.Millisecond,
+			DirectFailThreshold: 2,
+		})
+		if err != nil {
+			t.Fatalf("NewRelayFallback(%s) error: %v", name, err)
+		}
+
+		ep := &autoTraversalEndpoint{
+			nodeID:        nodeID,
+			wgPub:         wgPub,
+			mlkemKP:       mlkemKP,
+			backend:       backend,
+			stunRefresher: stunRef,
+			relayFallback: rf,
+		}
+
+		var (
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
+		)
+		pqd, err = pqdaemon.New(pqdaemon.Config{
+			SelfWGPub:      wgPub,
+			SelfMLKEM:      mlkemKP,
+			RotateInterval: rotateInterval,
+			SendPacket: func(peerWGPub [32]byte, directAddr string, pkt []byte) error {
+				// Simulate symmetric NAT blocking direct peer-to-peer UDP sends.
+				blockedDirect := func(string, []byte) error {
+					ep.blockedSends.Add(1)
+					return errors.New("simulated symmetric NAT: direct UDP blocked")
+				}
+				_, sendErr := rf.SendToPeer(peerWGPub, directAddr, blockedDirect, pkt)
+				return sendErr
+			},
+			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
+				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
+				_ = s.SetPeerPSK(peerWGPub, psk)
+			},
+		})
+		if err != nil {
+			t.Fatalf("pqdaemon.New(%s) error: %v", name, err)
+		}
+
+		s, err = syncer.New(syncer.Config{
+			Client:           coordClient,
+			Verifier:         verifier,
+			Backend:          backend,
+			DB:               database,
+			SelfPubKey:       wgPub,
+			Now:              clk.Now,
+			WatchdogInterval: 20 * time.Millisecond,
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				// KeyTable already validated by syncer.
+				_ = pqd.UpdateKeyTable(kt)
+			},
+			OnLeaseExpired: func() {
+				pqd.PurgeAll()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New(%s) error: %v", name, err)
+		}
+
+		ep.daemon = pqd
+		ep.syncer = s
+		return ep
+	}
+
+	epA := createEndpoint("node-a", 1)
+	epB := createEndpoint("node-b", 2)
+
+	// 4. Enroll both nodes into coord with ML-KEM-1024 commitments and public keys (epochs 1..6).
+	mgmtA := keytable.IPv4(10, 253, 50, 1)
+	mgmtB := keytable.IPv4(10, 253, 50, 2)
+	if _, err := coord.Store().EnrollNode(1, epA.wgPub, mgmtA, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, epB.wgPub, mgmtB, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 1), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epA.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(A) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(mockmesh.WithNodeAuth(ctx, 2), &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: epB.mlkemKP.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(B) error: %v", err)
+	}
+
+	// 5. Run live STUNRefresher on both nodes: each discovers its UDP underlay
+	// against the real STUN server and publishes UpdateUnderlay to coord (epochs 7..8).
+	underlayA, updatedA, err := epA.stunRefresher.RefreshOnce(mockmesh.WithNodeAuth(ctx, epA.nodeID))
+	if err != nil || !updatedA {
+		t.Fatalf("epA.stunRefresher.RefreshOnce() = (%s, %v, %v), want (valid, true, nil)", underlayA, updatedA, err)
+	}
+	underlayB, updatedB, err := epB.stunRefresher.RefreshOnce(mockmesh.WithNodeAuth(ctx, epB.nodeID))
+	if err != nil || !updatedB {
+		t.Fatalf("epB.stunRefresher.RefreshOnce() = (%s, %v, %v), want (valid, true, nil)", underlayB, updatedB, err)
+	}
+	if !strings.HasPrefix(underlayA.String(), "127.0.0.1:") || !strings.HasPrefix(underlayB.String(), "127.0.0.1:") {
+		t.Fatalf("discovered STUN underlays = (%s, %s), want loopback 127.0.0.1:<port>", underlayA, underlayB)
+	}
+
+	// Confirm both discovered STUN underlays are persisted in coord's signed KeyTable.
+	skt, err := coordClient.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable() error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable() error: %v", err)
+	}
+	idx, err := keytable.BuildIndex(kt)
+	if err != nil {
+		t.Fatalf("BuildIndex() error: %v", err)
+	}
+	recA, okA := idx.ByNode(1)
+	recB, okB := idx.ByNode(2)
+	if !okA || len(recA.UnderlayEndpoints) != 1 || recA.UnderlayEndpoints[0].Host != underlayA.Addr().String() || recA.UnderlayEndpoints[0].Port != uint32(underlayA.Port()) {
+		t.Fatalf("coord KeyTable underlay for Node A = %+v, want %s", recA, underlayA)
+	}
+	if !okB || len(recB.UnderlayEndpoints) != 1 || recB.UnderlayEndpoints[0].Host != underlayB.Addr().String() || recB.UnderlayEndpoints[0].Port != uint32(underlayB.Port()) {
+		t.Fatalf("coord KeyTable underlay for Node B = %+v, want %s", recB, underlayB)
+	}
+
+	// Wait for the live relay KeyTableFilter to authorize both enrolled nodes.
+	if err := relayFilter.WaitForEpoch(ctx, 8); err != nil {
+		t.Fatalf("relayFilter.WaitForEpoch(8) error: %v", err)
+	}
+
+	// 6. Start both endpoints' RelayFallback, Syncer, and pqdaemon loops.
+	startLoops := func(name string, ep *autoTraversalEndpoint) {
+		t.Helper()
+
+		pqUDP, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatalf("ListenPacket(pq %s) error: %v", name, listenErr)
+		}
+
+		if connErr := ep.relayFallback.Connect(ctx); connErr != nil {
+			_ = pqUDP.Close()
+			t.Fatalf("%s.relayFallback.Connect() error: %v", name, connErr)
+		}
+
+		epCtx, epCancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = ep.relayFallback.Run(epCtx, func(_ [32]byte, payload []byte) ([]byte, error) {
+				return ep.daemon.HandlePacket(payload, nil)
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = ep.syncer.Run(epCtx) // Exits with context.Canceled on epCancel.
+		}()
+		go func() {
+			defer wg.Done()
+			_ = ep.daemon.Serve(epCtx, pqUDP) // Exits with context.Canceled on epCancel.
+		}()
+		t.Cleanup(func() {
+			epCancel()
+			if closeErr := pqUDP.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("pqUDP(%s).Close() error: %v", name, closeErr)
+			}
+			wg.Wait()
+		})
+	}
+
+	startLoops("node-a", epA)
+	startLoops("node-b", epB)
+
+	if err := epA.syncer.WaitForEpoch(ctx, 8); err != nil {
+		t.Fatalf("epA.syncer.WaitForEpoch(8) error: %v", err)
+	}
+	if err := epB.syncer.WaitForEpoch(ctx, 8); err != nil {
+		t.Fatalf("epB.syncer.WaitForEpoch(8) error: %v", err)
+	}
+
+	regDeadline := time.Now().Add(3 * time.Second)
+	for relaySrv.ActivePeers() < 2 && time.Now().Before(regDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := relaySrv.ActivePeers(); got != 2 {
+		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
+	}
+
+	// 7. Assert pqdaemon automatically fails over its ML-KEM-1024 handshake onto
+	// the live blind relay and both WireGuard MemoryBackends install identical
+	// non-zero 32-byte PresharedKeys.
+	var psk [pqpsk.PSKSize]byte
+	pskDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(pskDeadline) {
+		peerBOnA, hasA := epA.backend.PeerByKey(epB.wgPub)
+		peerAOnB, hasB := epB.backend.PeerByKey(epA.wgPub)
+		if hasA && hasB && peerBOnA.HasPresharedKey() && peerBOnA.PresharedKey == peerAOnB.PresharedKey {
+			psk = peerBOnA.PresharedKey
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if psk == ([pqpsk.PSKSize]byte{}) {
+		t.Fatal("timed out waiting for automatic blind-relay fallback ML-KEM-1024 PresharedKey agreement")
+	}
+
+	stA := epA.relayFallback.Status()
+	stB := epB.relayFallback.Status()
+	if !stA.RelayConnected || stA.RelayedPacketsSent == 0 || stA.RelayedPacketsRecv == 0 {
+		t.Errorf("epA.relayFallback.Status() = %+v, want RelayConnected=true Sent>0 Recv>0", stA)
+	}
+	if !stB.RelayConnected || stB.RelayedPacketsSent == 0 || stB.RelayedPacketsRecv == 0 {
+		t.Errorf("epB.relayFallback.Status() = %+v, want RelayConnected=true Sent>0 Recv>0", stB)
+	}
+	if epA.blockedSends.Load()+epB.blockedSends.Load() == 0 {
+		t.Error("expected at least one blocked direct UDP attempt triggering automatic blind-relay failover")
+	}
+	if got := relaySrv.Stats().ForwardedPackets; got < 2 {
+		t.Errorf("relaySrv.Stats().ForwardedPackets = %d, want >= 2", got)
 	}
 }
