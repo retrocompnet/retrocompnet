@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"retrocomp.network/coord/dnsync"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/coord/stun"
@@ -2808,5 +2809,199 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 	}
 	if got := relaySrv.Stats().ForwardedPackets; got < 2 {
 		t.Errorf("relaySrv.Stats().ForwardedPackets = %d, want >= 2", got)
+	}
+}
+
+func TestTwoNodeDynamicDNSDelegationLifecycle(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-dynamic-dns-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// 1. Real SQLiteStore + coord/server over bufconn.
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-dns-lifecycle.db"),
+		signerPath: signerPath,
+		leaseTTL:   30 * time.Minute,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	grpcConn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := grpcConn.Close(); closeErr != nil {
+			t.Errorf("grpcConn.Close() error: %v", closeErr)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(grpcConn)
+
+	startDNS := func(name string, cfg rcndns.Config) (*rcndns.Server, string) {
+		t.Helper()
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket(%s) error: %v", name, err)
+		}
+		srv := rcndns.NewServer(cfg)
+		srvCtx, srvCancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = srv.Serve(srvCtx, pc) // Exits cleanly on srvCancel/Close.
+		}()
+		t.Cleanup(func() {
+			srvCancel()
+			if closeErr := pc.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("%s UDP close error: %v", name, closeErr)
+			}
+			wg.Wait()
+		})
+		return srv, pc.LocalAddr().String()
+	}
+
+	// 2. Central pkg/dns.Server with NewCentralRCNZone().
+	centralZone := rcndns.NewCentralRCNZone()
+	centralSrv, centralAddr := startDNS("central-dns", rcndns.Config{
+		Zone:           centralZone,
+		ForwardTimeout: 500 * time.Millisecond,
+	})
+
+	// 3. Node B's Endpoint DNS authoritative for bob.user.i.retrocomp.network.
+	bobZone := rcndns.NewZoneStore("bob.user.i.retrocomp.network.")
+	bobZone.SetRecords("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA, []rcndns.Record{
+		rcndns.ARecord("crystaldragon.bob.user.i.retrocomp.network.", 60, keytable.IPv4(10, 128, 0, 2)),
+	})
+	_, bobDNSAddr := startDNS("node-b-dns", rcndns.Config{
+		Zone:           bobZone,
+		UpstreamAddr:   centralAddr,
+		ForwardTimeout: 500 * time.Millisecond,
+	})
+
+	// 4. Node A's Endpoint DNS (upstream = central DNS).
+	aliceZone := rcndns.NewZoneStore("alice.user.i.retrocomp.network.")
+	_, aliceDNSAddr := startDNS("node-a-dns", rcndns.Config{
+		Zone:           aliceZone,
+		UpstreamAddr:   centralAddr,
+		ForwardTimeout: 500 * time.Millisecond,
+	})
+
+	// 5. Live coord/dnsync.Syncer watching SQLiteStore and updating centralZone.
+	mgmtB := keytable.IPv4(10, 253, 60, 2)
+	dnsSyncer, err := dnsync.New(dnsync.Config{
+		Store: coord.Store(),
+		Zone:  centralZone,
+		AddrResolver: func(peer *rcnpb.PeerRecord) string {
+			if peer.MgmtIp != nil && peer.MgmtIp.Address == mgmtB {
+				return bobDNSAddr
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("dnsync.New() error: %v", err)
+	}
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	var syncWG sync.WaitGroup
+	syncWG.Add(1)
+	go func() {
+		defer syncWG.Done()
+		_ = dnsSyncer.Run(syncCtx) // Exits cleanly on cancelSync.
+	}()
+	t.Cleanup(func() {
+		cancelSync()
+		syncWG.Wait()
+	})
+	if err := dnsSyncer.WaitForDelegationCount(ctx, 0); err != nil {
+		t.Fatalf("WaitForDelegationCount(0) error: %v", err)
+	}
+
+	// Step 1: Before bob is enrolled/named, querying crystaldragon.bob.user.i.retrocomp.network.
+	// via Node A returns NXDOMAIN.
+	ips, rcode, err := rcndns.QueryA(ctx, aliceDNSAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(step 1 before enroll) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNXDomain || len(ips) != 0 {
+		t.Fatalf("QueryA(step 1 before enroll) = (%v, %d), want (nil, NXDOMAIN)", ips, rcode)
+	}
+
+	// Step 2: NOC enrolls Node B and assigns username "bob" on SQLiteStore ->
+	// dnsync.Syncer automatically pushes bob.user.i.retrocomp.network. to central DNS ->
+	// querying crystaldragon.bob.user.i.retrocomp.network. via Node A resolves 10.128.0.2!
+	if _, err := coord.Store().EnrollNode(2, testWGKey(82), mgmtB, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(Node B) error: %v", err)
+	}
+	if _, err := coord.Store().SetUsername(2, "bob"); err != nil {
+		t.Fatalf("SetUsername(Node B, bob) error: %v", err)
+	}
+
+	// Confirm coord/server publishes the verified KeyTable carrying username "bob".
+	skt, err := coordClient.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable() error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable() error: %v", err)
+	}
+	if len(kt.Peers) != 1 || kt.Peers[0].Username != "bob" {
+		t.Fatalf("coord KeyTable peers = %+v, want Node B with username bob", kt.Peers)
+	}
+
+	if err := dnsSyncer.WaitForZone(ctx, "bob.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(bob, true) error: %v", err)
+	}
+	ips, rcode, err = rcndns.QueryA(ctx, aliceDNSAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(step 2 after SetUsername) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.IPv4(10, 128, 0, 2)}) {
+		t.Fatalf("QueryA(step 2 after SetUsername) = (%v, %d), want ([10.128.0.2], NOERROR)", ips, rcode)
+	}
+
+	// Step 3: NOC revokes Node B on SQLiteStore -> dnsync.Syncer automatically
+	// strips bob.user.i.retrocomp.network. from central DNS -> querying via Node A
+	// immediately returns NXDOMAIN with zero manual DNS reload!
+	if _, err := coord.Store().RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(Node B) error: %v", err)
+	}
+	if err := dnsSyncer.WaitForZone(ctx, "bob.user.i.retrocomp.network.", false); err != nil {
+		t.Fatalf("WaitForZone(bob, false) error: %v", err)
+	}
+	ips, rcode, err = rcndns.QueryA(ctx, aliceDNSAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(step 3 after RevokeNode) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNXDomain || len(ips) != 0 {
+		t.Fatalf("QueryA(step 3 after RevokeNode) = (%v, %d), want (nil, NXDOMAIN)", ips, rcode)
+	}
+
+	if st := centralSrv.Stats(); st.DelegatedForwards != 1 || st.NXDomains != 2 {
+		t.Errorf("centralSrv.Stats() = %+v, want DelegatedForwards=1 NXDomains=2", st)
 	}
 }

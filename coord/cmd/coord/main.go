@@ -25,9 +25,11 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"retrocomp.network/coord/auth"
+	"retrocomp.network/coord/dnsync"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/coord/stun"
+	rcnpb "retrocomp.network/librcn-api"
 	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
@@ -39,38 +41,44 @@ const (
 )
 
 var (
-	listenAddr     = flag.String("listen", ":9443", "gRPC listen address")
-	stunListenAddr = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
-	dnsListenAddr  = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
-	dbPath         = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
-	keyFile        = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
-	autoGenKey     = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
-	pubOut         = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
-	leaseTTL       = flag.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
-	keyID          = flag.String("key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
-	maxIPsPerNode  = flag.Int("max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
-	tlsCert        = flag.String("tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
-	tlsKey         = flag.String("tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
-	tlsClientCA    = flag.String("tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
-	authMode       = flag.String("auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
+	listenAddr      = flag.String("listen", ":9443", "gRPC listen address")
+	stunListenAddr  = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	dnsListenAddr   = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
+	endpointDNSPort = flag.Uint("endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
+	dbPath          = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
+	keyFile         = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
+	autoGenKey      = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
+	pubOut          = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
+	leaseTTL        = flag.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
+	keyID           = flag.String("key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
+	maxIPsPerNode   = flag.Int("max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
+	tlsCert         = flag.String("tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
+	tlsKey          = flag.String("tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
+	tlsClientCA     = flag.String("tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
+	authMode        = flag.String("auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
 )
 
 type config struct {
-	listenAddr     string
-	stunListenAddr string
-	dnsListenAddr  string
-	dnsReady       chan<- string
-	dbPath         string
-	keyFile        string
-	autoGenKey     bool
-	pubOut         string
-	leaseTTL       time.Duration
-	keyID          string
-	maxIPsPerNode  int
-	tlsCert        string
-	tlsKey         string
-	tlsClientCA    string
-	authMode       string
+	listenAddr      string
+	stunListenAddr  string
+	dnsListenAddr   string
+	endpointDNSPort uint
+	dnsAddrResolver func(peer *rcnpb.PeerRecord) string
+	dnsReady        chan<- string
+	dnsZoneReady    chan<- *rcndns.ZoneStore
+	dnsSyncerReady  chan<- *dnsync.Syncer
+	storeReady      chan<- store.Store
+	dbPath          string
+	keyFile         string
+	autoGenKey      bool
+	pubOut          string
+	leaseTTL        time.Duration
+	keyID           string
+	maxIPsPerNode   int
+	tlsCert         string
+	tlsKey          string
+	tlsClientCA     string
+	authMode        string
 }
 
 func main() {
@@ -81,20 +89,21 @@ func main() {
 	defer stop()
 
 	cfg := config{
-		listenAddr:     *listenAddr,
-		stunListenAddr: *stunListenAddr,
-		dnsListenAddr:  *dnsListenAddr,
-		dbPath:         *dbPath,
-		keyFile:        *keyFile,
-		autoGenKey:     *autoGenKey,
-		pubOut:         *pubOut,
-		leaseTTL:       *leaseTTL,
-		keyID:          *keyID,
-		maxIPsPerNode:  *maxIPsPerNode,
-		tlsCert:        *tlsCert,
-		tlsKey:         *tlsKey,
-		tlsClientCA:    *tlsClientCA,
-		authMode:       *authMode,
+		listenAddr:      *listenAddr,
+		stunListenAddr:  *stunListenAddr,
+		dnsListenAddr:   *dnsListenAddr,
+		endpointDNSPort: *endpointDNSPort,
+		dbPath:          *dbPath,
+		keyFile:         *keyFile,
+		autoGenKey:      *autoGenKey,
+		pubOut:          *pubOut,
+		leaseTTL:        *leaseTTL,
+		keyID:           *keyID,
+		maxIPsPerNode:   *maxIPsPerNode,
+		tlsCert:         *tlsCert,
+		tlsKey:          *tlsKey,
+		tlsClientCA:     *tlsClientCA,
+		authMode:        *authMode,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("coordination server exited with error", "err", err)
@@ -108,6 +117,9 @@ func validateConfig(cfg config) error {
 	}
 	if cfg.maxIPsPerNode <= 0 {
 		return fmt.Errorf("max-ips-per-node must be positive, got %d", cfg.maxIPsPerNode)
+	}
+	if cfg.endpointDNSPort > 65535 {
+		return fmt.Errorf("endpoint-dns-port must be <= 65535, got %d", cfg.endpointDNSPort)
 	}
 	if (cfg.tlsCert == "") != (cfg.tlsKey == "") {
 		return errors.New("tls-cert and tls-key must both be set or both be empty")
@@ -194,6 +206,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			logger.Warn("close store", "err", closeErr)
 		}
 	}()
+	if cfg.storeReady != nil {
+		select {
+		case cfg.storeReady <- st:
+		default:
+		}
+	}
 
 	authn, err := buildAuthenticator(st, cfg.authMode)
 	if err != nil {
@@ -258,6 +276,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 	var dnsSrv *rcndns.Server
 	var dnsConn net.PacketConn
+	var centralZone *rcndns.ZoneStore
+	var dnsSyncer *dnsync.Syncer
 	if cfg.dnsListenAddr != "" {
 		lc := net.ListenConfig{}
 		pc, err := lc.ListenPacket(runCtx, "udp", cfg.dnsListenAddr)
@@ -265,8 +285,23 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			return fmt.Errorf("listen DNS UDP on %q: %w", cfg.dnsListenAddr, err)
 		}
 		dnsConn = pc
+		centralZone = rcndns.NewCentralRCNZone()
+		dnsPort := uint16(cfg.endpointDNSPort)
+		if dnsPort == 0 {
+			dnsPort = dnsync.DefaultEndpointDNSPort
+		}
+		dnsSyncer, err = dnsync.New(dnsync.Config{
+			Store:           st,
+			Zone:            centralZone,
+			EndpointDNSPort: dnsPort,
+			AddrResolver:    cfg.dnsAddrResolver,
+		})
+		if err != nil {
+			_ = dnsConn.Close() // Best-effort cleanup on syncer init failure.
+			return fmt.Errorf("initialize DNS delegation syncer: %w", err)
+		}
 		dnsSrv = rcndns.NewServer(rcndns.Config{
-			Zone: rcndns.NewCentralRCNZone(),
+			Zone: centralZone,
 		})
 		defer func() {
 			if closeErr := dnsConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
@@ -302,9 +337,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		logger.Info("embedded STUN server listening", "addr", stunConn.LocalAddr().String())
 	}
 
-	dnsErrCh := make(chan error, 1)
+	dnsErrCh := make(chan error, 2)
 	if dnsSrv != nil {
-		wg.Add(1)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := dnsSyncer.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				dnsErrCh <- fmt.Errorf("dns delegation syncer: %w", err)
+			}
+		}()
 		go func() {
 			defer wg.Done()
 			if err := dnsSrv.Serve(runCtx, dnsConn); err != nil && !errors.Is(err, context.Canceled) {
@@ -312,13 +353,28 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			}
 		}()
 		boundDNSAddr := dnsConn.LocalAddr().String()
+		if cfg.dnsZoneReady != nil {
+			select {
+			case cfg.dnsZoneReady <- centralZone:
+			default:
+			}
+		}
+		if cfg.dnsSyncerReady != nil {
+			select {
+			case cfg.dnsSyncerReady <- dnsSyncer:
+			default:
+			}
+		}
 		if cfg.dnsReady != nil {
 			select {
 			case cfg.dnsReady <- boundDNSAddr:
 			default:
 			}
 		}
-		logger.Info("embedded internal DNS server listening", "addr", boundDNSAddr)
+		logger.Info("embedded internal DNS server listening",
+			"addr", boundDNSAddr,
+			"endpoint_dns_port", cfg.endpointDNSPort,
+		)
 	}
 
 	serveErrCh := make(chan error, 1)
@@ -376,6 +432,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			"delegation_failures", st.DelegationFailures,
 			"nxdomains", st.NXDomains,
 			"form_errors", st.FormErrors,
+			"delegation_syncs", dnsSyncer.SyncCount.Load(),
+			"delegated_users", dnsSyncer.DelegatedUsers.Load(),
 		)
 	}
 	if stunErr == nil {

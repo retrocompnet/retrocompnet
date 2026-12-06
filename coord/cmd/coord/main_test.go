@@ -2,18 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"retrocomp.network/coord/auth"
+	"retrocomp.network/coord/dnsync"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
+	rcnpb "retrocomp.network/librcn-api"
 	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
@@ -95,6 +99,13 @@ func TestValidateConfig(t *testing.T) {
 			name: "non_positive_max_ips",
 			mutate: func(c *config) {
 				c.maxIPsPerNode = 0
+			},
+			wantErr: true,
+		},
+		{
+			name: "endpoint_dns_port_out_of_range",
+			mutate: func(c *config) {
+				c.endpointDNSPort = 70000
 			},
 			wantErr: true,
 		},
@@ -246,6 +257,152 @@ func TestRunWithEmbeddedDNS(t *testing.T) {
 		if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{tt.wantIP}) {
 			t.Errorf("QueryA(%q) = (%v, %d), want ([%s], NOERROR)", tt.qname, ips, rcode, keytable.FormatIPv4(tt.wantIP))
 		}
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithEmbeddedDNSLiveDelegationSync(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Spin up Bob's endpoint DNS server serving bbs.bob.user.i.retrocomp.network.
+	bobZone := rcndns.NewZoneStore("bob.user.i.retrocomp.network.")
+	bobZone.SetRecords("bbs.bob.user.i.retrocomp.network.", rcndns.TypeA, []rcndns.Record{
+		rcndns.ARecord("bbs.bob.user.i.retrocomp.network.", 60, keytable.IPv4(10, 128, 0, 42)),
+	})
+	bobPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(bob DNS) error: %v", err)
+	}
+	bobDNS := rcndns.NewServer(rcndns.Config{Zone: bobZone})
+	var bobWG sync.WaitGroup
+	bobWG.Add(1)
+	go func() {
+		defer bobWG.Done()
+		_ = bobDNS.Serve(ctx, bobPC) // Exits cleanly on cancel/Close.
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if closeErr := bobPC.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("bobPC.Close() error: %v", closeErr)
+		}
+		bobWG.Wait()
+	})
+	bobAddr := bobPC.LocalAddr().String()
+
+	dnsReady := make(chan string, 1)
+	dnsZoneReady := make(chan *rcndns.ZoneStore, 1)
+	dnsSyncerReady := make(chan *dnsync.Syncer, 1)
+	storeReady := make(chan store.Store, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:      "127.0.0.1:0",
+		stunListenAddr:  "",
+		dnsListenAddr:   "127.0.0.1:0",
+		endpointDNSPort: 5353,
+		dnsAddrResolver: func(peer *rcnpb.PeerRecord) string {
+			if peer.Username == "bob" {
+				return bobAddr
+			}
+			return keytable.FormatIPv4(peer.MgmtIp.Address) + ":5353"
+		},
+		dnsReady:       dnsReady,
+		dnsZoneReady:   dnsZoneReady,
+		dnsSyncerReady: dnsSyncerReady,
+		storeReady:     storeReady,
+		leaseTTL:       time.Hour,
+		keyID:          "coord-dns-sync-test",
+		maxIPsPerNode:  server.DefaultMaxAllocationsPerNode,
+		authMode:       authModeWGIP,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var (
+		dnsAddr     string
+		centralZone *rcndns.ZoneStore
+		syncer      *dnsync.Syncer
+		st          store.Store
+	)
+	waitReady := func() {
+		timeout := time.After(5 * time.Second)
+		for dnsAddr == "" || centralZone == nil || syncer == nil || st == nil {
+			select {
+			case dnsAddr = <-dnsReady:
+			case centralZone = <-dnsZoneReady:
+			case syncer = <-dnsSyncerReady:
+			case st = <-storeReady:
+			case err := <-errCh:
+				t.Fatalf("run() exited before ready: %v", err)
+			case <-timeout:
+				t.Fatal("timed out waiting for coord embedded DNS + syncer")
+			}
+		}
+	}
+	waitReady()
+
+	opCtx, opCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer opCancel()
+
+	// Before enrollment, bbs.bob.user.i.retrocomp.network. returns NXDOMAIN.
+	_, rcode, err := rcndns.QueryA(opCtx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
+	if err != nil || rcode != rcndns.RcodeNXDomain {
+		t.Fatalf("QueryA(before enroll) = (rcode=%d, err=%v), want (NXDOMAIN, nil)", rcode, err)
+	}
+
+	// Enroll peer with username "bob" on the live store.
+	var wgKey [keytable.WGKeySize]byte
+	for i := range wgKey {
+		wgKey[i] = byte(i + 7)
+	}
+	if _, err := st.EnrollNode(2, wgKey, keytable.IPv4(10, 253, 0, 2), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if _, err := st.SetUsername(2, "bob"); err != nil {
+		t.Fatalf("SetUsername(2, bob) error: %v", err)
+	}
+
+	if err := syncer.WaitForZone(opCtx, "bob.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(bob, true) error: %v", err)
+	}
+	del, ok := centralZone.FindDelegation("bbs.bob.user.i.retrocomp.network.")
+	if !ok || del.GlueIP != keytable.IPv4(10, 253, 0, 2) || del.NameserverHost != "ns.bob.user.i.retrocomp.network." {
+		t.Fatalf("FindDelegation(bob) = (%+v, %v), want bob delegation with glue 10.253.0.2", del, ok)
+	}
+
+	// Live UDP query to coord's embedded DNS server resolves through Bob's endpoint DNS!
+	ips, rcode, err := rcndns.QueryA(opCtx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(after SetUsername) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.IPv4(10, 128, 0, 42)}) {
+		t.Fatalf("QueryA(after SetUsername) = (%v, %d), want ([10.128.0.42], NOERROR)", ips, rcode)
+	}
+
+	// Revoking node 2 automatically strips the delegation and returns NXDOMAIN.
+	if _, err := st.RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	if err := syncer.WaitForZone(opCtx, "bob.user.i.retrocomp.network.", false); err != nil {
+		t.Fatalf("WaitForZone(bob, false) error: %v", err)
+	}
+	_, rcode, err = rcndns.QueryA(opCtx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
+	if err != nil || rcode != rcndns.RcodeNXDomain {
+		t.Fatalf("QueryA(after RevokeNode) = (rcode=%d, err=%v), want (NXDOMAIN, nil)", rcode, err)
 	}
 
 	cancel()

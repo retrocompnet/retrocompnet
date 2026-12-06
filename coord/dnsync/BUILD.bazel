@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dnsync",
+    srcs = ["dnsync.go"],
+    importpath = "retrocomp.network/coord/dnsync",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/dns",
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "dnsync_test",
+    srcs = ["dnsync_test.go"],
+    deps = [
+        ":dnsync",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/dns",
+        "//pkg/keytable",
+    ],
+)

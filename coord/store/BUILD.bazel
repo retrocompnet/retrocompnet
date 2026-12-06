@@ -28,5 +28,6 @@ go_test(
         "//librcn-api:go",
         "//pkg/keytable",
         "@org_golang_google_protobuf//proto",
+        "@org_modernc_sqlite//:sqlite",
     ],
 )

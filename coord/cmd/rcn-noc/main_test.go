@@ -170,9 +170,13 @@ func TestNOCErrors(t *testing.T) {
 		{name: "enroll_missing_key_file", args: []string{"enroll", "--db", "/tmp/x.db", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1"}},
 		{name: "enroll_bad_mlkem_commit", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "--mlkem-sha256-b64", "not-base64!!!"}},
 		{name: "enroll_short_mlkem_commit", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "--mlkem-sha256-b64", base64.StdEncoding.EncodeToString([]byte{1, 2, 3})}},
+		{name: "enroll_bad_username", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "--username", "Bad_User"}},
 		{name: "set_mlkem_commit_zero_node", args: []string{"set-mlkem-commit", "--node-id", "0", "--mlkem-sha256-b64", testWGKeyB64(1)}},
 		{name: "set_mlkem_commit_missing_commit", args: []string{"set-mlkem-commit", "--node-id", "1"}},
 		{name: "set_mlkem_commit_missing_db", args: []string{"set-mlkem-commit", "--node-id", "1", "--mlkem-sha256-b64", testWGKeyB64(1)}},
+		{name: "set_username_zero_node", args: []string{"set-username", "--node-id", "0", "--username", "bob"}},
+		{name: "set_username_invalid", args: []string{"set-username", "--node-id", "1", "--username", "-bob"}},
+		{name: "set_username_missing_db", args: []string{"set-username", "--node-id", "1", "--username", "bob"}},
 		{name: "revoke_zero_node", args: []string{"revoke", "--node-id", "0"}},
 		{name: "revoke_missing_db", args: []string{"revoke", "--node-id", "1"}},
 		{name: "allocate_zero_node", args: []string{"allocate", "--node-id", "0"}},
@@ -289,5 +293,107 @@ func TestNOCMLKEMCommitmentEnrollmentAndSubcommand(t *testing.T) {
 	}
 	if !bytes.Equal(kt.Peers[1].MlkemPubkeySha256, commit2[:]) {
 		t.Errorf("node 2 mlkem_pubkey_sha256 mismatch")
+	}
+}
+
+func TestNOCUsernameEnrollmentAndSubcommand(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "coord-v1.key.json")
+	pubPath := filepath.Join(dir, "coord-v1.pub.json")
+	dbPath := filepath.Join(dir, "coord.sqlite")
+
+	execCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	execCLI(t, "gen-key", "--key-file", keyPath, "--pub-out", pubPath, "--key-id", "noc-user-v1")
+
+	// Node 1 enrolled directly with --username.
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "1",
+		"--wg-pubkey-b64", testWGKeyB64(30),
+		"--mgmt-ip", "10.253.2.1",
+		"--username", "alice",
+	)
+
+	// Node 2 enrolled without username, then assigned via set-username.
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "2",
+		"--wg-pubkey-b64", testWGKeyB64(31),
+		"--mgmt-ip", "10.253.2.2",
+	)
+
+	// Duplicate username rejected.
+	if err := run([]string{"set-username", "--db", dbPath, "--key-file", keyPath, "--node-id", "2", "--username", "alice"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("set-username(duplicate alice) = nil, want error")
+	}
+
+	userOut := execCLI(t, "set-username",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "2",
+		"--username", "bob",
+	)
+	if !strings.Contains(userOut, `username="bob"`) {
+		t.Errorf("set-username output = %q, want username=\"bob\"", userOut)
+	}
+
+	peersOut := execCLI(t, "list-peers", "--db", dbPath, "--key-file", keyPath)
+	for _, want := range []string{`username="alice"`, `username="bob"`} {
+		if !strings.Contains(peersOut, want) {
+			t.Errorf("list-peers output missing %q:\n%s", want, peersOut)
+		}
+	}
+
+	// Clear node 1's username.
+	clearOut := execCLI(t, "set-username",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "1",
+		"--username", "",
+	)
+	if !strings.Contains(clearOut, `username=""`) {
+		t.Errorf("set-username(clear) output = %q, want username=\"\"", clearOut)
+	}
+
+	signer, err := keytable.LoadSignerV1(keyPath)
+	if err != nil {
+		t.Fatalf("LoadSignerV1() error: %v", err)
+	}
+	pinnedPub, err := keytable.LoadPublicKeyV1(pubPath)
+	if err != nil {
+		t.Fatalf("LoadPublicKeyV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pinnedPub)
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close() error: %v", closeErr)
+		}
+	}()
+
+	kt, err := verifier.VerifySignedKeyTable(st.Latest(), time.Now().UTC(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable() error: %v", err)
+	}
+	if len(kt.Peers) != 2 || kt.Peers[0].Username != "" || kt.Peers[1].Username != "bob" {
+		t.Fatalf("verified peers = %+v, want node 1 empty and node 2 bob", kt.Peers)
 	}
 }

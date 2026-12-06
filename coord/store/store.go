@@ -47,6 +47,7 @@ var (
 	ErrNoMLKEMCommitment  = errors.New("store: node has no enrolled ML-KEM-1024 commitment")
 	ErrCommitmentInUse    = errors.New("store: mlkem_pubkey_sha256 commitment is already assigned to another peer")
 	ErrMLKEMKeyInUse      = errors.New("store: mlkem_public_key is already registered by another peer")
+	ErrUsernameInUse      = errors.New("store: username is already assigned to another peer")
 )
 
 // AllocationInfo records metadata for a single client overlay IP allocation.
@@ -77,6 +78,7 @@ type Store interface {
 	UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayEndpoint) (*rcnpb.SignedKeyTable, error)
 	SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*rcnpb.SignedKeyTable, error)
 	RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnpb.SignedKeyTable, error)
+	SetUsername(nodeID uint64, username string) (*rcnpb.SignedKeyTable, error)
 	RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error)
 	RotateKey(nodeID uint64, newWGPubKey [32]byte) (*rcnpb.SignedKeyTable, error)
 	RefreshLease() (*rcnpb.SignedKeyTable, error)
@@ -512,6 +514,44 @@ func (s *MemoryStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 
 	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
 	updated.MlkemPublicKey = append([]byte(nil), mlkemPubKey...)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// SetUsername assigns or clears nodeID's optional DNS username label under
+// user.i.retrocomp.network. Passing an empty username clears the delegation.
+func (s *MemoryStore) SetUsername(nodeID uint64, username string) (*rcnpb.SignedKeyTable, error) {
+	if username != "" {
+		if err := keytable.ValidateUsername(username); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	if username != "" {
+		for id, other := range s.peers {
+			if id != nodeID && other.Username == username {
+				return nil, fmt.Errorf("%w: %q owned by node %d", ErrUsernameInUse, username, id)
+			}
+		}
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.Username = username
 
 	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
 	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)

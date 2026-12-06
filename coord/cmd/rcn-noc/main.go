@@ -43,7 +43,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, revoke, allocate, release, list-peers, list-revoked)")
+		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, list-peers, list-revoked)")
 	}
 
 	subcmd := args[0]
@@ -56,6 +56,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runEnroll(subArgs, stdout, stderr)
 	case "set-mlkem-commit":
 		return runSetMLKEMCommit(subArgs, stdout, stderr)
+	case "set-username":
+		return runSetUsername(subArgs, stdout, stderr)
 	case "revoke":
 		return runRevoke(subArgs, stdout, stderr)
 	case "allocate":
@@ -127,6 +129,7 @@ func runEnroll(args []string, stdout, stderr io.Writer) error {
 	mlkemSHA256B64 := fs.String("mlkem-sha256-b64", "", "optional base64-encoded 32-byte SHA-256 ML-KEM-1024 public key commitment")
 	mgmtIPStr := fs.String("mgmt-ip", "", "management overlay IPv4 address in 10.253.0.0/16")
 	relayRegion := fs.String("relay-region", "", "preferred fallback relay region")
+	username := fs.String("username", "", "optional lowercase DNS username label under user.i.retrocomp.network.")
 	var underlaysFlag stringSliceFlag
 	fs.Var(&underlaysFlag, "underlay", "underlay UDP endpoint host:port (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -146,6 +149,11 @@ func runEnroll(args []string, stdout, stderr io.Writer) error {
 		}
 		hasCommitment = true
 	}
+	if *username != "" {
+		if err := keytable.ValidateUsername(*username); err != nil {
+			return fmt.Errorf("invalid --username: %w", err)
+		}
+	}
 	mgmtIP, err := parseIPv4(*mgmtIPStr)
 	if err != nil {
 		return fmt.Errorf("invalid --mgmt-ip: %w", err)
@@ -162,6 +170,9 @@ func runEnroll(args []string, stdout, stderr io.Writer) error {
 	signed, opErr := st.EnrollNode(*nodeID, wgKey, mgmtIP, underlays, *relayRegion)
 	if opErr == nil && hasCommitment {
 		signed, opErr = st.SetMLKEMCommitment(*nodeID, mlkemCommitment)
+	}
+	if opErr == nil && *username != "" {
+		signed, opErr = st.SetUsername(*nodeID, *username)
 	}
 	closeErr := st.Close()
 	if opErr != nil {
@@ -217,6 +228,47 @@ func runSetMLKEMCommit(args []string, stdout, stderr io.Writer) error {
 	}
 	_, err = fmt.Fprintf(stdout, "set mlkem commitment for node %d (sha256=%s, epoch=%d)\n",
 		*nodeID, base64.StdEncoding.EncodeToString(commitment[:]), epoch)
+	return err
+}
+
+func runSetUsername(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("set-username", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db", "", "path to the coordination SQLite database")
+	keyFile := fs.String("key-file", "", "path to the signing key file")
+	leaseTTL := fs.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
+	nodeID := fs.Uint64("node-id", 0, "enrolled non-zero node ID")
+	username := fs.String("username", "", "lowercase DNS username label under user.i.retrocomp.network. (empty clears delegation)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *nodeID == 0 {
+		return errors.New("--node-id must be non-zero")
+	}
+	if *username != "" {
+		if err := keytable.ValidateUsername(*username); err != nil {
+			return fmt.Errorf("invalid --username: %w", err)
+		}
+	}
+
+	st, err := openStore(*dbPath, *keyFile, *leaseTTL)
+	if err != nil {
+		return err
+	}
+	signed, opErr := st.SetUsername(*nodeID, *username)
+	closeErr := st.Close()
+	if opErr != nil {
+		return opErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close store: %w", closeErr)
+	}
+
+	epoch, err := extractSignedEpoch(signed)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "set username for node %d (username=%q, epoch=%d)\n", *nodeID, *username, epoch)
 	return err
 }
 
@@ -380,13 +432,14 @@ func runListPeers(args []string, stdout, stderr io.Writer) error {
 		}
 		if _, err := fmt.Fprintf(
 			stdout,
-			"node=%d mgmt=%s wg_pubkey=%s client_ips=[%s] underlays=[%s] region=%q\n",
+			"node=%d mgmt=%s wg_pubkey=%s client_ips=[%s] underlays=[%s] region=%q username=%q\n",
 			p.NodeId,
 			keytable.FormatIPv4(p.MgmtIp.Address),
 			base64.StdEncoding.EncodeToString(p.WgPublicKey),
 			strings.Join(cips, ","),
 			strings.Join(underlays, ","),
 			p.RelayRegion,
+			p.Username,
 		); err != nil {
 			return err
 		}

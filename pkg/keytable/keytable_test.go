@@ -12,6 +12,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -325,6 +326,34 @@ func TestValidateKeyTable(t *testing.T) {
 			},
 			wantErr: keytable.ErrOverlappingIP,
 		},
+		{
+			name: "valid_unique_usernames",
+			build: func() *rcnpb.KeyTable {
+				kt := makeValidKeyTable(1, 100, 200)
+				kt.Peers[0].Username = "alice"
+				kt.Peers[1].Username = "bob-1985"
+				return kt
+			},
+		},
+		{
+			name: "invalid_username_in_peer",
+			build: func() *rcnpb.KeyTable {
+				kt := makeValidKeyTable(1, 100, 200)
+				kt.Peers[0].Username = "Bob"
+				return kt
+			},
+			wantErr: keytable.ErrInvalidUsername,
+		},
+		{
+			name: "duplicate_username_across_peers",
+			build: func() *rcnpb.KeyTable {
+				kt := makeValidKeyTable(1, 100, 200)
+				kt.Peers[0].Username = "bob"
+				kt.Peers[1].Username = "bob"
+				return kt
+			},
+			wantErr: keytable.ErrDuplicateUsername,
+		},
 	}
 
 	for _, tt := range tests {
@@ -339,6 +368,49 @@ func TestValidateKeyTable(t *testing.T) {
 			}
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("ValidateKeyTable() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateUsername(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		in      string
+		wantErr bool
+	}{
+		{name: "single_letter", in: "a"},
+		{name: "single_digit", in: "0"},
+		{name: "simple_name", in: "bob"},
+		{name: "alphanumeric_hyphen", in: "retro-bbs-1985"},
+		{name: "max_63_chars", in: strings.Repeat("a", keytable.MaxUsernameLen)},
+		{name: "empty", in: "", wantErr: true},
+		{name: "uppercase_initial", in: "Bob", wantErr: true},
+		{name: "all_uppercase", in: "ALICE", wantErr: true},
+		{name: "underscore", in: "bob_1", wantErr: true},
+		{name: "dot", in: "bob.user", wantErr: true},
+		{name: "leading_hyphen", in: "-bob", wantErr: true},
+		{name: "trailing_hyphen", in: "bob-", wantErr: true},
+		{name: "only_hyphen", in: "-", wantErr: true},
+		{name: "space", in: "bob 1", wantErr: true},
+		{name: "non_ascii", in: "b\u00f6b", wantErr: true},
+		{name: "too_long_64_chars", in: strings.Repeat("a", keytable.MaxUsernameLen+1), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := keytable.ValidateUsername(tt.in)
+			if !tt.wantErr {
+				if err != nil {
+					t.Errorf("ValidateUsername(%q) unexpected error: %v", tt.in, err)
+				}
+				return
+			}
+			if !errors.Is(err, keytable.ErrInvalidUsername) {
+				t.Errorf("ValidateUsername(%q) error = %v, want %v", tt.in, err, keytable.ErrInvalidUsername)
 			}
 		})
 	}

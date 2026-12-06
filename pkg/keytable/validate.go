@@ -19,10 +19,13 @@ const (
 
 	// MLKEMCommitmentSize is the byte length of a SHA-256 ML-KEM public key commitment.
 	MLKEMCommitmentSize = sha256.Size
+
+	// MaxUsernameLen is the maximum length of a DNS username label (RFC 1035).
+	MaxUsernameLen = 63
 )
 
-// Validation sentinel errors returned by ValidatePeerRecord, ValidateKeyTable,
-// and BuildIndex.
+// Validation sentinel errors returned by ValidateUsername, ValidatePeerRecord,
+// ValidateKeyTable, and BuildIndex.
 var (
 	ErrNilKeyTable              = errors.New("keytable: key table is nil")
 	ErrNilPeerRecord            = errors.New("keytable: peer record is nil")
@@ -35,13 +38,36 @@ var (
 	ErrInvalidMLKEMKey          = errors.New("keytable: mlkem_public_key must be a valid 1568-byte ML-KEM-1024 encapsulation key")
 	ErrMLKEMCommitmentMissing   = errors.New("keytable: mlkem_public_key requires a 32-byte mlkem_pubkey_sha256 commitment")
 	ErrMLKEMCommitmentMismatch  = errors.New("keytable: mlkem_public_key does not match mlkem_pubkey_sha256 commitment")
+	ErrInvalidUsername          = errors.New("keytable: username must be a 1-63 char lowercase RFC 1035 label")
 	ErrInvalidLease             = errors.New("keytable: expires_at_unix must be >= issued_at_unix")
 	ErrDuplicateNodeID          = errors.New("keytable: duplicate node_id in key table")
 	ErrDuplicateWGKey           = errors.New("keytable: duplicate wg_public_key in key table")
 	ErrDuplicateMLKEMKey        = errors.New("keytable: duplicate mlkem_public_key in key table")
 	ErrDuplicateMLKEMCommitment = errors.New("keytable: duplicate mlkem_pubkey_sha256 in key table")
+	ErrDuplicateUsername        = errors.New("keytable: duplicate username in key table")
 	ErrOverlappingIP            = errors.New("keytable: overlay IP owned by multiple peers")
 )
+
+// ValidateUsername reports whether u is a valid lowercase RFC 1035 subdomain
+// label: 1 to 63 ASCII characters from [a-z0-9-] with no leading or trailing
+// hyphen.
+func ValidateUsername(u string) error {
+	if len(u) == 0 || len(u) > MaxUsernameLen {
+		return fmt.Errorf("%w: length %d", ErrInvalidUsername, len(u))
+	}
+	if u[0] == '-' || u[len(u)-1] == '-' {
+		return fmt.Errorf("%w: %q must not start or end with '-'", ErrInvalidUsername, u)
+	}
+	for i := range len(u) {
+		c := u[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return fmt.Errorf("%w: invalid character %q in %q", ErrInvalidUsername, c, u)
+		}
+	}
+	return nil
+}
 
 // ValidatePeerRecord verifies the per-peer well-formedness invariant
 // (WF_PeerRecord in formal/KeyTable.v) on p.
@@ -92,6 +118,11 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 			return fmt.Errorf("%w: node %d", ErrMLKEMCommitmentMismatch, p.NodeId)
 		}
 	}
+	if p.Username != "" {
+		if err := ValidateUsername(p.Username); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -109,6 +140,7 @@ func ValidateKeyTable(kt *rcnpb.KeyTable) error {
 	seenKeys := make(map[[WGKeySize]byte]struct{}, len(kt.Peers))
 	seenMLKEMKeys := make(map[string]struct{}, len(kt.Peers))
 	seenMLKEMCommits := make(map[[MLKEMCommitmentSize]byte]struct{}, len(kt.Peers))
+	seenUsernames := make(map[string]uint64, len(kt.Peers))
 	seenIPs := make(map[uint32]uint64, len(kt.Peers))
 
 	for _, p := range kt.Peers {
@@ -142,6 +174,13 @@ func ValidateKeyTable(kt *rcnpb.KeyTable) error {
 				return fmt.Errorf("%w: node %d", ErrDuplicateMLKEMCommitment, p.NodeId)
 			}
 			seenMLKEMCommits[commit] = struct{}{}
+		}
+
+		if p.Username != "" {
+			if owner, dup := seenUsernames[p.Username]; dup {
+				return fmt.Errorf("%w: %q claimed by nodes %d and %d", ErrDuplicateUsername, p.Username, owner, p.NodeId)
+			}
+			seenUsernames[p.Username] = p.NodeId
 		}
 
 		mgmtIP := p.MgmtIp.Address

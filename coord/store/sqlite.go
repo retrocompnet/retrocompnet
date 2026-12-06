@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS peers (
 	underlays_json TEXT NOT NULL,
 	relay_region TEXT NOT NULL,
 	mlkem_pubkey_sha256 BLOB NOT NULL DEFAULT X'',
-	mlkem_public_key BLOB NOT NULL DEFAULT X''
+	mlkem_public_key BLOB NOT NULL DEFAULT X'',
+	username TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS allocations (
 	client_ip INTEGER PRIMARY KEY,
@@ -144,7 +145,7 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	if _, err := tx.Exec(sqliteSchemaDDL); err != nil {
 		return fmt.Errorf("create sqlite schema: %w", err)
 	}
-	if err := ensurePeersMLKEMColumnsTx(tx); err != nil {
+	if err := ensurePeersColumnsTx(tx); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("INSERT OR IGNORE INTO ever_nodes (node_id) SELECT node_id FROM peers"); err != nil {
@@ -751,6 +752,68 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 	return cloneSignedKeyTable(signed), nil
 }
 
+// SetUsername assigns or clears nodeID's optional DNS username label
+// atomically in SQLite and broadcasts the signed KeyTable after commit.
+func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.SignedKeyTable, error) {
+	if username != "" {
+		if err := keytable.ValidateUsername(username); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("begin set-username tx: %w", err)
+	}
+	committed := false
+	defer rollbackOnError(tx, &committed)
+
+	nodeExists, err := rowExistsTx(tx, "SELECT 1 FROM peers WHERE node_id = ?", int64(nodeID))
+	if err != nil {
+		return nil, fmt.Errorf("check peer exists: %w", err)
+	}
+	if !nodeExists {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+
+	if username != "" {
+		dupUser, err := rowExistsTx(
+			tx,
+			"SELECT 1 FROM peers WHERE node_id != ? AND username = ?",
+			int64(nodeID), username,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("check duplicate username: %w", err)
+		}
+		if dupUser {
+			return nil, fmt.Errorf("%w: %q", ErrUsernameInUse, username)
+		}
+	}
+
+	if _, err := tx.Exec(
+		"UPDATE peers SET username = ? WHERE node_id = ?",
+		username, int64(nodeID),
+	); err != nil {
+		return nil, fmt.Errorf("update peer username: %w", err)
+	}
+
+	newEpoch := s.epoch + 1
+	ts := s.now().UTC().Truncate(time.Second)
+	signed, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit set-username tx: %w", err)
+	}
+	committed = true
+	s.publishCommittedLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
 // RevokeNode removes nodeID (cascading its allocations) and permanently
 // records its WireGuard public key in revoked_keys inside one SQLite tx.
 func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
@@ -1025,7 +1088,7 @@ type sqlQuerier interface {
 
 func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
 	peerRows, err := q.Query(
-		"SELECT node_id, wg_public_key, mgmt_ip, underlays_json, relay_region, mlkem_pubkey_sha256, mlkem_public_key FROM peers",
+		"SELECT node_id, wg_public_key, mgmt_ip, underlays_json, relay_region, mlkem_pubkey_sha256, mlkem_public_key, username FROM peers",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query peers: %w", err)
@@ -1039,8 +1102,8 @@ func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
 	for peerRows.Next() {
 		var nidInt, mgmtInt int64
 		var wgKey, mlkemCommit, mlkemPub []byte
-		var underlaysRaw, relayRegion string
-		if err := peerRows.Scan(&nidInt, &wgKey, &mgmtInt, &underlaysRaw, &relayRegion, &mlkemCommit, &mlkemPub); err != nil {
+		var underlaysRaw, relayRegion, username string
+		if err := peerRows.Scan(&nidInt, &wgKey, &mgmtInt, &underlaysRaw, &relayRegion, &mlkemCommit, &mlkemPub, &username); err != nil {
 			return nil, fmt.Errorf("scan peer: %w", err)
 		}
 		underlays, err := unmarshalUnderlays(underlaysRaw)
@@ -1054,6 +1117,7 @@ func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
 			MgmtIp:            &rcnpb.Ipv4Address{Address: uint32(mgmtInt)},
 			UnderlayEndpoints: underlays,
 			RelayRegion:       relayRegion,
+			Username:          username,
 		}
 		if len(mlkemCommit) > 0 {
 			rec.MlkemPubkeySha256 = append([]byte(nil), mlkemCommit...)
@@ -1131,7 +1195,7 @@ func findLowestUnusedClientIPTx(tx *sql.Tx) (uint32, error) {
 	return candidate, nil
 }
 
-func ensurePeersMLKEMColumnsTx(tx *sql.Tx) error {
+func ensurePeersColumnsTx(tx *sql.Tx) error {
 	rows, err := tx.Query("PRAGMA table_info(peers)")
 	if err != nil {
 		return fmt.Errorf("inspect peers columns: %w", err)
@@ -1162,6 +1226,11 @@ func ensurePeersMLKEMColumnsTx(tx *sql.Tx) error {
 	if !cols["mlkem_public_key"] {
 		if _, err := tx.Exec("ALTER TABLE peers ADD COLUMN mlkem_public_key BLOB NOT NULL DEFAULT X''"); err != nil {
 			return fmt.Errorf("add mlkem_public_key column: %w", err)
+		}
+	}
+	if !cols["username"] {
+		if _, err := tx.Exec("ALTER TABLE peers ADD COLUMN username TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add username column: %w", err)
 		}
 	}
 	return nil

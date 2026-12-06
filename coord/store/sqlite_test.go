@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"crypto/mlkem"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
@@ -632,6 +635,203 @@ func TestMLKEMCommitmentAndRegistrationBothBackendsAndSQLiteRestart(t *testing.T
 	}
 	if !bytes.Equal(ktAfterRestart.Peers[1].MlkemPublicKey, ek2) {
 		t.Fatal("node 2 mlkem_public_key mismatch after post-restart registration")
+	}
+}
+
+func TestSetUsernameBothBackendsAndSQLiteRestart(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, verifier, clk := newTestStore(t)
+				t.Cleanup(func() {
+					if err := st.Close(); err != nil {
+						t.Errorf("MemoryStore.Close() error: %v", err)
+					}
+				})
+				return st, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, verifier, clk := b.make(t)
+			if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			// Invalid username and unknown node errors.
+			if _, err := st.SetUsername(1, "Bad_Name"); !errors.Is(err, store.ErrInvalidInput) || !errors.Is(err, keytable.ErrInvalidUsername) {
+				t.Errorf("SetUsername(invalid) error = %v, want ErrInvalidInput + ErrInvalidUsername", err)
+			}
+			if _, err := st.SetUsername(99, "bob"); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("SetUsername(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+
+			// Subscribe to verify SetUsername broadcasts signed KeyTable updates.
+			updates, unsub := st.Subscribe()
+			defer unsub()
+
+			skt, err := st.SetUsername(1, "bob")
+			if err != nil {
+				t.Fatalf("SetUsername(1, bob) error: %v", err)
+			}
+			kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 2)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(set bob) error: %v", err)
+			}
+			if kt.Peers[0].Username != "bob" {
+				t.Fatalf("node 1 username = %q, want %q", kt.Peers[0].Username, "bob")
+			}
+
+			select {
+			case broadcastSKT := <-updates:
+				bkt, vErr := verifier.VerifySignedKeyTable(broadcastSKT, clk.Now(), 2)
+				if vErr != nil {
+					t.Fatalf("VerifySignedKeyTable(broadcast) error: %v", vErr)
+				}
+				if bkt.Epoch != kt.Epoch || bkt.Peers[0].Username != "bob" {
+					t.Errorf("broadcast table = (epoch=%d, user=%q), want (epoch=%d, user=%q)", bkt.Epoch, bkt.Peers[0].Username, kt.Epoch, "bob")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for SetUsername broadcast")
+			}
+
+			// Duplicate username on another active peer must fail with ErrUsernameInUse.
+			if _, err := st.SetUsername(2, "bob"); !errors.Is(err, store.ErrUsernameInUse) {
+				t.Errorf("SetUsername(2, dup bob) error = %v, want %v", err, store.ErrUsernameInUse)
+			}
+
+			// Clearing username frees it for another peer.
+			if _, err := st.SetUsername(1, ""); err != nil {
+				t.Fatalf("SetUsername(1, clear) error: %v", err)
+			}
+			if _, err := st.SetUsername(2, "bob"); err != nil {
+				t.Fatalf("SetUsername(2, bob after clear) error: %v", err)
+			}
+
+			// Revoking node 2 frees "bob" so node 1 can claim it.
+			if _, err := st.RevokeNode(2); err != nil {
+				t.Fatalf("RevokeNode(2) error: %v", err)
+			}
+			sktReclaimed, err := st.SetUsername(1, "bob")
+			if err != nil {
+				t.Fatalf("SetUsername(1, bob after revoke) error: %v", err)
+			}
+			ktReclaimed, err := verifier.VerifySignedKeyTable(sktReclaimed, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(reclaimed) error: %v", err)
+			}
+			if len(ktReclaimed.Peers) != 1 || ktReclaimed.Peers[0].Username != "bob" {
+				t.Fatalf("reclaimed peers = %+v, want node 1 with username bob", ktReclaimed.Peers)
+			}
+		})
+	}
+
+	// Verify username persistence across SQLite restart.
+	st, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+	if _, err := st.EnrollNode(1, testWGKey(21), keytable.IPv4(10, 253, 2, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.SetUsername(1, "alice-85"); err != nil {
+		t.Fatalf("SetUsername(1, alice-85) error: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() before restart error: %v", err)
+	}
+
+	reopened, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(reopen) error: %v", err)
+	}
+	defer func() {
+		if closeErr := reopened.Close(); closeErr != nil {
+			t.Errorf("reopened.Close() error: %v", closeErr)
+		}
+	}()
+
+	peers, err := reopened.ListPeers()
+	if err != nil {
+		t.Fatalf("reopened.ListPeers() error: %v", err)
+	}
+	if len(peers) != 1 || peers[0].Username != "alice-85" {
+		t.Fatalf("reopened.ListPeers() = %+v, want username alice-85", peers)
+	}
+	kt, err := verifier.VerifySignedKeyTable(reopened.Latest(), clk.Now(), 1)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(reopened) error: %v", err)
+	}
+	if len(kt.Peers) != 1 || kt.Peers[0].Username != "alice-85" {
+		t.Fatalf("reopened Latest() peers = %+v, want username alice-85", kt.Peers)
+	}
+}
+
+func TestSQLiteUsernameColumnMigration(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open() error: %v", err)
+	}
+	legacyDDL := `
+		CREATE TABLE peers (
+			node_id INTEGER PRIMARY KEY,
+			wg_public_key BLOB NOT NULL UNIQUE,
+			mgmt_ip INTEGER NOT NULL UNIQUE,
+			underlays_json TEXT NOT NULL,
+			relay_region TEXT NOT NULL
+		);
+	`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create legacy peers table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("rawDB.Close() error: %v", err)
+	}
+
+	signer, err := keytable.GenerateSignerV1("coord-migrate-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	st, err := store.NewSQLiteStore(dbPath, signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(legacy DB) error: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close() error: %v", closeErr)
+		}
+	}()
+
+	if _, err := st.EnrollNode(1, testWGKey(33), keytable.IPv4(10, 253, 3, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) on migrated DB error: %v", err)
+	}
+	if _, err := st.SetUsername(1, "migrated"); err != nil {
+		t.Fatalf("SetUsername(1, migrated) error: %v", err)
+	}
+	peers, err := st.ListPeers()
+	if err != nil || len(peers) != 1 || peers[0].Username != "migrated" {
+		t.Fatalf("ListPeers() after migration = (%+v, %v), want username migrated", peers, err)
 	}
 }
 

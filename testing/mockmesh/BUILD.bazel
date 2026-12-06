@@ -26,6 +26,7 @@ go_test(
     ],
     deps = [
         ":mockmesh",
+        "//coord/dnsync",
         "//coord/server",
         "//coord/store",
         "//coord/stun",

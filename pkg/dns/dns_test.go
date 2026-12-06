@@ -366,6 +366,51 @@ func TestZoneStoreAndCentralRCNZone(t *testing.T) {
 	if _, ok := z.FindDelegation("a.user.i.retrocomp.network."); !ok {
 		t.Error("delegation lost after ReplaceAllRecords")
 	}
+
+	// ReplaceDelegations atomically swaps the entire delegation set while
+	// preserving records and authoritative zones, and ListDelegations is sorted.
+	z.ReplaceDelegations([]dns.Delegation{
+		{
+			Zone:           "ZED.USER.I.RETROCOMP.NETWORK",
+			NameserverAddr: "10.253.0.9:53",
+			NameserverHost: "NS.ZED.USER.I.RETROCOMP.NETWORK",
+			GlueIP:         keytable.IPv4(10, 253, 0, 9),
+		},
+		{
+			Zone:           "alice.user.i.retrocomp.network.",
+			NameserverAddr: "10.253.0.1:53",
+			NameserverHost: "ns.alice.user.i.retrocomp.network.",
+			GlueIP:         keytable.IPv4(10, 253, 0, 1),
+		},
+		{
+			Zone:           "", // Invalid zone must be skipped cleanly.
+			NameserverAddr: "10.253.0.99:53",
+		},
+	})
+	if _, ok := z.FindDelegation("a.user.i.retrocomp.network."); ok {
+		t.Error("stale user.i.retrocomp.network. delegation survived ReplaceDelegations")
+	}
+	listed := z.ListDelegations()
+	if len(listed) != 2 {
+		t.Fatalf("ListDelegations() len = %d, want 2 (%+v)", len(listed), listed)
+	}
+	if listed[0].Zone != "alice.user.i.retrocomp.network." || listed[1].Zone != "zed.user.i.retrocomp.network." {
+		t.Errorf("ListDelegations() order = [%q, %q], want sorted [alice, zed]", listed[0].Zone, listed[1].Zone)
+	}
+	if listed[1].NameserverHost != "ns.zed.user.i.retrocomp.network." {
+		t.Errorf("normalized NameserverHost = %q, want ns.zed.user.i.retrocomp.network.", listed[1].NameserverHost)
+	}
+	if _, found := z.Lookup("fresh.i.retrocomp.network.", dns.TypeA); !found {
+		t.Error("records lost after ReplaceDelegations")
+	}
+	if !z.IsAuthoritative("missing.i.retrocomp.network.") {
+		t.Error("authoritative zone lost after ReplaceDelegations")
+	}
+
+	z.ReplaceDelegations(nil)
+	if got := z.ListDelegations(); len(got) != 0 {
+		t.Errorf("ListDelegations() after empty replace = %+v, want empty", got)
+	}
 }
 
 func TestHandleQueryEdgeCases(t *testing.T) {

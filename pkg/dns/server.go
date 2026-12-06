@@ -1,12 +1,14 @@
 package dns
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,6 +203,48 @@ func (z *ZoneStore) RemoveDelegation(zone string) {
 	z.mu.Lock()
 	delete(z.delegations, normZone)
 	z.mu.Unlock()
+}
+
+// ReplaceDelegations atomically replaces all child zone delegations under a
+// single write lock while preserving authoritative records and zone suffixes.
+func (z *ZoneStore) ReplaceDelegations(delegations []Delegation) {
+	next := make(map[string]Delegation, len(delegations))
+	for _, d := range delegations {
+		normZone := NormalizeName(d.Zone)
+		if normZone == "" {
+			continue
+		}
+		d.Zone = normZone
+		if d.NameserverHost != "" {
+			if normNS := NormalizeName(d.NameserverHost); normNS != "" {
+				d.NameserverHost = normNS
+			}
+		}
+		next[normZone] = d
+	}
+
+	z.mu.Lock()
+	z.delegations = next
+	z.mu.Unlock()
+}
+
+// ListDelegations returns all configured child zone delegations sorted
+// deterministically by Zone ascending.
+func (z *ZoneStore) ListDelegations() []Delegation {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+
+	if len(z.delegations) == 0 {
+		return nil
+	}
+	out := make([]Delegation, 0, len(z.delegations))
+	for _, d := range z.delegations {
+		out = append(out, d)
+	}
+	slices.SortFunc(out, func(a, b Delegation) int {
+		return cmp.Compare(a.Zone, b.Zone)
+	})
+	return out
 }
 
 // Lookup returns cloned records matching (name, rtype) and whether name exists
