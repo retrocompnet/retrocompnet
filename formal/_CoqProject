@@ -9,4 +9,5 @@ MerkleGossip.v
 RaftCoord.v
 CoordFailure.v
 EndpointFailure.v
+ABUpdateCrashSafety.v
 Verify.v

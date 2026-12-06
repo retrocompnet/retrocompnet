@@ -1,4 +1,4 @@
-From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs CRDT MerkleGossip RaftCoord CoordFailure EndpointFailure.
+From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs CRDT MerkleGossip RaftCoord CoordFailure EndpointFailure ABUpdateCrashSafety.
 
 (** * Axiom & Assumption Verification Audit for All Main RCN Theorems *)
 
@@ -98,3 +98,16 @@ Print Assumptions monotonic_lease_defeats_rtc_skew.
 Print Assumptions sd_loss_revoke_and_reenroll_isolates_old_key.
 Print Assumptions adversary_action_is_step.
 Print Assumptions compromised_endpoint_blast_radius_bounded.
+
+(** ** ABUpdateCrashSafety.v *)
+Print Assumptions ab_flash_preserves_active_slot.
+Print Assumptions ab_at_least_one_good_slot_invariant.
+Print Assumptions ab_bad_ota_rolls_back_in_two_boots.
+Print Assumptions ab_bad_ota_rolls_back_from_a_to_b.
+Print Assumptions ab_corrupt_uboot_dat_recovers_to_slot_a.
+Print Assumptions ab_corrupt_uboot_dat_recovers_to_slot_b_in_three_boots.
+Print Assumptions power_pull_preserves_ro_rootfs.
+Print Assumptions power_pull_preserves_committed_db_and_rolls_back_in_flight.
+Print Assumptions committed_tx_durable_across_power_pull.
+Print Assumptions overlay_upgrade_visible_when_unshadowed.
+Print Assumptions overlay_persisted_data_survives_upgrade.

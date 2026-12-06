@@ -16,7 +16,8 @@ All symbol names, state records, operational transitions, and theorem identifier
 | `RCN.RaftCoord` | `formal/RaftCoord.v` | Multi-node Raft consensus for split `coord` clusters: constructive pigeonhole `quorum_intersection`, Election Safety, small-step Log Matching, committed entry uniqueness, and linearizable `KeyTable` State Machine Safety |
 | `RCN.CoordFailure` | `formal/CoordFailure.v` | Coordinator crash/outage semantics (`CoordDownStep`/`CoordDownSteps`), lease-window P2P survival (`DirectP2P` & `BlindRelay`), deterministic fail-closed expiry, coordinated recovery, stale-backup rollback lockout & epoch-bump recovery, and out-of-band `RevocationGSet` enforcement during outage |
 | `RCN.EndpointFailure` | `formal/EndpointFailure.v` | Endpoint failure modes: crash/offline isolation (`NodeOfflineStep`/`NodeOfflineSteps`), durable anti-rollback across reboots (`reboot_node`), Raspberry Pi no-RTC clock-skew bypass diagnosis & dual-clock monotonic lease remedy (`lease_valid_dual`), SD card loss revoke+reenroll safety, and bounded Byzantine/compromised endpoint blast radius (`AdversaryAction`) |
-| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 79 exported theorems across all 11 modules |
+| `RCN.ABUpdateCrashSafety` | `formal/ABUpdateCrashSafety.v` | Exact `raspi-alpine` U-Boot `uboot.dat` CRC32 + `BOOT_LIMIT := 2` A/B rootfs OTA state machine (`ABStep`/`ABSteps`) and crash-safe immutable read-only lowerdir rootfs + persisted `/data` ext4 (`data=journal,commit=1`) + SQLite `DELETE`/`synchronous=FULL` rollback journal + volatile `tmpfs` power-pull model (`FSStep`/`FSSteps`) |
+| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 90 exported theorems across all 12 modules |
 
 ---
 
@@ -360,9 +361,9 @@ The core verification result is `SysInv_reachable : forall commit_fn st, Reachab
 
 ---
 
-### 5.2 Complete Catalog of All 79 Verified Theorems
+### 5.2 Complete Catalog of All 90 Verified Theorems
 
-All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
+All **90 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
 
 #### A. Addressing & CIDR Partition (`Types.v` — 7 Theorems)
 
@@ -488,6 +489,22 @@ All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 78 | `adversary_action_is_step` | Every Byzantine/compromised endpoint attack action (`Adv_ForgeControl`, `Adv_ForgeDelta`, `Adv_SpoofData`, `Adv_RevokedFlood`, `Adv_RevokedFloodRelay`) embeds into `Step commit_fn` while leaving `server` and `nodes` completely untouched. |
 | 79 | `compromised_endpoint_blast_radius_bounded` | **Bounded Compromised Endpoint Blast Radius:** Even under arbitrary interleaved control/delta forgeries, outsider spoofs, and post-revocation direct/relayed floods, every honest node's `nd_local_table` remains an authentic `WF_KeyTable` from `srv_history`, no honest node ever accepts an IP-spoofed or outsider packet, and after NOC revokes the rooted Pi at `(pk, e_rev, t_rev)`, every peer synced to `>= e_rev` OR past `t_rev + LEASE_TTL` (even partitioned) rejects every packet from `pk`. |
 
+#### J. A/B Rootfs Automated Upgrades & Crash-Safe `/data` + `OverlayFS` Power-Pull Safety (`ABUpdateCrashSafety.v` — 11 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 80 | `ab_flash_preserves_active_slot` | Both `AB_FlashInactiveComplete` and `AB_FlashInactivePowerCut` are valid `ABStep` transitions that leave `ab_running` and `slot_of st' st.(ab_running)` strictly unchanged—flashing or losing power mid-flash can never corrupt the active running rootfs slot. |
+| 81 | `ab_at_least_one_good_slot_invariant` | Starting from any state where `slot_of st0 st0.(ab_running) = SlotGood`, across ANY arbitrary sequence of `ABStep` transitions (including bad OTAs, mid-flash power cuts, mid-switch `uboot.dat` CRC32 corruptions, and repeated reboots), `st.(ab_slot_a) = SlotGood \/ st.(ab_slot_b) = SlotGood` ALWAYS holds. |
+| 82 | `ab_bad_ota_rolls_back_in_two_boots` | Under exact `raspi-alpine` `uboot_select` (`BOOT_LIMIT := 2`), if `SlotA = SlotGood`, `SlotB <> SlotGood`, and `ab_uboot = UDValid 0 SlotB`, then Boot 1 tries `SlotB` (fails, `UDValid 1 SlotB`), Boot 2 tries `SlotB` (fails, `UDValid 2 SlotB`), and Boot 3 deterministically switches to `SlotA` and boots cleanly (`ab_running = SlotA`, `ab_booted_ok = true`, `ab_uboot = UDValid 0 SlotA`). |
+| 83 | `ab_bad_ota_rolls_back_from_a_to_b` | Symmetric rollback guarantee: if `SlotB = SlotGood`, `SlotA <> SlotGood`, and `ab_uboot = UDValid 0 SlotA`, Boots 1–2 exhaust `BOOT_LIMIT = 2` on `SlotA` and Boot 3 deterministically recovers onto `SlotB` (`ab_running = SlotB`, `ab_booted_ok = true`, `ab_uboot = UDValid 0 SlotB`). |
+| 84 | `ab_corrupt_uboot_dat_recovers_to_slot_a` | If `ab_slot_a = SlotGood` and `uboot.dat` fails CRC32 (`UDCorrupt`), a single `AB_Reboot` deterministically falls back to `SlotA` and boots cleanly (`ab_running = SlotA`, `ab_booted_ok = true`, `ab_uboot = UDValid 1 SlotA`). |
+| 85 | `ab_corrupt_uboot_dat_recovers_to_slot_b_in_three_boots` | Even if `uboot.dat` is corrupted (`UDCorrupt`) when `SlotA <> SlotGood` and only `SlotB = SlotGood`, U-Boot's CRC32 fallback to `(SlotA, counter=1)` exhausts `BOOT_LIMIT = 2` on Boot 2 and deterministically recovers onto `SlotB` on Boot 3 (`ab_running = SlotB`, `ab_booted_ok = true`, `ab_uboot = UDValid 0 SlotB`). |
+| 86 | `power_pull_preserves_ro_rootfs` | Across ANY arbitrary sequence of `FSStep` transitions (including arbitrary `FS_PowerPull`s, SQLite transactions, `/data` writes, and `tmpfs` log writes), the read-only lowerdir rootfs `fs_lower_ro` is 100% invariant. |
+| 87 | `power_pull_preserves_committed_db_and_rolls_back_in_flight` | Under SQLite `journal_mode=DELETE` + `synchronous=FULL`: (1) when committed (`fs_db_journal = None`), `FS_PowerPull` preserves `fs_db_committed`, `fs_lower_ro`, and `fs_upper_data` verbatim while wiping only volatile `fs_tmpfs`; (2) power pull right after `FS_BeginTx` or (3) even after an uncommitted dirty page write (`FS_WriteInFlight`) deterministically rolls back `fs_db_committed` to the exact pre-transaction committed value with zero torn state. |
+| 88 | `committed_tx_durable_across_power_pull` | Full SQLite durability lifecycle: `FS_BeginTx` → `FS_CommitTx new_val` → `FS_PowerPull` deterministically retains `new_val` in `fs_db_committed` with zero hanging writes lost. |
+| 89 | `overlay_upgrade_visible_when_unshadowed` | Any unshadowed system config path `p` (`fs_upper_data p = None`) immediately exposes the upgraded rootfs value `new_lower p` through `overlay_lookup` after an A/B lowerdir swap (`fs_swap_lower_ro`). |
+| 90 | `overlay_persisted_data_survives_upgrade` | Conversely, any persisted `/data` path `p` shadowed in `fs_upper_data` (`Some v`) survives an A/B rootfs lowerdir swap untouched through `overlay_lookup`. |
+
 ---
 
 ## 6. Model Boundaries & Real-World Engineering Implications
@@ -570,6 +587,15 @@ Because RCN endpoints run on commodity Raspberry Pi hardware (which lacks a batt
 4. **SD Card Loss & Key Replacement (`sd_loss_revoke_and_reenroll_isolates_old_key`):** When a Pi's SD card dies or is stolen, NOC revokes `old_nid`/`old_pk` (`Step_RevokeNode`) and enrolls the replacement Pi with a fresh `new_pk` (`Step_EnrollNode`). The lost key is permanently isolated across all synced peers and (within `LEASE_TTL`) even across partitioned peers, while the replacement Pi immediately achieves full bidirectional `DirectP2P` connectivity.
 5. **Bounded Rooted-Endpoint Blast Radius (`compromised_endpoint_blast_radius_bounded`):** Even if an adversary achieves root on a subscriber Pi and floods forged control tables, forged deltas, spoofed packets, and post-revocation direct/relayed traffic, honest peers' key tables remain authentic and well-formed, WireGuard cryptokey routing prevents IP spoofing across peers, and NOC revocation cuts off the compromised key on every synced peer immediately and on every partitioned peer within `LEASE_TTL`.
 
+### 6.9 A/B Rootfs Automated Upgrades & Crash-Safe `/data` + `OverlayFS` (`ABUpdateCrashSafety.v`)
+Because retro-computing subscribers routinely power off Raspberry Pi endpoints by pulling the plug—and because unattended OTA upgrades must never brick remote boxes—`ABUpdateCrashSafety.v` formalizes the exact `raspi-alpine` bootloader + storage crash-safety architecture:
+1. **Inactive-Only Flashing & Permanent Good-Slot Invariant (`ab_flash_preserves_active_slot`, `ab_at_least_one_good_slot_invariant`):** The OTA updater only executes when the running slot booted cleanly (`ab_booted_ok = true`), verifies signatures (`sig_verified = true`), and writes strictly to `other_slot ab_running`. Across arbitrary mid-flash power cuts (`SlotPartialFlash`), bad OTAs (`SlotBad`), and `uboot.dat` CRC32 corruptions (`UDCorrupt`), at least one of `SlotA` or `SlotB` ALWAYS remains `SlotGood`.
+2. **Exact `raspi-alpine` `uboot.dat` Rollback & CRC32 Recovery (`ab_bad_ota_rolls_back_in_two_boots`, `ab_bad_ota_rolls_back_from_a_to_b`, `ab_corrupt_uboot_dat_recovers_to_slot_a`, `ab_corrupt_uboot_dat_recovers_to_slot_b_in_three_boots`):** Modeling the exact 1024-byte CRC32-protected `uboot.dat` and `boot.cmd` `BOOT_LIMIT := 2` state machine proves symmetric 2-failure rollback (Boot 3 deterministically switches back to the good slot and resets counter to `0`), 1-boot recovery on `UDCorrupt` whenever `SlotA = SlotGood`, and guaranteed 3-boot recovery onto `SlotB` even if `uboot.dat` corrupts while only `SlotB = SlotGood`. Only `/usr/bin/endpoint` after healthy startup may call `AB_ConfirmBoot` to reset the boot counter to `0`.
+3. **Immutable Read-Only Rootfs + Power-Pull-Safe `/data` SQLite + `OverlayFS` (`power_pull_preserves_ro_rootfs`, `power_pull_preserves_committed_db_and_rolls_back_in_flight`, `committed_tx_durable_across_power_pull`, `overlay_upgrade_visible_when_unshadowed`, `overlay_persisted_data_survives_upgrade`):**
+   - Mounting rootfs slots read-only (`fs_lower_ro`) keeps the OS image 100% immutable across arbitrary power pulls.
+   - Persisting SQLite on `/data` ext4 (`data=journal,commit=1`) with `journal_mode=DELETE` and `synchronous=FULL` guarantees zero lost committed transactions and deterministic pre-transaction rollback on sudden power pull—even after uncommitted dirty page writes—while volatile `/var/log` and `/run` live purely in `tmpfs` (`fs_tmpfs`).
+   - Keeping system configs unshadowed in `/data/etc` (`fs_upper_data p = None`) ensures A/B lowerdir rootfs upgrades take effect immediately while persisted `/data` identity/configuration (`Some v`) survives every upgrade untouched.
+
 ---
 
 ## 7. Building & Verifying the Formalization
@@ -582,9 +608,9 @@ make verify
 ```
 
 `make verify` runs three stages:
-1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, `CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`, `CoordFailure.v`, `EndpointFailure.v`, and `Verify.v`.
-2. `make check` — Runs the standalone `rocq check` kernel verifier across all eleven `.vo` object files.
-3. Re-runs `Verify.v` and prints `Closed under the global context` for all **79 theorems**, confirming zero axioms and zero admitted proofs.
+1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, `CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`, `CoordFailure.v`, `EndpointFailure.v`, `ABUpdateCrashSafety.v`, and `Verify.v`.
+2. `make check` — Runs the standalone `rocq check` kernel verifier across all twelve `.vo` object files.
+3. Re-runs `Verify.v` and prints `Closed under the global context` for all **90 theorems**, confirming zero axioms and zero admitted proofs.
 
 To clean compiled artifacts:
 

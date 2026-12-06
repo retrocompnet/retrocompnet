@@ -12,6 +12,7 @@ VFILES := \
 	RaftCoord.v \
 	CoordFailure.v \
 	EndpointFailure.v \
+	ABUpdateCrashSafety.v \
 	Verify.v
 
 VOFILES := $(VFILES:.v=.vo)
@@ -50,11 +51,14 @@ CoordFailure.vo: CoordFailure.v Types.vo KeyTable.vo DistributedNetwork.vo Proof
 EndpointFailure.vo: EndpointFailure.v Types.vo KeyTable.vo DistributedNetwork.vo Proofs.vo CRDT.vo
 	$(ROCQ) compile $(ROCQFLAGS) $<
 
-Verify.vo: Verify.v Types.vo KeyTable.vo AllocationTTL.vo DistributedNetwork.vo Proofs.vo CRDT.vo MerkleGossip.vo RaftCoord.vo CoordFailure.vo EndpointFailure.vo
+ABUpdateCrashSafety.vo: ABUpdateCrashSafety.v Types.vo
+	$(ROCQ) compile $(ROCQFLAGS) $<
+
+Verify.vo: Verify.v Types.vo KeyTable.vo AllocationTTL.vo DistributedNetwork.vo Proofs.vo CRDT.vo MerkleGossip.vo RaftCoord.vo CoordFailure.vo EndpointFailure.vo ABUpdateCrashSafety.vo
 	$(ROCQ) compile $(ROCQFLAGS) $<
 
 check: all
-	$(ROCQ) check $(ROCQFLAGS) RCN.Types RCN.KeyTable RCN.AllocationTTL RCN.DistributedNetwork RCN.Proofs RCN.CRDT RCN.MerkleGossip RCN.RaftCoord RCN.CoordFailure RCN.EndpointFailure RCN.Verify
+	$(ROCQ) check $(ROCQFLAGS) RCN.Types RCN.KeyTable RCN.AllocationTTL RCN.DistributedNetwork RCN.Proofs RCN.CRDT RCN.MerkleGossip RCN.RaftCoord RCN.CoordFailure RCN.EndpointFailure RCN.ABUpdateCrashSafety RCN.Verify
 
 verify: all check
 	$(ROCQ) compile $(ROCQFLAGS) Verify.v
