@@ -1,0 +1,6 @@
+{
+  "ecdsa_private_pem": "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAZesUHqe+UF80uGP7w\ncFJAIcmiiRBbBNLLGLEtGhHbkBK/vHKbvCLvsGfBDRCTx2yhZANiAAS4jFER4ZBn\nR4A6wj1w7A5rREmQvKXB41Ic2O1c7I8ulnbZk6RDGCFECeq8Hu28dmB57ImNH6LY\n8OfaObD9egn7NQn7sCfnwOtEWbz4mL5adiro5ZE0ibdpxtC8nA9noYc=\n-----END PRIVATE KEY-----\n",
+  "key_id": "",
+  "mldsa65_seed": "hiCZpn1lHohgRMbIlG1L2B7AzYyRdhIXGHJjWn+RD0M=",
+  "suite_version": "CRYPTO_SUITE_VERSION_V1"
+}

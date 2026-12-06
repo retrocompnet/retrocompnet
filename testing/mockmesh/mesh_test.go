@@ -1,0 +1,1325 @@
+package mockmesh_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	"retrocomp.network/coord/server"
+	"retrocomp.network/coord/store"
+	"retrocomp.network/endpoint/db"
+	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/wireguard"
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/pkg/pqpsk"
+	"retrocomp.network/testing/mockmesh"
+)
+
+func testWGKey(seed byte) [keytable.WGKeySize]byte {
+	var k [keytable.WGKeySize]byte
+	for i := range k {
+		k[i] = seed + byte(i*3+1)
+	}
+	return k
+}
+
+func startTestMesh(t *testing.T, leaseTTL time.Duration) *mockmesh.MockMesh {
+	t.Helper()
+	mesh, err := mockmesh.NewMockMesh(leaseTTL)
+	if err != nil {
+		t.Fatalf("NewMockMesh() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := mesh.Close(); err != nil {
+			t.Errorf("mesh.Close() error: %v", err)
+		}
+	})
+	return mesh
+}
+
+func TestTwoNodeDirectP2PCommunication(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mesh := startTestMesh(t, time.Hour)
+
+	mgmtA := keytable.IPv4(10, 253, 0, 1)
+	mgmtB := keytable.IPv4(10, 253, 0, 2)
+	nodeA, err := mesh.EnrollNode(1, testWGKey(1), mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	nodeB, err := mesh.EnrollNode(2, testWGKey(2), mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	if err := nodeA.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeA.StartWatch() error: %v", err)
+	}
+	if err := nodeB.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeB.StartWatch() error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+	}
+
+	// Bidirectional DirectP2P packets across management IPs.
+	msgAB := []byte("ping-mgmt-a-to-b")
+	got, err := nodeA.SendPacket(mgmtA, mgmtB, msgAB, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(mgmt A->B) error: %v", err)
+	}
+	if !bytes.Equal(got, msgAB) {
+		t.Fatalf("SendPacket(mgmt A->B) delivered %q, want %q", got, msgAB)
+	}
+
+	msgBA := []byte("pong-mgmt-b-to-a")
+	got, err = nodeB.SendPacket(mgmtB, mgmtA, msgBA, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(mgmt B->A) error: %v", err)
+	}
+	if !bytes.Equal(got, msgBA) {
+		t.Fatalf("SendPacket(mgmt B->A) delivered %q, want %q", got, msgBA)
+	}
+
+	// Allocate client IPs on both nodes and verify live push + DirectP2P delivery.
+	clientA := keytable.IPv4(10, 128, 1, 10)
+	clientB := keytable.IPv4(10, 128, 2, 20)
+	if _, err := mesh.Store().AllocateClientIP(1, clientA); err != nil {
+		t.Fatalf("AllocateClientIP(A) error: %v", err)
+	}
+	if _, err := mesh.Store().AllocateClientIP(2, clientB); err != nil {
+		t.Fatalf("AllocateClientIP(B) error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 4); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(4) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 4); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(4) error: %v", err)
+	}
+
+	retroMsg := []byte("bbs-frame-apple2-to-amiga")
+	got, err = nodeA.SendPacket(clientA, clientB, retroMsg, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(client A->B) error: %v", err)
+	}
+	if !bytes.Equal(got, retroMsg) {
+		t.Fatalf("SendPacket(client A->B) delivered %q, want %q", got, retroMsg)
+	}
+
+	retroReply := []byte("bbs-reply-amiga-to-apple2")
+	got, err = nodeB.SendPacket(clientB, clientA, retroReply, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(client B->A) error: %v", err)
+	}
+	if !bytes.Equal(got, retroReply) {
+		t.Fatalf("SendPacket(client B->A) delivered %q, want %q", got, retroReply)
+	}
+
+	// Release clientA and verify immediate rejection on both sender and receiver.
+	if _, err := mesh.Store().ReleaseClientIP(1, clientA); err != nil {
+		t.Fatalf("ReleaseClientIP(A) error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 5); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(5) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 5); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(5) error: %v", err)
+	}
+
+	if _, err := nodeA.SendPacket(clientA, clientB, []byte("stale-src"), mockmesh.DirectP2P); !errors.Is(err, mockmesh.ErrSourceNotAllowed) {
+		t.Errorf("SendPacket(released srcIP) error = %v, want %v", err, mockmesh.ErrSourceNotAllowed)
+	}
+	if _, err := nodeB.SendPacket(clientB, clientA, []byte("stale-dst"), mockmesh.DirectP2P); !errors.Is(err, mockmesh.ErrUnknownPeer) {
+		t.Errorf("SendPacket(released dstIP) error = %v, want %v", err, mockmesh.ErrUnknownPeer)
+	}
+	spoofed, err := mockmesh.CraftPacket(nodeA.PubKey(), nodeB.PubKey(), clientA, clientB, []byte("forged-src"), mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("CraftPacket() error: %v", err)
+	}
+	if _, err := mesh.Transport().TransmitTo(nodeB, spoofed); !errors.Is(err, mockmesh.ErrSourceNotAllowed) {
+		t.Errorf("ReceivePacket(released srcIP) error = %v, want %v", err, mockmesh.ErrSourceNotAllowed)
+	}
+
+	// Verify zero data packets touched coord and all went direct P2P.
+	stats := mesh.Transport().Stats()
+	if stats.CoordDataPackets != 0 {
+		t.Errorf("TransportStats.CoordDataPackets = %d, want 0", stats.CoordDataPackets)
+	}
+	if stats.DirectPackets != 5 {
+		t.Errorf("TransportStats.DirectPackets = %d, want 5", stats.DirectPackets)
+	}
+	if stats.RelayPackets != 0 {
+		t.Errorf("TransportStats.RelayPackets = %d, want 0", stats.RelayPackets)
+	}
+}
+
+func TestTwoNodeKeyRotationAndUnderlayUpdate(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mesh := startTestMesh(t, time.Hour)
+
+	mgmtA := keytable.IPv4(10, 253, 1, 1)
+	mgmtB := keytable.IPv4(10, 253, 1, 2)
+	oldKeyA := testWGKey(10)
+	newKeyA := testWGKey(11)
+
+	nodeA, err := mesh.EnrollNode(1, oldKeyA, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.10", Port: 51820}}, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	nodeB, err := mesh.EnrollNode(2, testWGKey(20), mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.20", Port: 51820}}, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	if err := nodeA.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeA.StartWatch() error: %v", err)
+	}
+	if err := nodeB.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeB.StartWatch() error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+	}
+
+	// UpdateUnderlay over real gRPC -> epoch 3.
+	if err := nodeA.UpdateUnderlay(ctx, []*rcnpb.UnderlayEndpoint{{Host: "203.0.113.42", Port: 51821}}); err != nil {
+		t.Fatalf("nodeA.UpdateUnderlay() error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 3); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(3) error: %v", err)
+	}
+	peerA, ok := nodeB.Index().ByNode(1)
+	if !ok || len(peerA.UnderlayEndpoints) != 1 || peerA.UnderlayEndpoints[0].Host != "203.0.113.42" || peerA.UnderlayEndpoints[0].Port != 51821 {
+		t.Fatalf("nodeB saw unexpected underlay for nodeA: %+v", peerA)
+	}
+
+	// RotateKey over real gRPC -> epoch 4.
+	if _, err := nodeA.RotateKey(ctx, newKeyA); err != nil {
+		t.Fatalf("nodeA.RotateKey() error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 4); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(4) error: %v", err)
+	}
+
+	// Old key must be rejected by nodeB.
+	oldPkt, err := mockmesh.CraftPacket(oldKeyA, nodeB.PubKey(), mgmtA, mgmtB, []byte("from-old-key"), mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("CraftPacket(oldKeyA) error: %v", err)
+	}
+	if _, err := mesh.Transport().TransmitTo(nodeB, oldPkt); !errors.Is(err, mockmesh.ErrUnknownPeer) {
+		t.Errorf("TransmitTo(nodeB, oldKeyA) error = %v, want %v", err, mockmesh.ErrUnknownPeer)
+	}
+
+	// New key must deliver cleanly in both directions.
+	wantAB := []byte("hello-with-rotated-key")
+	got, err := nodeA.SendPacket(mgmtA, mgmtB, wantAB, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(new key A->B) error: %v", err)
+	}
+	if !bytes.Equal(got, wantAB) {
+		t.Fatalf("SendPacket(new key A->B) = %q, want %q", got, wantAB)
+	}
+
+	wantBA := []byte("ack-rotated-key")
+	got, err = nodeB.SendPacket(mgmtB, mgmtA, wantBA, mockmesh.DirectP2P)
+	if err != nil {
+		t.Fatalf("SendPacket(new key B->A) error: %v", err)
+	}
+	if !bytes.Equal(got, wantBA) {
+		t.Fatalf("SendPacket(new key B->A) = %q, want %q", got, wantBA)
+	}
+}
+
+func TestTwoNodeRevocationAndPartitionedLeaseExpiry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("immediate_post_sync_revocation", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		mesh := startTestMesh(t, time.Hour)
+		mgmtA := keytable.IPv4(10, 253, 2, 1)
+		mgmtB := keytable.IPv4(10, 253, 2, 2)
+		keyA := testWGKey(30)
+
+		nodeA, err := mesh.EnrollNode(1, keyA, mgmtA, nil, "us-east")
+		if err != nil {
+			t.Fatalf("EnrollNode(A) error: %v", err)
+		}
+		nodeB, err := mesh.EnrollNode(2, testWGKey(31), mgmtB, nil, "us-east")
+		if err != nil {
+			t.Fatalf("EnrollNode(B) error: %v", err)
+		}
+		if err := nodeA.StartWatch(ctx); err != nil {
+			t.Fatalf("nodeA.StartWatch() error: %v", err)
+		}
+		if err := nodeB.StartWatch(ctx); err != nil {
+			t.Fatalf("nodeB.StartWatch() error: %v", err)
+		}
+		if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+			t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+		}
+		if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+			t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+		}
+
+		// Revoke node A -> epoch 3; node B syncs immediately.
+		if _, err := mesh.Store().RevokeNode(1); err != nil {
+			t.Fatalf("RevokeNode(1) error: %v", err)
+		}
+		if err := nodeB.WaitForEpoch(ctx, 3); err != nil {
+			t.Fatalf("nodeB.WaitForEpoch(3) error: %v", err)
+		}
+
+		// Compromised revoked node A attempting to send directly to node B is rejected.
+		pkt, err := mockmesh.CraftPacket(keyA, nodeB.PubKey(), mgmtA, mgmtB, []byte("revoked-flood"), mockmesh.DirectP2P)
+		if err != nil {
+			t.Fatalf("CraftPacket() error: %v", err)
+		}
+		if _, err := mesh.Transport().TransmitTo(nodeB, pkt); !errors.Is(err, mockmesh.ErrUnknownPeer) {
+			t.Errorf("nodeB.ReceivePacket(revoked nodeA) error = %v, want %v", err, mockmesh.ErrUnknownPeer)
+		}
+	})
+
+	t.Run("bounded_revocation_under_partition", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		const leaseTTL = 30 * time.Minute
+		mesh := startTestMesh(t, leaseTTL)
+		mgmtA := keytable.IPv4(10, 253, 3, 1)
+		mgmtB := keytable.IPv4(10, 253, 3, 2)
+		keyA := testWGKey(40)
+
+		nodeA, err := mesh.EnrollNode(1, keyA, mgmtA, nil, "us-east")
+		if err != nil {
+			t.Fatalf("EnrollNode(A) error: %v", err)
+		}
+		nodeB, err := mesh.EnrollNode(2, testWGKey(41), mgmtB, nil, "us-east")
+		if err != nil {
+			t.Fatalf("EnrollNode(B) error: %v", err)
+		}
+		if err := nodeA.StartWatch(ctx); err != nil {
+			t.Fatalf("nodeA.StartWatch() error: %v", err)
+		}
+		if err := nodeB.StartWatch(ctx); err != nil {
+			t.Fatalf("nodeB.StartWatch() error: %v", err)
+		}
+		if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+			t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+		}
+		if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+			t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+		}
+
+		// Partition node B from coord before revoking node A.
+		nodeB.Disconnect()
+
+		if _, err := mesh.Store().RevokeNode(1); err != nil {
+			t.Fatalf("RevokeNode(1) error: %v", err)
+		}
+		if got := nodeB.LastEpoch(); got != 2 {
+			t.Fatalf("partitioned nodeB epoch = %d, want 2", got)
+		}
+
+		// Advance clock past LEASE_TTL: node B must fail closed even though it never synced epoch 3.
+		mesh.AdvanceClock(leaseTTL + time.Second)
+		pkt, err := mockmesh.CraftPacket(keyA, nodeB.PubKey(), mgmtA, mgmtB, []byte("post-ttl-revoked"), mockmesh.DirectP2P)
+		if err != nil {
+			t.Fatalf("CraftPacket() error: %v", err)
+		}
+		if _, err := mesh.Transport().TransmitTo(nodeB, pkt); !errors.Is(err, mockmesh.ErrLeaseExpired) {
+			t.Errorf("partitioned nodeB after LEASE_TTL error = %v, want %v", err, mockmesh.ErrLeaseExpired)
+		}
+
+		// Reconnect node B and publish a refreshed lease -> node B converges to epoch 4.
+		if err := nodeB.Reconnect(ctx); err != nil {
+			t.Fatalf("nodeB.Reconnect() error: %v", err)
+		}
+		if _, err := mesh.Store().RefreshLease(); err != nil {
+			t.Fatalf("RefreshLease() error: %v", err)
+		}
+		if err := nodeB.WaitForEpoch(ctx, 4); err != nil {
+			t.Fatalf("nodeB.WaitForEpoch(4) error: %v", err)
+		}
+		if _, ok := nodeB.Index().ByKey(keyA); ok {
+			t.Fatal("reconnected nodeB still has revoked keyA in verified index")
+		}
+		if _, err := mesh.Transport().TransmitTo(nodeB, pkt); !errors.Is(err, mockmesh.ErrUnknownPeer) {
+			t.Errorf("converged nodeB.ReceivePacket(revoked nodeA) error = %v, want %v", err, mockmesh.ErrUnknownPeer)
+		}
+	})
+}
+
+func TestTwoNodeBlindRelayFallback(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mesh := startTestMesh(t, time.Hour)
+	mgmtA := keytable.IPv4(10, 253, 4, 1)
+	mgmtB := keytable.IPv4(10, 253, 4, 2)
+	keyA := testWGKey(50)
+
+	nodeA, err := mesh.EnrollNode(1, keyA, mgmtA, nil, "eu-central")
+	if err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	nodeB, err := mesh.EnrollNode(2, testWGKey(51), mgmtB, nil, "eu-central")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if err := nodeA.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeA.StartWatch() error: %v", err)
+	}
+	if err := nodeB.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeB.StartWatch() error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+	}
+
+	// Normal BlindRelay delivery succeeds in both directions.
+	msg := []byte("blind-relay-encrypted-frame")
+	got, err := nodeA.SendPacket(mgmtA, mgmtB, msg, mockmesh.BlindRelay)
+	if err != nil {
+		t.Fatalf("SendPacket(BlindRelay A->B) error: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("SendPacket(BlindRelay A->B) = %q, want %q", got, msg)
+	}
+
+	reply := []byte("blind-relay-reply")
+	got, err = nodeB.SendPacket(mgmtB, mgmtA, reply, mockmesh.BlindRelay)
+	if err != nil {
+		t.Fatalf("SendPacket(BlindRelay B->A) error: %v", err)
+	}
+	if !bytes.Equal(got, reply) {
+		t.Fatalf("SendPacket(BlindRelay B->A) = %q, want %q", got, reply)
+	}
+
+	// Untrusted relay ciphertext tampering must be rejected by AEAD.
+	mesh.Transport().SetRelayTamperHook(func(pkt *mockmesh.DataPacket) {
+		if len(pkt.Ciphertext) > 0 {
+			pkt.Ciphertext[0] ^= 0xff
+		}
+	})
+	if _, err := nodeA.SendPacket(mgmtA, mgmtB, []byte("tamper-target"), mockmesh.BlindRelay); !errors.Is(err, mockmesh.ErrAEADOpenFailed) {
+		t.Errorf("SendPacket(tampered BlindRelay) error = %v, want %v", err, mockmesh.ErrAEADOpenFailed)
+	}
+	mesh.Transport().SetRelayTamperHook(nil)
+
+	// Revoking node A blocks relayed delivery too.
+	if _, err := mesh.Store().RevokeNode(1); err != nil {
+		t.Fatalf("RevokeNode(1) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 3); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(3) error: %v", err)
+	}
+
+	revokedRelayPkt, err := mockmesh.CraftPacket(keyA, nodeB.PubKey(), mgmtA, mgmtB, []byte("revoked-via-relay"), mockmesh.BlindRelay)
+	if err != nil {
+		t.Fatalf("CraftPacket() error: %v", err)
+	}
+	if _, err := mesh.Transport().TransmitTo(nodeB, revokedRelayPkt); !errors.Is(err, mockmesh.ErrUnknownPeer) {
+		t.Errorf("TransmitTo(BlindRelay, revoked nodeA) error = %v, want %v", err, mockmesh.ErrUnknownPeer)
+	}
+
+	stats := mesh.Transport().Stats()
+	if stats.CoordDataPackets != 0 {
+		t.Errorf("TransportStats.CoordDataPackets = %d, want 0", stats.CoordDataPackets)
+	}
+	if stats.RelayPackets != 4 {
+		t.Errorf("TransportStats.RelayPackets = %d, want 4", stats.RelayPackets)
+	}
+	if stats.DirectPackets != 0 {
+		t.Errorf("TransportStats.DirectPackets = %d, want 0", stats.DirectPackets)
+	}
+}
+
+func TestCoordAPIEndpointsFunctional(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mesh := startTestMesh(t, time.Hour)
+	client := mesh.Client()
+	verifier := mesh.Verifier()
+
+	// 1. GetKeyTable before and after enrollment.
+	initSKT, err := client.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable(initial) error: %v", err)
+	}
+	if initSKT == nil || len(initSKT.CanonicalPayload) == 0 {
+		t.Fatal("GetKeyTable(initial) returned empty signed key table")
+	}
+
+	key1 := testWGKey(60)
+	key2 := testWGKey(61)
+	if _, err := mesh.Store().EnrollNode(1, key1, keytable.IPv4(10, 253, 5, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := mesh.Store().EnrollNode(2, key2, keytable.IPv4(10, 253, 5, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	skt2, err := client.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable(epoch 2) error: %v", err)
+	}
+	kt2, err := verifier.VerifySignedKeyTable(skt2, mesh.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 2) error: %v", err)
+	}
+	if kt2.Epoch != 2 || len(kt2.Peers) != 2 {
+		t.Fatalf("GetKeyTable(epoch 2) got epoch=%d peers=%d, want epoch=2 peers=2", kt2.Epoch, len(kt2.Peers))
+	}
+
+	// 2. WatchKeyTable: concurrent watchers + LastSeenEpoch catchup.
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+
+	const numConcurrentWatchers = 3
+	streams := make([]rcnpb.Coordination_WatchKeyTableClient, numConcurrentWatchers)
+	// Watcher 0 starts at LastSeenEpoch=0 (must catch up immediately to epoch 2).
+	// Watchers 1 and 2 start at LastSeenEpoch=2 (must wait for epoch 3).
+	lastSeenStarts := []uint64{0, 2, 2}
+	for i := range numConcurrentWatchers {
+		s, watchErr := client.WatchKeyTable(watchCtx, &rcnpb.SyncRequest{LastSeenEpoch: lastSeenStarts[i]})
+		if watchErr != nil {
+			t.Fatalf("WatchKeyTable(watcher %d) error: %v", i, watchErr)
+		}
+		streams[i] = s
+	}
+
+	// Watcher 0 must immediately receive epoch 2 catchup.
+	catchupSKT, err := streams[0].Recv()
+	if err != nil {
+		t.Fatalf("watcher 0 catchup Recv() error: %v", err)
+	}
+	catchupKT, err := verifier.VerifySignedKeyTable(catchupSKT, mesh.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(watcher 0 catchup) error: %v", err)
+	}
+	if catchupKT.Epoch != 2 {
+		t.Fatalf("watcher 0 catchup epoch = %d, want 2", catchupKT.Epoch)
+	}
+
+	// Publish epoch 3 via UpdateUnderlay and verify all 3 concurrent watchers receive epoch 3.
+	var wg sync.WaitGroup
+	recvErrs := make([]error, numConcurrentWatchers)
+	recvEpochs := make([]uint64, numConcurrentWatchers)
+	for i := range numConcurrentWatchers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			skt, rErr := streams[idx].Recv()
+			if rErr != nil {
+				recvErrs[idx] = rErr
+				return
+			}
+			kt, vErr := verifier.VerifySignedKeyTable(skt, mesh.Now(), 2)
+			if vErr != nil {
+				recvErrs[idx] = vErr
+				return
+			}
+			recvEpochs[idx] = kt.Epoch
+		}(i)
+	}
+
+	// 3. UpdateUnderlay: auth, unauth, invalid metadata, not-found, invalid underlay.
+	if _, err := client.UpdateUnderlay(ctx, &rcnpb.UpdateUnderlayRequest{}); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("UpdateUnderlay(no auth) code = %v, want Unauthenticated", status.Code(err))
+	}
+	badMetaCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(mockmesh.NodeIDHeader, "0"))
+	if _, err := client.UpdateUnderlay(badMetaCtx, &rcnpb.UpdateUnderlayRequest{}); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("UpdateUnderlay(zero node ID) code = %v, want Unauthenticated", status.Code(err))
+	}
+	if _, err := client.UpdateUnderlay(mockmesh.WithNodeAuth(ctx, 999), &rcnpb.UpdateUnderlayRequest{}); status.Code(err) != codes.NotFound {
+		t.Errorf("UpdateUnderlay(unknown node) code = %v, want NotFound", status.Code(err))
+	}
+	node1Ctx := mockmesh.WithNodeAuth(ctx, 1)
+	if _, err := client.UpdateUnderlay(node1Ctx, &rcnpb.UpdateUnderlayRequest{
+		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "", Port: 51820}},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("UpdateUnderlay(empty host) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.UpdateUnderlay(node1Ctx, &rcnpb.UpdateUnderlayRequest{
+		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.9", Port: 70000}},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("UpdateUnderlay(port > 65535) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.UpdateUnderlay(node1Ctx, &rcnpb.UpdateUnderlayRequest{
+		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.9", Port: 51820}},
+	}); err != nil {
+		t.Fatalf("UpdateUnderlay(valid) error: %v", err)
+	}
+
+	wg.Wait()
+	for i := range numConcurrentWatchers {
+		if recvErrs[i] != nil {
+			t.Fatalf("concurrent watcher %d error: %v", i, recvErrs[i])
+		}
+		if recvEpochs[i] != 3 {
+			t.Errorf("concurrent watcher %d epoch = %d, want 3", i, recvEpochs[i])
+		}
+	}
+	watchCancel()
+
+	// 4. RotateKey: unauth, bad-key-len, not-found, reused-key, and valid rotation.
+	freshKey := testWGKey(62)
+	if _, err := client.RotateKey(ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: freshKey[:]}); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("RotateKey(unauth) code = %v, want Unauthenticated", status.Code(err))
+	}
+	for _, badLen := range []int{0, 16, 33} {
+		if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: make([]byte, badLen)}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("RotateKey(key len %d) code = %v, want InvalidArgument", badLen, status.Code(err))
+		}
+	}
+	if _, err := client.RotateKey(mockmesh.WithNodeAuth(ctx, 999), &rcnpb.RotateKeyRequest{NewWgPublicKey: freshKey[:]}); status.Code(err) != codes.NotFound {
+		t.Errorf("RotateKey(unknown node) code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key2[:]}); status.Code(err) != codes.AlreadyExists {
+		t.Errorf("RotateKey(other node's active key) code = %v, want AlreadyExists", status.Code(err))
+	}
+
+	rotResp, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: freshKey[:]})
+	if err != nil {
+		t.Fatalf("RotateKey(valid) error: %v", err)
+	}
+	rotKT, err := verifier.VerifySignedKeyTable(rotResp.LatestTable, mesh.Now(), 3)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(RotateKey response) error: %v", err)
+	}
+	if rotKT.Epoch != 4 {
+		t.Errorf("RotateKey response epoch = %d, want 4", rotKT.Epoch)
+	}
+	// Rotating back to the just-revoked key1 must be rejected with AlreadyExists.
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1[:]}); status.Code(err) != codes.AlreadyExists {
+		t.Errorf("RotateKey(revoked key1) code = %v, want AlreadyExists", status.Code(err))
+	}
+}
+
+type fullStackClock struct {
+	mu  sync.RWMutex
+	now time.Time
+}
+
+func (c *fullStackClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.now
+}
+
+func (c *fullStackClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+type restartableSQLiteCoord struct {
+	t          *testing.T
+	dbPath     string
+	signerPath string
+	leaseTTL   time.Duration
+	clock      *fullStackClock
+
+	mu         sync.RWMutex
+	lis        *bufconn.Listener
+	store      *store.SQLiteStore
+	grpcServer *grpc.Server
+	serveDone  chan struct{}
+}
+
+func (c *restartableSQLiteCoord) dial(ctx context.Context, _ string) (net.Conn, error) {
+	c.mu.RLock()
+	lis := c.lis
+	c.mu.RUnlock()
+	if lis == nil {
+		return nil, net.ErrClosed
+	}
+	return lis.DialContext(ctx)
+}
+
+func (c *restartableSQLiteCoord) start() {
+	c.t.Helper()
+
+	signer, err := keytable.LoadSignerV1(c.signerPath)
+	if err != nil {
+		c.t.Fatalf("LoadSignerV1(%q) error: %v", c.signerPath, err)
+	}
+	st, err := store.NewSQLiteStore(c.dbPath, signer, c.leaseTTL, c.clock.Now)
+	if err != nil {
+		c.t.Fatalf("NewSQLiteStore(%q) error: %v", c.dbPath, err)
+	}
+	srv, err := server.New(st, mockmesh.MetadataAuthenticator{}, server.WithClock(c.clock.Now))
+	if err != nil {
+		_ = st.Close() // Best-effort cleanup on server init failure.
+		c.t.Fatalf("server.New() error: %v", err)
+	}
+
+	lis := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	srv.Register(grpcServer)
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		if serveErr := grpcServer.Serve(lis); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			return
+		}
+	}()
+
+	c.mu.Lock()
+	c.lis = lis
+	c.store = st
+	c.grpcServer = grpcServer
+	c.serveDone = serveDone
+	c.mu.Unlock()
+}
+
+func (c *restartableSQLiteCoord) stop() {
+	c.t.Helper()
+
+	c.mu.Lock()
+	lis := c.lis
+	st := c.store
+	grpcServer := c.grpcServer
+	serveDone := c.serveDone
+	c.lis = nil
+	c.store = nil
+	c.grpcServer = nil
+	c.serveDone = nil
+	c.mu.Unlock()
+
+	if grpcServer != nil {
+		grpcServer.Stop()
+	}
+	if lis != nil {
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			c.t.Errorf("bufconn.Close() error: %v", err)
+		}
+	}
+	if serveDone != nil {
+		<-serveDone
+	}
+	if st != nil {
+		if err := st.Close(); err != nil {
+			c.t.Errorf("SQLiteStore.Close() error: %v", err)
+		}
+	}
+}
+
+func (c *restartableSQLiteCoord) Store() *store.SQLiteStore {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.store
+}
+
+func TestTwoNodeFullStackSQLiteCoordAndEndpointSyncers(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	// Persist authority signing & verification keys to disk in t.TempDir().
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	pubKeyPath := filepath.Join(tmpDir, "coord-pubkey-v1.json")
+	generatedSigner, err := keytable.GenerateSignerV1("coord-fullstack-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, generatedSigner); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	if err := keytable.SavePublicKeyV1(pubKeyPath, generatedSigner.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+
+	pinnedPub, err := keytable.LoadPublicKeyV1(pubKeyPath)
+	if err != nil {
+		t.Fatalf("LoadPublicKeyV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pinnedPub)
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error: %v", err)
+		}
+	})
+
+	coordClient := rcnpb.NewCoordinationClient(conn)
+	ipAllocClient := rcnpb.NewIPAllocationClient(conn)
+
+	// Open separate endpoint SQLite DBs and MemoryBackends for Node A and Node B.
+	dbAPath := filepath.Join(tmpDir, "endpoint-a.db")
+	dbBPath := filepath.Join(tmpDir, "endpoint-b.db")
+	dbA, err := db.New(dbAPath)
+	if err != nil {
+		t.Fatalf("db.New(A) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dbA.Close(); err != nil {
+			t.Errorf("dbA.Close() error: %v", err)
+		}
+	})
+	dbB, err := db.New(dbBPath)
+	if err != nil {
+		t.Fatalf("db.New(B) error: %v", err)
+	}
+
+	backendA := wireguard.NewMemoryBackend()
+	pubA, err := backendA.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("backendA.EnsureKeyPair() error: %v", err)
+	}
+	backendB := wireguard.NewMemoryBackend()
+	pubB, err := backendB.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("backendB.EnsureKeyPair() error: %v", err)
+	}
+
+	syncerA, err := syncer.New(syncer.Config{
+		Client:           coordClient,
+		Verifier:         verifier,
+		Backend:          backendA,
+		DB:               dbA,
+		SelfPubKey:       pubA,
+		Now:              clk.Now,
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(A) error: %v", err)
+	}
+	syncerB, err := syncer.New(syncer.Config{
+		Client:           coordClient,
+		Verifier:         verifier,
+		Backend:          backendB,
+		DB:               dbB,
+		SelfPubKey:       pubB,
+		Now:              clk.Now,
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(B) error: %v", err)
+	}
+
+	ctxA, cancelA := context.WithCancel(ctx)
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		_ = syncerA.Run(ctxA) // Exits with context.Canceled on cancelA.
+	}()
+	t.Cleanup(func() {
+		cancelA()
+		<-doneA
+	})
+
+	ctxB, cancelB := context.WithCancel(ctx)
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		_ = syncerB.Run(ctxB) // Exits with context.Canceled on cancelB.
+	}()
+	t.Cleanup(func() {
+		cancelB()
+		<-doneB
+	})
+
+	// Step 1: Enroll Node A and Node B -> both Syncers converge to epoch 2.
+	mgmtA := keytable.IPv4(10, 253, 10, 1)
+	mgmtB := keytable.IPv4(10, 253, 10, 2)
+	if _, err := coord.Store().EnrollNode(1, pubA, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	sktEpoch2, err := coord.Store().EnrollNode(2, pubB, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	if err := syncerA.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("syncerA.WaitForEpoch(2) error: %v", err)
+	}
+	if err := syncerB.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("syncerB.WaitForEpoch(2) error: %v", err)
+	}
+
+	peerBOnA, ok := backendA.PeerByKey(pubB)
+	if !ok || !slices.Equal(peerBOnA.AllowedIPs, []uint32{mgmtB}) {
+		t.Fatalf("backendA peer B = (%+v, %v), want AllowedIPs=[%s]", peerBOnA, ok, keytable.FormatIPv4(mgmtB))
+	}
+	peerAOnB, ok := backendB.PeerByKey(pubA)
+	if !ok || !slices.Equal(peerAOnB.AllowedIPs, []uint32{mgmtA}) {
+		t.Fatalf("backendB peer A = (%+v, %v), want AllowedIPs=[%s]", peerAOnB, ok, keytable.FormatIPv4(mgmtA))
+	}
+
+	// Step 2: Node A requests a client IP over gRPC -> 10.128.0.1 allocated (epoch 3).
+	nodeACtx := mockmesh.WithNodeAuth(ctx, 1)
+	allocResp, err := ipAllocClient.Request(nodeACtx, &rcnpb.Nothing{})
+	if err != nil {
+		t.Fatalf("IPAllocation.Request(A) error: %v", err)
+	}
+	wantClientIP := keytable.IPv4(10, 128, 0, 1)
+	if allocResp.GetAllocation().GetAddress() != wantClientIP {
+		t.Fatalf("IPAllocation.Request(A) = %s, want %s", keytable.FormatIPv4(allocResp.GetAllocation().GetAddress()), keytable.FormatIPv4(wantClientIP))
+	}
+
+	if err := syncerA.WaitForEpoch(ctx, 3); err != nil {
+		t.Fatalf("syncerA.WaitForEpoch(3) error: %v", err)
+	}
+	if err := syncerB.WaitForEpoch(ctx, 3); err != nil {
+		t.Fatalf("syncerB.WaitForEpoch(3) error: %v", err)
+	}
+	peerAOnB, ok = backendB.PeerByKey(pubA)
+	if !ok || !slices.Equal(peerAOnB.AllowedIPs, []uint32{mgmtA, wantClientIP}) {
+		t.Fatalf("backendB peer A after Request = (%+v, %v), want AllowedIPs=[%s, %s]",
+			peerAOnB, ok, keytable.FormatIPv4(mgmtA), keytable.FormatIPv4(wantClientIP))
+	}
+
+	// Step 3: Restart coord SQLiteStore (Close -> NewSQLiteStore), verify monotonic
+	// epoch continuity, then call IPAllocation.GetAll + Release over gRPC.
+	coord.stop()
+	coord.start()
+	conn.ResetConnectBackoff()
+
+	latestAfterRestart, err := verifier.VerifySignedKeyTable(coord.Store().Latest(), clk.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(restarted coord Latest) error: %v", err)
+	}
+	if latestAfterRestart.Epoch != 3 {
+		t.Fatalf("restarted coord epoch = %d, want 3", latestAfterRestart.Epoch)
+	}
+
+	getAllStream, err := ipAllocClient.GetAll(nodeACtx, &rcnpb.Nothing{})
+	if err != nil {
+		t.Fatalf("IPAllocation.GetAll(A) error: %v", err)
+	}
+	var gotAllocs []uint32
+	for {
+		item, recvErr := getAllStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("IPAllocation.GetAll.Recv() error: %v", recvErr)
+		}
+		gotAllocs = append(gotAllocs, item.GetAllocation().GetAddress())
+	}
+	if !slices.Equal(gotAllocs, []uint32{wantClientIP}) {
+		t.Fatalf("IPAllocation.GetAll(A) = %v, want [%s]", gotAllocs, keytable.FormatIPv4(wantClientIP))
+	}
+
+	if _, err := ipAllocClient.Release(nodeACtx, &rcnpb.ReleaseRequest{
+		Address: &rcnpb.Ipv4Address{Address: wantClientIP},
+	}); err != nil {
+		t.Fatalf("IPAllocation.Release(A) error: %v", err)
+	}
+	if err := syncerB.WaitForEpoch(ctx, 4); err != nil {
+		t.Fatalf("syncerB.WaitForEpoch(4) after restart+release error: %v", err)
+	}
+	peerAOnB, ok = backendB.PeerByKey(pubA)
+	if !ok || !slices.Equal(peerAOnB.AllowedIPs, []uint32{mgmtA}) {
+		t.Fatalf("backendB peer A after Release = (%+v, %v), want only mgmt IP %s", peerAOnB, ok, keytable.FormatIPv4(mgmtA))
+	}
+
+	// Step 4: Partition Node B, revoke Node A on coord (epoch 5), advance clock
+	// past LEASE_TTL, and verify Node B purges fail-closed + persists anti-rollback epoch.
+	cancelB()
+	<-doneB
+
+	if _, err := coord.Store().RevokeNode(1); err != nil {
+		t.Fatalf("RevokeNode(1) error: %v", err)
+	}
+
+	clk.Advance(leaseTTL + time.Second)
+	expired, err := syncerB.CheckLease()
+	if err != nil || !expired {
+		t.Fatalf("syncerB.CheckLease() = (%v, %v), want (true, nil)", expired, err)
+	}
+	if got := backendB.Peers(); len(got) != 0 {
+		t.Fatalf("backendB.Peers() after lease expiry = %+v, want empty (fail-closed)", got)
+	}
+	if got := backendB.PurgeCount(); got < 1 {
+		t.Fatalf("backendB.PurgeCount() = %d, want >= 1", got)
+	}
+	if st := syncerB.Status(); !st.LeaseExpired || st.PeerCount != 0 {
+		t.Fatalf("syncerB.Status() after lease expiry = %+v, want LeaseExpired=true PeerCount=0", st)
+	}
+
+	// Restart Node B's SQLite DB and Syncer and verify persisted last_seen_epoch = 4
+	// survives restart and rejects replayed older epoch 2.
+	if err := dbB.Close(); err != nil {
+		t.Fatalf("dbB.Close() error: %v", err)
+	}
+	dbB2, err := db.New(dbBPath)
+	if err != nil {
+		t.Fatalf("db.New(B restart) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dbB2.Close(); err != nil {
+			t.Errorf("dbB2.Close() error: %v", err)
+		}
+	})
+	syncerB2, err := syncer.New(syncer.Config{
+		Client:           coordClient,
+		Verifier:         verifier,
+		Backend:          backendB,
+		DB:               dbB2,
+		SelfPubKey:       pubB,
+		Now:              clk.Now,
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(B restart) error: %v", err)
+	}
+	if got := syncerB2.Status().Epoch; got != 4 {
+		t.Fatalf("restarted syncerB2.Status().Epoch = %d, want 4", got)
+	}
+	if err := syncerB2.ApplySignedTable(sktEpoch2); !errors.Is(err, keytable.ErrEpochRollback) {
+		t.Errorf("restarted syncerB2.ApplySignedTable(epoch 2) error = %v, want %v", err, keytable.ErrEpochRollback)
+	}
+
+	// Step 5: Reconnect restarted Node B and publish RefreshLease (epoch 6) ->
+	// Node B converges to epoch 6 with revoked Node A absent.
+	ctxB2, cancelB2 := context.WithCancel(ctx)
+	doneB2 := make(chan struct{})
+	go func() {
+		defer close(doneB2)
+		_ = syncerB2.Run(ctxB2) // Exits with context.Canceled on cancelB2.
+	}()
+	t.Cleanup(func() {
+		cancelB2()
+		<-doneB2
+	})
+
+	if _, err := coord.Store().RefreshLease(); err != nil {
+		t.Fatalf("RefreshLease() error: %v", err)
+	}
+	if err := syncerB2.WaitForEpoch(ctx, 6); err != nil {
+		t.Fatalf("syncerB2.WaitForEpoch(6) error: %v", err)
+	}
+	if got := backendB.Peers(); len(got) != 0 {
+		t.Fatalf("backendB.Peers() after post-revocation convergence = %+v, want empty (Node A revoked)", got)
+	}
+	if st := syncerB2.Status(); st.Epoch != 6 || st.LeaseExpired || st.PeerCount != 0 {
+		t.Fatalf("syncerB2.Status() after convergence = %+v, want Epoch=6 LeaseExpired=false PeerCount=0", st)
+	}
+}
+
+func TestTwoNodeOptionAMLKEMCommitmentAndWireGuardPSK(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	tmpDir := t.TempDir()
+	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signerPath := filepath.Join(tmpDir, "coord-signer-v1.json")
+	signer, err := keytable.GenerateSignerV1("coord-option-a-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(signerPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	coord := &restartableSQLiteCoord{
+		t:          t,
+		dbPath:     filepath.Join(tmpDir, "coord-option-a.db"),
+		signerPath: signerPath,
+		leaseTTL:   leaseTTL,
+		clock:      clk,
+	}
+	coord.start()
+	t.Cleanup(coord.stop)
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(coord.dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error: %v", err)
+		}
+	})
+	coordClient := rcnpb.NewCoordinationClient(conn)
+
+	// Generate real WireGuard and ML-KEM-1024 keypairs on Node A and Node B
+	// (persisted through each endpoint's SQLite DB via EnsureMLKEMKeyPair).
+	dbA, err := db.New(filepath.Join(tmpDir, "endpoint-a.db"))
+	if err != nil {
+		t.Fatalf("db.New(A) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dbA.Close(); err != nil {
+			t.Errorf("dbA.Close() error: %v", err)
+		}
+	})
+	dbB, err := db.New(filepath.Join(tmpDir, "endpoint-b.db"))
+	if err != nil {
+		t.Fatalf("db.New(B) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dbB.Close(); err != nil {
+			t.Errorf("dbB.Close() error: %v", err)
+		}
+	})
+
+	kpA, err := wireguard.EnsureMLKEMKeyPair(dbA)
+	if err != nil {
+		t.Fatalf("EnsureMLKEMKeyPair(A) error: %v", err)
+	}
+	kpB, err := wireguard.EnsureMLKEMKeyPair(dbB)
+	if err != nil {
+		t.Fatalf("EnsureMLKEMKeyPair(B) error: %v", err)
+	}
+	rogueKP, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(rogue) error: %v", err)
+	}
+
+	wgBackendA := wireguard.NewMemoryBackend()
+	pubA, err := wgBackendA.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("wgBackendA.EnsureKeyPair() error: %v", err)
+	}
+	wgBackendB := wireguard.NewMemoryBackend()
+	pubB, err := wgBackendB.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("wgBackendB.EnsureKeyPair() error: %v", err)
+	}
+
+	// Step 1: In-person NOC enrollment on SQLiteStore with WireGuard public keys
+	// and 32-byte SHA-256(mlkem_public_key) commitments.
+	mgmtA := keytable.IPv4(10, 253, 20, 1)
+	mgmtB := keytable.IPv4(10, 253, 20, 2)
+	if _, err := coord.Store().EnrollNode(1, pubA, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.21", Port: 51820}}, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(1, kpA.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
+	}
+	if _, err := coord.Store().EnrollNode(2, pubB, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.22", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if _, err := coord.Store().SetMLKEMCommitment(2, kpB.CommitmentSHA256()); err != nil {
+		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
+	}
+
+	// Start live WatchKeyTable streams for both Node A and Node B from epoch 0.
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+
+	streamA, err := coordClient.WatchKeyTable(watchCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTable(A) error: %v", err)
+	}
+	streamB, err := coordClient.WatchKeyTable(watchCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTable(B) error: %v", err)
+	}
+
+	waitForTable := func(
+		t *testing.T,
+		name string,
+		stream rcnpb.Coordination_WatchKeyTableClient,
+		lastSeen *uint64,
+		wantEpoch uint64,
+	) *rcnpb.KeyTable {
+		t.Helper()
+		for {
+			skt, recvErr := stream.Recv()
+			if recvErr != nil {
+				t.Fatalf("%s WatchKeyTable.Recv() error: %v", name, recvErr)
+			}
+			kt, verifyErr := verifier.VerifySignedKeyTable(skt, clk.Now(), *lastSeen)
+			if verifyErr != nil {
+				t.Fatalf("%s VerifySignedKeyTable(lastSeen=%d) error: %v", name, *lastSeen, verifyErr)
+			}
+			*lastSeen = kt.Epoch
+			if kt.Epoch >= wantEpoch {
+				return kt
+			}
+		}
+	}
+
+	var lastSeenA, lastSeenB uint64
+	_ = waitForTable(t, "NodeA", streamA, &lastSeenA, 4)
+	_ = waitForTable(t, "NodeB", streamB, &lastSeenB, 4)
+
+	// Step 2: Node A attempting RegisterMLKEMKey with a mismatched key MUST fail
+	// with codes.PermissionDenied.
+	nodeACtx := mockmesh.WithNodeAuth(ctx, 1)
+	nodeBCtx := mockmesh.WithNodeAuth(ctx, 2)
+	if _, err := coordClient.RegisterMLKEMKey(nodeACtx, &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: rogueKP.EncapsulationKeyBytes(),
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("RegisterMLKEMKey(Node A wrong key) code = %v, want PermissionDenied", status.Code(err))
+	}
+
+	// Step 3: Both Node A and Node B register their real 1,568-byte ML-KEM-1024
+	// encapsulation keys -> epochs 5 and 6.
+	if _, err := coordClient.RegisterMLKEMKey(nodeACtx, &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: kpA.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(Node A valid) error: %v", err)
+	}
+	if _, err := coordClient.RegisterMLKEMKey(nodeBCtx, &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: kpB.EncapsulationKeyBytes(),
+	}); err != nil {
+		t.Fatalf("RegisterMLKEMKey(Node B valid) error: %v", err)
+	}
+
+	ktA := waitForTable(t, "NodeA", streamA, &lastSeenA, 6)
+	ktB := waitForTable(t, "NodeB", streamB, &lastSeenB, 6)
+	watchCancel()
+
+	idxA, err := keytable.BuildIndex(ktA)
+	if err != nil {
+		t.Fatalf("BuildIndex(ktA) error: %v", err)
+	}
+	idxB, err := keytable.BuildIndex(ktB)
+	if err != nil {
+		t.Fatalf("BuildIndex(ktB) error: %v", err)
+	}
+
+	peerBSeenByA, ok := idxA.ByNode(2)
+	if !ok {
+		t.Fatal("Node A KeyTable missing Node B")
+	}
+	peerASeenByB, ok := idxB.ByNode(1)
+	if !ok {
+		t.Fatal("Node B KeyTable missing Node A")
+	}
+
+	var commitBFromA, commitAFromB [pqpsk.CommitmentSize]byte
+	copy(commitBFromA[:], peerBSeenByA.MlkemPubkeySha256)
+	copy(commitAFromB[:], peerASeenByB.MlkemPubkeySha256)
+
+	ekBVerified, err := pqpsk.VerifyCommitment(peerBSeenByA.MlkemPublicKey, commitBFromA)
+	if err != nil {
+		t.Fatalf("Node A VerifyCommitment(Node B) error: %v", err)
+	}
+	ekAVerified, err := pqpsk.VerifyCommitment(peerASeenByB.MlkemPublicKey, commitAFromB)
+	if err != nil {
+		t.Fatalf("Node B VerifyCommitment(Node A) error: %v", err)
+	}
+
+	// Step 4: Direct P2P mutual ML-KEM-1024 handshake (Initiate -> Respond -> Finalize).
+	idA := pqpsk.PeerIdentity{WGPublicKey: pubA, MLKEMCommitment: kpA.CommitmentSHA256()}
+	idB := pqpsk.PeerIdentity{WGPublicKey: pubB, MLKEMCommitment: kpB.CommitmentSHA256()}
+
+	ssAB, ctAB, err := pqpsk.Initiate(ekBVerified)
+	if err != nil {
+		t.Fatalf("pqpsk.Initiate(A->B) error: %v", err)
+	}
+	ctBA, pskB, err := pqpsk.Respond(kpB, ekAVerified, ctAB, idB, idA, ktB.Epoch)
+	if err != nil {
+		t.Fatalf("pqpsk.Respond(B) error: %v", err)
+	}
+	pskA, err := pqpsk.Finalize(kpA, ssAB, ctBA, idA, idB, ktA.Epoch)
+	if err != nil {
+		t.Fatalf("pqpsk.Finalize(A) error: %v", err)
+	}
+	if pskA != pskB {
+		t.Fatalf("pairwise PSK mismatch: pskA=%x pskB=%x", pskA, pskB)
+	}
+	if pskA == ([pqpsk.PSKSize]byte{}) {
+		t.Fatal("derived pairwise PSK is all-zero")
+	}
+
+	// Step 5: Install PSK into reconciled WireGuard PeerConfig and verify RenderWGConfig.
+	reconciledA, err := wireguard.Reconcile(ktA, pubA)
+	if err != nil {
+		t.Fatalf("wireguard.Reconcile(A) error: %v", err)
+	}
+	if len(reconciledA) != 1 || reconciledA[0].NodeID != 2 {
+		t.Fatalf("reconciledA = %+v, want single peer Node 2", reconciledA)
+	}
+	reconciledA[0].PresharedKey = pskA
+	if err := wgBackendA.ApplyPeers(reconciledA); err != nil {
+		t.Fatalf("wgBackendA.ApplyPeers() error: %v", err)
+	}
+
+	wgCfg := wireguard.RenderWGConfig("dGVzdC1wcml2YXRlLWtleQ==", wgBackendA.Peers())
+	wantPSKLine := "PresharedKey = " + base64.StdEncoding.EncodeToString(pskA[:])
+	if !strings.Contains(wgCfg, wantPSKLine) {
+		t.Fatalf("RenderWGConfig() missing %q:\n%s", wantPSKLine, wgCfg)
+	}
+}

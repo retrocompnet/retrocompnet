@@ -1,0 +1,41 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "server",
+    srcs = [
+        "ipalloc.go",
+        "server.go",
+    ],
+    importpath = "retrocomp.network/coord/server",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
+    name = "server_test",
+    srcs = [
+        "generative_test.go",
+        "ipalloc_test.go",
+        "server_test.go",
+    ],
+    deps = [
+        ":server",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_grpc//test/bufconn",
+    ],
+)

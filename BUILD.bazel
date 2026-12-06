@@ -1,4 +1,4 @@
 load("@gazelle//:def.bzl", "gazelle")
 
-# gazelle:prefix gazelle
+# gazelle:prefix retrocomp.network
 gazelle(name = "gazelle")

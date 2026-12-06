@@ -1,0 +1,828 @@
+// Package store implements the coordination state machine for the Retrocomp
+// Network (RCN) Central Coordination Server, matching the server transitions
+// and safety invariants in formal/DistributedNetwork.v and
+// formal/AllocationTTL.v. Both an in-memory Store (MemoryStore) and a durable
+// SQLite-backed Store (SQLiteStore) are provided.
+package store
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/mlkem"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
+)
+
+const (
+	firstClientHostIP uint32 = 10<<24 | 128<<16 | 0<<8 | 1
+	lastClientHostIP  uint32 = 10<<24 | 191<<16 | 255<<8 | 254
+)
+
+// Store operation sentinel errors.
+var (
+	ErrInvalidConfig      = errors.New("store: invalid configuration")
+	ErrInvalidNodeID      = errors.New("store: node_id must be non-zero")
+	ErrNodeExists         = errors.New("store: node_id already enrolled")
+	ErrNodeNotFound       = errors.New("store: node_id not found")
+	ErrKeyAlreadyUsed     = errors.New("store: wg_public_key was already enrolled or revoked")
+	ErrInvalidIP          = errors.New("store: overlay IP is outside the required subnet")
+	ErrIPInUse            = errors.New("store: overlay IP is already allocated")
+	ErrIPNotOwned         = errors.New("store: client IP is not owned by node")
+	ErrInvalidUnderlay    = errors.New("store: invalid underlay endpoint")
+	ErrQuotaExceeded      = errors.New("store: node client IP allocation quota exceeded")
+	ErrSubnetExhausted    = errors.New("store: client subnet has no available IP addresses")
+	ErrAllocationNotFound = errors.New("store: client IP allocation not found")
+	ErrInvalidInput       = errors.New("store: invalid input")
+	ErrCommitmentMismatch = errors.New("store: mlkem_public_key does not match enrolled SHA-256 commitment")
+	ErrNoMLKEMCommitment  = errors.New("store: node has no enrolled ML-KEM-1024 commitment")
+	ErrCommitmentInUse    = errors.New("store: mlkem_pubkey_sha256 commitment is already assigned to another peer")
+	ErrMLKEMKeyInUse      = errors.New("store: mlkem_public_key is already registered by another peer")
+)
+
+// AllocationInfo records metadata for a single client overlay IP allocation.
+type AllocationInfo struct {
+	Address         uint32
+	NodeID          uint64
+	AllocatedAt     time.Time
+	BucketIdx       int
+	LastEvaluatedAt time.Time
+}
+
+// RevocationRecord records a permanently revoked WireGuard static public key.
+type RevocationRecord struct {
+	WGPublicKey [keytable.WGKeySize]byte
+	Epoch       uint64
+	RevokedAt   time.Time
+}
+
+// Store is the persistence and state-machine contract for the RCN Central
+// Coordination Server. All implementations must be safe for concurrent use.
+type Store interface {
+	EnrollNode(nodeID uint64, wgPubKey [32]byte, mgmtIP uint32, underlays []*rcnpb.UnderlayEndpoint, relayRegion string) (*rcnpb.SignedKeyTable, error)
+	AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error)
+	AllocateNextClientIP(nodeID uint64, maxPerNode int) (AllocationInfo, *rcnpb.SignedKeyTable, error)
+	ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error)
+	ListAllocations(nodeID uint64) ([]AllocationInfo, error)
+	EvaluateAllocationTTL(clientIP uint32, pktCount, pingsOK, pingsTotal uint64) (deallocated bool, nextBucketIdx int, signed *rcnpb.SignedKeyTable, err error)
+	UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayEndpoint) (*rcnpb.SignedKeyTable, error)
+	SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*rcnpb.SignedKeyTable, error)
+	RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnpb.SignedKeyTable, error)
+	RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error)
+	RotateKey(nodeID uint64, newWGPubKey [32]byte) (*rcnpb.SignedKeyTable, error)
+	RefreshLease() (*rcnpb.SignedKeyTable, error)
+	Latest() *rcnpb.SignedKeyTable
+	IsRevoked(wgPubKey [32]byte) (epoch uint64, revokedAt time.Time, ok bool)
+	ListPeers() ([]*rcnpb.PeerRecord, error)
+	ListRevoked() ([]RevocationRecord, error)
+	Subscribe() (<-chan *rcnpb.SignedKeyTable, func())
+	Close() error
+}
+
+var _ Store = (*MemoryStore)(nil)
+
+type revocationEntry struct {
+	epoch     uint64
+	revokedAt time.Time
+}
+
+// MemoryStore is a concurrency-safe in-memory coordination store that produces
+// epoch-monotonic, time-leased CRYPTO_SUITE_VERSION_V1 SignedKeyTables and fans
+// snapshots out to active watch subscribers without blocking mutations.
+type MemoryStore struct {
+	signer   *keytable.SignerV1
+	leaseTTL time.Duration
+	now      func() time.Time
+
+	mu          sync.RWMutex
+	epoch       uint64
+	peers       map[uint64]*rcnpb.PeerRecord
+	allocations map[uint32]AllocationInfo
+	everNodes   map[uint64]struct{}
+	everKeys    map[[keytable.WGKeySize]byte]struct{}
+	revoked     map[[keytable.WGKeySize]byte]revocationEntry
+	latest      *rcnpb.SignedKeyTable
+	subs        map[uint64]chan *rcnpb.SignedKeyTable
+	nextSubID   uint64
+}
+
+// NewMemoryStore initializes a MemoryStore at epoch 0 with an empty signed
+// KeyTable stamped at [now(), now()+leaseTTL]. If now is nil, time.Now is used.
+func NewMemoryStore(signer *keytable.SignerV1, leaseTTL time.Duration, now func() time.Time) (*MemoryStore, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("%w: signer is required", ErrInvalidConfig)
+	}
+	if leaseTTL <= 0 {
+		return nil, fmt.Errorf("%w: leaseTTL must be positive", ErrInvalidConfig)
+	}
+	if now == nil {
+		now = time.Now
+	}
+
+	s := &MemoryStore{
+		signer:      signer,
+		leaseTTL:    leaseTTL,
+		now:         now,
+		peers:       make(map[uint64]*rcnpb.PeerRecord),
+		allocations: make(map[uint32]AllocationInfo),
+		everNodes:   make(map[uint64]struct{}),
+		everKeys:    make(map[[keytable.WGKeySize]byte]struct{}),
+		revoked:     make(map[[keytable.WGKeySize]byte]revocationEntry),
+		subs:        make(map[uint64]chan *rcnpb.SignedKeyTable),
+	}
+
+	ts := s.now().UTC().Truncate(time.Second)
+	initTable := &rcnpb.KeyTable{
+		Epoch:         0,
+		IssuedAtUnix:  ts.Unix(),
+		ExpiresAtUnix: ts.Add(s.leaseTTL).Unix(),
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+	}
+	signed, err := s.signer.SignKeyTable(initTable)
+	if err != nil {
+		return nil, fmt.Errorf("sign initial key table: %w", err)
+	}
+	s.latest = signed
+	return s, nil
+}
+
+// EnrollNode enrolls a new node with a fresh nodeID, a never-before-used
+// WireGuard public key, and an unused management overlay IP (Step_EnrollNode).
+func (s *MemoryStore) EnrollNode(
+	nodeID uint64,
+	wgPubKey [keytable.WGKeySize]byte,
+	mgmtIP uint32,
+	underlays []*rcnpb.UnderlayEndpoint,
+	relayRegion string,
+) (*rcnpb.SignedKeyTable, error) {
+	if nodeID == 0 {
+		return nil, ErrInvalidNodeID
+	}
+	if !keytable.IsMgmtIP(mgmtIP) {
+		return nil, fmt.Errorf("%w: %s is not in management subnet", ErrInvalidIP, keytable.FormatIPv4(mgmtIP))
+	}
+	clonedUnderlays, err := cloneUnderlays(underlays)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.everNodes[nodeID]; exists {
+		return nil, fmt.Errorf("%w: %d", ErrNodeExists, nodeID)
+	}
+	if _, used := s.everKeys[wgPubKey]; used {
+		return nil, ErrKeyAlreadyUsed
+	}
+	if !s.ipUnusedLocked(mgmtIP) {
+		return nil, fmt.Errorf("%w: %s", ErrIPInUse, keytable.FormatIPv4(mgmtIP))
+	}
+
+	rec := &rcnpb.PeerRecord{
+		NodeId:            nodeID,
+		WgPublicKey:       append([]byte(nil), wgPubKey[:]...),
+		MgmtIp:            &rcnpb.Ipv4Address{Address: mgmtIP},
+		UnderlayEndpoints: clonedUnderlays,
+		RelayRegion:       relayRegion,
+	}
+
+	candidatePeers := s.snapshotPeersLocked()
+	candidatePeers = append(candidatePeers, proto.Clone(rec).(*rcnpb.PeerRecord))
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = rec
+	s.everNodes[nodeID] = struct{}{}
+	s.everKeys[wgPubKey] = struct{}{}
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// AllocateClientIP assigns an unused client overlay IP (10.128.0.0/10) to an
+// enrolled node (Step_AllocateClientIP).
+func (s *MemoryStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error) {
+	if !keytable.IsClientIP(clientIP) {
+		return nil, fmt.Errorf("%w: %s is not in client subnet", ErrInvalidIP, keytable.FormatIPv4(clientIP))
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	if !s.ipUnusedLocked(clientIP) {
+		return nil, fmt.Errorf("%w: %s", ErrIPInUse, keytable.FormatIPv4(clientIP))
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.ClientIps = append(updated.ClientIps, &rcnpb.Ipv4Address{Address: clientIP})
+	sortPeerClientIPs(updated)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, ts, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.allocations[clientIP] = AllocationInfo{
+		Address:         clientIP,
+		NodeID:          nodeID,
+		AllocatedAt:     ts,
+		BucketIdx:       0,
+		LastEvaluatedAt: ts,
+	}
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// AllocateNextClientIP picks the lowest unused client host IP starting at
+// 10.128.0.1 and assigns it to nodeID. If maxPerNode > 0 and nodeID already
+// holds at least maxPerNode client IPs, ErrQuotaExceeded is returned.
+func (s *MemoryStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (AllocationInfo, *rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return AllocationInfo{}, nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	if maxPerNode > 0 && len(peer.ClientIps) >= maxPerNode {
+		return AllocationInfo{}, nil, fmt.Errorf("%w: node %d already holds %d/%d client IPs", ErrQuotaExceeded, nodeID, len(peer.ClientIps), maxPerNode)
+	}
+
+	var nextIP uint32
+	found := false
+	for candidate := firstClientHostIP; candidate <= lastClientHostIP; candidate++ {
+		if _, used := s.allocations[candidate]; !used {
+			nextIP = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return AllocationInfo{}, nil, ErrSubnetExhausted
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.ClientIps = append(updated.ClientIps, &rcnpb.Ipv4Address{Address: nextIP})
+	sortPeerClientIPs(updated)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, ts, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return AllocationInfo{}, nil, err
+	}
+
+	info := AllocationInfo{
+		Address:         nextIP,
+		NodeID:          nodeID,
+		AllocatedAt:     ts,
+		BucketIdx:       0,
+		LastEvaluatedAt: ts,
+	}
+	s.peers[nodeID] = updated
+	s.allocations[nextIP] = info
+	s.commitLocked(newEpoch, signed)
+	return info, cloneSignedKeyTable(signed), nil
+}
+
+// ReleaseClientIP releases a client overlay IP currently owned by nodeID
+// (Step_ReleaseClientIP).
+func (s *MemoryStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+
+	idx := -1
+	for i, cip := range peer.ClientIps {
+		if cip.Address == clientIP {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: node %d does not own %s", ErrIPNotOwned, nodeID, keytable.FormatIPv4(clientIP))
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.ClientIps = append(updated.ClientIps[:idx], updated.ClientIps[idx+1:]...)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	delete(s.allocations, clientIP)
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// ListAllocations returns all client IP allocations currently held by nodeID,
+// sorted by IPv4 address ascending.
+func (s *MemoryStore) ListAllocations(nodeID uint64) ([]AllocationInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, ok := s.peers[nodeID]; !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+
+	var out []AllocationInfo
+	for _, info := range s.allocations {
+		if info.NodeID == nodeID {
+			out = append(out, info)
+		}
+	}
+	slices.SortFunc(out, func(a, b AllocationInfo) int {
+		return cmp.Compare(a.Address, b.Address)
+	})
+	return out, nil
+}
+
+// EvaluateAllocationTTL applies one TTL measurement period to clientIP using
+// keytable.PeriodHealthy and keytable.StepTTL. If the allocation is kept, its
+// bucket index and LastEvaluatedAt are updated without advancing the KeyTable
+// epoch and signed is nil. If the allocation is deallocated, clientIP is
+// removed from its owning peer and a newly signed KeyTable is returned.
+func (s *MemoryStore) EvaluateAllocationTTL(
+	clientIP uint32,
+	pktCount, pingsOK, pingsTotal uint64,
+) (deallocated bool, nextBucketIdx int, signed *rcnpb.SignedKeyTable, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	info, ok := s.allocations[clientIP]
+	if !ok {
+		return false, 0, nil, fmt.Errorf("%w: %s", ErrAllocationNotFound, keytable.FormatIPv4(clientIP))
+	}
+
+	healthy := keytable.PeriodHealthy(pktCount, pingsOK, pingsTotal)
+	nextIdx, keep := keytable.StepTTL(info.BucketIdx, healthy)
+	ts := s.now().UTC().Truncate(time.Second)
+
+	if keep {
+		info.BucketIdx = nextIdx
+		info.LastEvaluatedAt = ts
+		s.allocations[clientIP] = info
+		return false, nextIdx, nil, nil
+	}
+
+	peer, ok := s.peers[info.NodeID]
+	if !ok {
+		return false, 0, nil, fmt.Errorf("%w: %d", ErrNodeNotFound, info.NodeID)
+	}
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.ClientIps = removeClientIP(updated.ClientIps, clientIP)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(info.NodeID, updated)
+	signedTable, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return false, 0, nil, err
+	}
+
+	s.peers[info.NodeID] = updated
+	delete(s.allocations, clientIP)
+	s.commitLocked(newEpoch, signedTable)
+	return true, 0, cloneSignedKeyTable(signedTable), nil
+}
+
+// UpdateUnderlay replaces the advertised underlay UDP endpoints for nodeID
+// (Step_UpdateUnderlay).
+func (s *MemoryStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayEndpoint) (*rcnpb.SignedKeyTable, error) {
+	clonedUnderlays, err := cloneUnderlays(underlays)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.UnderlayEndpoints = clonedUnderlays
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// SetMLKEMCommitment records or updates nodeID's in-person enrolled 32-byte
+// SHA-256 ML-KEM-1024 public key commitment. If the new commitment no longer
+// matches an already-registered ML-KEM public key on nodeID, the registered
+// key is cleared until the peer re-registers.
+func (s *MemoryStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*rcnpb.SignedKeyTable, error) {
+	if commitment == ([32]byte{}) {
+		return nil, fmt.Errorf("%w: mlkem_pubkey_sha256 commitment must be non-zero", ErrInvalidInput)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	for id, other := range s.peers {
+		if id != nodeID && bytes.Equal(other.MlkemPubkeySha256, commitment[:]) {
+			return nil, fmt.Errorf("%w: node %d", ErrCommitmentInUse, id)
+		}
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.MlkemPubkeySha256 = append([]byte(nil), commitment[:]...)
+	if len(updated.MlkemPublicKey) > 0 {
+		sum := sha256.Sum256(updated.MlkemPublicKey)
+		if subtle.ConstantTimeCompare(sum[:], commitment[:]) != 1 {
+			updated.MlkemPublicKey = nil
+		}
+	}
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// RegisterMLKEMKey verifies that mlkemPubKey is a valid 1,568-byte ML-KEM-1024
+// encapsulation key matching nodeID's enrolled SHA-256 commitment and unused
+// by any other peer, then publishes it in a newly signed KeyTable.
+func (s *MemoryStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnpb.SignedKeyTable, error) {
+	if len(mlkemPubKey) != keytable.MLKEMPublicKeySize {
+		return nil, fmt.Errorf("%w: mlkem_public_key must be %d bytes, got %d", ErrInvalidInput, keytable.MLKEMPublicKeySize, len(mlkemPubKey))
+	}
+	if _, err := mlkem.NewEncapsulationKey1024(mlkemPubKey); err != nil {
+		return nil, fmt.Errorf("%w: invalid ML-KEM-1024 encapsulation key: %v", ErrInvalidInput, err)
+	}
+	sum := sha256.Sum256(mlkemPubKey)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	if len(peer.MlkemPubkeySha256) != keytable.MLKEMCommitmentSize {
+		return nil, fmt.Errorf("%w: node %d", ErrNoMLKEMCommitment, nodeID)
+	}
+	if subtle.ConstantTimeCompare(sum[:], peer.MlkemPubkeySha256) != 1 {
+		return nil, fmt.Errorf("%w: node %d", ErrCommitmentMismatch, nodeID)
+	}
+	for id, other := range s.peers {
+		if id != nodeID && bytes.Equal(other.MlkemPublicKey, mlkemPubKey) {
+			return nil, fmt.Errorf("%w: node %d", ErrMLKEMKeyInUse, id)
+		}
+	}
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.MlkemPublicKey = append([]byte(nil), mlkemPubKey...)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// RevokeNode removes nodeID from the active key table, drops all of its client
+// IP allocations, and permanently records its WireGuard public key as revoked
+// (Step_RevokeNode).
+func (s *MemoryStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+
+	var oldKey [keytable.WGKeySize]byte
+	copy(oldKey[:], peer.WgPublicKey)
+
+	candidatePeers := s.snapshotPeersWithoutLocked(nodeID)
+	signed, newEpoch, ts, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, cip := range peer.ClientIps {
+		delete(s.allocations, cip.Address)
+	}
+	delete(s.peers, nodeID)
+	s.revoked[oldKey] = revocationEntry{epoch: newEpoch, revokedAt: ts}
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// RotateKey atomically replaces nodeID's WireGuard public key with a fresh
+// never-before-used key and permanently revokes the previous key (Step_KeyRotate).
+func (s *MemoryStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]byte) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	peer, ok := s.peers[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
+	}
+	if _, used := s.everKeys[newWGPubKey]; used {
+		return nil, ErrKeyAlreadyUsed
+	}
+
+	var oldKey [keytable.WGKeySize]byte
+	copy(oldKey[:], peer.WgPublicKey)
+
+	updated := proto.Clone(peer).(*rcnpb.PeerRecord)
+	updated.WgPublicKey = append([]byte(nil), newWGPubKey[:]...)
+
+	candidatePeers := s.snapshotPeersWithOverrideLocked(nodeID, updated)
+	signed, newEpoch, ts, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.peers[nodeID] = updated
+	s.everKeys[newWGPubKey] = struct{}{}
+	s.revoked[oldKey] = revocationEntry{epoch: newEpoch, revokedAt: ts}
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// RefreshLease advances the epoch and re-signs the current peer set with a
+// fresh [now, now+leaseTTL] lease window (Step_RefreshLease).
+func (s *MemoryStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	candidatePeers := s.snapshotPeersLocked()
+	signed, newEpoch, _, err := s.signCandidateLocked(candidatePeers)
+	if err != nil {
+		return nil, err
+	}
+
+	s.commitLocked(newEpoch, signed)
+	return cloneSignedKeyTable(signed), nil
+}
+
+// Latest returns a defensive copy of the most recently signed KeyTable.
+func (s *MemoryStore) Latest() *rcnpb.SignedKeyTable {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneSignedKeyTable(s.latest)
+}
+
+// IsRevoked reports whether wgPubKey was permanently revoked via RevokeNode or
+// RotateKey, along with the revocation epoch and UTC timestamp.
+func (s *MemoryStore) IsRevoked(wgPubKey [keytable.WGKeySize]byte) (epoch uint64, revokedAt time.Time, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, found := s.revoked[wgPubKey]
+	if !found {
+		return 0, time.Time{}, false
+	}
+	return rec.epoch, rec.revokedAt, true
+}
+
+// ListPeers returns defensive copies of all currently enrolled peers sorted by
+// NodeId ascending.
+func (s *MemoryStore) ListPeers() ([]*rcnpb.PeerRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	peers := s.snapshotPeersLocked()
+	slices.SortFunc(peers, func(a, b *rcnpb.PeerRecord) int {
+		return cmp.Compare(a.NodeId, b.NodeId)
+	})
+	return peers, nil
+}
+
+// ListRevoked returns all permanently revoked WireGuard keys sorted by
+// revocation epoch ascending, with public key bytes as a tiebreaker.
+func (s *MemoryStore) ListRevoked() ([]RevocationRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]RevocationRecord, 0, len(s.revoked))
+	for key, rec := range s.revoked {
+		out = append(out, RevocationRecord{
+			WGPublicKey: key,
+			Epoch:       rec.epoch,
+			RevokedAt:   rec.revokedAt,
+		})
+	}
+	sortRevocations(out)
+	return out, nil
+}
+
+// Subscribe registers a latest-wins snapshot channel that receives newly signed
+// KeyTables on every mutation. Callers MUST invoke the returned unsubscribe
+// function when finished to release resources.
+func (s *MemoryStore) Subscribe() (<-chan *rcnpb.SignedKeyTable, func()) {
+	ch := make(chan *rcnpb.SignedKeyTable, 1)
+
+	s.mu.Lock()
+	id := s.nextSubID
+	s.nextSubID++
+	s.subs[id] = ch
+	s.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if existing, ok := s.subs[id]; ok {
+				delete(s.subs, id)
+				close(existing)
+			}
+			s.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
+
+// Close closes all active subscriber channels and releases in-memory watch
+// registrations.
+func (s *MemoryStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for id, ch := range s.subs {
+		delete(s.subs, id)
+		close(ch)
+	}
+	return nil
+}
+
+func (s *MemoryStore) ipUnusedLocked(ip uint32) bool {
+	if _, alloc := s.allocations[ip]; alloc {
+		return false
+	}
+	for _, p := range s.peers {
+		if p.MgmtIp.Address == ip {
+			return false
+		}
+		for _, cip := range p.ClientIps {
+			if cip.Address == ip {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *MemoryStore) snapshotPeersLocked() []*rcnpb.PeerRecord {
+	out := make([]*rcnpb.PeerRecord, 0, len(s.peers))
+	for _, p := range s.peers {
+		out = append(out, proto.Clone(p).(*rcnpb.PeerRecord))
+	}
+	return out
+}
+
+func (s *MemoryStore) snapshotPeersWithOverrideLocked(nodeID uint64, override *rcnpb.PeerRecord) []*rcnpb.PeerRecord {
+	out := make([]*rcnpb.PeerRecord, 0, len(s.peers))
+	for id, p := range s.peers {
+		if id == nodeID {
+			out = append(out, proto.Clone(override).(*rcnpb.PeerRecord))
+			continue
+		}
+		out = append(out, proto.Clone(p).(*rcnpb.PeerRecord))
+	}
+	return out
+}
+
+func (s *MemoryStore) snapshotPeersWithoutLocked(nodeID uint64) []*rcnpb.PeerRecord {
+	out := make([]*rcnpb.PeerRecord, 0, len(s.peers)-1)
+	for id, p := range s.peers {
+		if id == nodeID {
+			continue
+		}
+		out = append(out, proto.Clone(p).(*rcnpb.PeerRecord))
+	}
+	return out
+}
+
+func (s *MemoryStore) signCandidateLocked(peers []*rcnpb.PeerRecord) (*rcnpb.SignedKeyTable, uint64, time.Time, error) {
+	slices.SortFunc(peers, func(a, b *rcnpb.PeerRecord) int {
+		return cmp.Compare(a.NodeId, b.NodeId)
+	})
+	newEpoch := s.epoch + 1
+	ts := s.now().UTC().Truncate(time.Second)
+	kt := &rcnpb.KeyTable{
+		Epoch:         newEpoch,
+		IssuedAtUnix:  ts.Unix(),
+		ExpiresAtUnix: ts.Add(s.leaseTTL).Unix(),
+		Peers:         peers,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+	}
+	signed, err := s.signer.SignKeyTable(kt)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	return signed, newEpoch, ts, nil
+}
+
+func (s *MemoryStore) commitLocked(newEpoch uint64, signed *rcnpb.SignedKeyTable) {
+	s.epoch = newEpoch
+	s.latest = signed
+	broadcastSubscribers(s.subs, signed)
+}
+
+func broadcastSubscribers(subs map[uint64]chan *rcnpb.SignedKeyTable, signed *rcnpb.SignedKeyTable) {
+	for _, ch := range subs {
+		// Non-blocking latest-wins fan-out: replace any unread older snapshot.
+		select {
+		case ch <- cloneSignedKeyTable(signed):
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- cloneSignedKeyTable(signed):
+			default:
+			}
+		}
+	}
+}
+
+func sortPeerClientIPs(p *rcnpb.PeerRecord) {
+	slices.SortFunc(p.ClientIps, func(a, b *rcnpb.Ipv4Address) int {
+		return cmp.Compare(a.Address, b.Address)
+	})
+}
+
+func removeClientIP(cips []*rcnpb.Ipv4Address, target uint32) []*rcnpb.Ipv4Address {
+	out := make([]*rcnpb.Ipv4Address, 0, len(cips))
+	for _, cip := range cips {
+		if cip.Address != target {
+			out = append(out, cip)
+		}
+	}
+	return out
+}
+
+func sortRevocations(recs []RevocationRecord) {
+	slices.SortFunc(recs, func(a, b RevocationRecord) int {
+		if c := cmp.Compare(a.Epoch, b.Epoch); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.WGPublicKey[:], b.WGPublicKey[:])
+	})
+}
+
+func cloneUnderlays(in []*rcnpb.UnderlayEndpoint) ([]*rcnpb.UnderlayEndpoint, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]*rcnpb.UnderlayEndpoint, len(in))
+	for i, u := range in {
+		if u == nil || u.Host == "" || u.Port == 0 || u.Port > 65535 {
+			return nil, fmt.Errorf("%w: entry %d", ErrInvalidUnderlay, i)
+		}
+		out[i] = proto.Clone(u).(*rcnpb.UnderlayEndpoint)
+	}
+	return out, nil
+}
+
+func cloneSignedKeyTable(skt *rcnpb.SignedKeyTable) *rcnpb.SignedKeyTable {
+	return proto.Clone(skt).(*rcnpb.SignedKeyTable)
+}

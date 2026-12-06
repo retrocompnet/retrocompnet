@@ -1,0 +1,8 @@
+.staging/
+out/
+fuzz-validate
+fuzz-verify
+fuzz-keyfile
+librcnfuzz.a
+librcnfuzz.h
+*.o

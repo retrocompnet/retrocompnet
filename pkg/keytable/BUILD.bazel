@@ -1,0 +1,33 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "keytable",
+    srcs = [
+        "crypto.go",
+        "keyfile.go",
+        "subnets.go",
+        "ttl.go",
+        "validate.go",
+    ],
+    importpath = "retrocomp.network/pkg/keytable",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//librcn-api:go",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
+    name = "keytable_test",
+    srcs = [
+        "fuzz_test.go",
+        "generative_test.go",
+        "keyfile_test.go",
+        "keytable_test.go",
+    ],
+    deps = [
+        ":keytable",
+        "//librcn-api:go",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

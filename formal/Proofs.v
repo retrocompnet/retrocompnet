@@ -1,0 +1,2138 @@
+From Corelib Require Import Init.Nat Init.Peano Init.Datatypes Init.Logic Lists.ListDef.
+From RCN Require Export Types KeyTable DistributedNetwork.
+
+Open Scope nat_scope.
+Open Scope bool_scope.
+Open Scope list_scope.
+
+(** * Safety, Authenticity, Lease-Bounded Revocation, and Connectivity Proofs for RCN *)
+
+(** ** Structural Helpers for Key Table Transformations *)
+
+Lemma Forall_weaken :
+  forall {A : Type} (P Q : A -> Prop) l,
+    (forall x, P x -> Q x) -> Forall P l -> Forall Q l.
+Proof.
+  intros A P Q l HPQ H.
+  induction H; constructor; [apply HPQ; assumption | exact IHForall].
+Qed.
+
+Lemma NoDup_map_filter :
+  forall {A B : Type} (g : A -> B) (p : A -> bool) (l : list A),
+    NoDup (map g l) -> NoDup (map g (filter p l)).
+Proof.
+  intros A B g p l. induction l as [| a l IH]; simpl; intro Hnd.
+  - constructor.
+  - inversion Hnd; subst.
+    destruct (p a); simpl.
+    + constructor; [| exact (IH H2)].
+      intro Hin.
+      apply in_map_iff in Hin.
+      destruct Hin as [x [Hgx Hinx]].
+      apply filter_In in Hinx. destruct Hinx as [Hinx _].
+      apply H1. rewrite <- Hgx. apply in_map. exact Hinx.
+    + exact (IH H2).
+Qed.
+
+Lemma update_peer_in_list_In :
+  forall nid f entries r',
+    In r' (update_peer_in_list nid f entries) ->
+    exists r,
+      In r entries /\
+      r' = (if Nat.eqb r.(pr_node) nid then f r else r).
+Proof.
+  intros nid f entries r' Hin.
+  unfold update_peer_in_list in Hin.
+  apply in_map_iff in Hin.
+  destruct Hin as [r [Heq Hr]].
+  exists r. split; [exact Hr | symmetry; exact Heq].
+Qed.
+
+Lemma update_peer_map_preserves :
+  forall {B : Type} (g : PeerRecord -> B) nid f entries,
+    (forall r, g (f r) = g r) ->
+    map g (update_peer_in_list nid f entries) = map g entries.
+Proof.
+  intros B g nid f entries Hfg.
+  unfold update_peer_in_list.
+  rewrite map_map.
+  apply map_ext_in.
+  intros r _.
+  destruct (Nat.eqb r.(pr_node) nid); [apply Hfg | reflexivity].
+Qed.
+
+Lemma update_peer_in_list_noop :
+  forall nid f entries,
+    (forall r, In r entries -> r.(pr_node) <> nid) ->
+    update_peer_in_list nid f entries = entries.
+Proof.
+  intros nid f entries. induction entries as [| a l IH]; simpl; intro H.
+  - reflexivity.
+  - assert (Hneq : a.(pr_node) <> nid) by (apply H; left; reflexivity).
+    rewrite (proj2 (nat_eqb_neq _ _) Hneq).
+    f_equal. apply IH. intros r Hr. apply H. right; exact Hr.
+Qed.
+
+Lemma update_peer_rotate_NoDup_pubkey :
+  forall nid new_pk entries,
+    NoDup (map pr_node entries) ->
+    NoDup (map pr_pubkey entries) ->
+    ~ In new_pk (map pr_pubkey entries) ->
+    NoDup (map pr_pubkey (update_peer_in_list nid (rotate_key_rec new_pk) entries)).
+Proof.
+  intros nid new_pk entries. induction entries as [| a l IH]; simpl; intros Hnd_n Hnd_k Hfresh.
+  - constructor.
+  - inversion Hnd_n as [| ? ? Hnin_n Hnd_n']; subst.
+    inversion Hnd_k as [| ? ? Hnin_k Hnd_k']; subst.
+    destruct (Nat.eqb a.(pr_node) nid) eqn:En.
+    + apply nat_eqb_eq in En.
+      simpl.
+      assert (Hnoop : update_peer_in_list nid (rotate_key_rec new_pk) l = l).
+      {
+        apply update_peer_in_list_noop.
+        intros r Hr Heq.
+        apply Hnin_n. rewrite En, <- Heq. apply in_map. exact Hr.
+      }
+      rewrite Hnoop.
+      constructor; [| exact Hnd_k'].
+      intro Hin. apply Hfresh. right; exact Hin.
+    + simpl.
+      constructor.
+      * intro Hin.
+        apply in_map_iff in Hin.
+        destruct Hin as [r' [Hpk Hin']].
+        apply update_peer_in_list_In in Hin'.
+        destruct Hin' as [r [Hr ->]].
+        destruct (Nat.eqb r.(pr_node) nid).
+        -- simpl in Hpk. apply Hfresh. left; symmetry; exact Hpk.
+        -- apply Hnin_k. rewrite <- Hpk. apply in_map. exact Hr.
+      * apply IH; [exact Hnd_n' | exact Hnd_k' |].
+        intro Hin. apply Hfresh. right; exact Hin.
+Qed.
+
+(** ** Well-Formedness Preservation for Every Server Table Mutation *)
+
+Lemma WF_KeyTable_empty :
+  forall commit_fn, WF_KeyTable commit_fn empty_key_table.
+Proof.
+  intro commit_fn.
+  unfold WF_KeyTable, empty_key_table. simpl.
+  repeat split; try constructor.
+  - intros r1 r2 ip H1. contradiction.
+  - intros r1 r2 mk H1. contradiction.
+Qed.
+
+Lemma WF_KeyTable_enroll :
+  forall commit_fn kt new_epoch issued_at expires_at nid pk mgmt_ip underlay commit_opt,
+    WF_KeyTable commit_fn kt ->
+    lookup_by_node kt nid = None ->
+    (forall r, In r kt.(kt_entries) -> r.(pr_pubkey) <> pk) ->
+    is_mgmt_ip mgmt_ip ->
+    ip_unused kt mgmt_ip ->
+    let new_rec := {|
+      pr_node := nid;
+      pr_pubkey := pk;
+      pr_mgmt_ip := mgmt_ip;
+      pr_client_ips := [];
+      pr_underlay := underlay;
+      pr_mlkem_commit := commit_opt;
+      pr_mlkem_key := None;
+    |} in
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := new_rec :: kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid pk mgmt_ip underlay commit_opt
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]] Hno_node Hno_pk Hmgmt Hunused new_rec.
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - constructor; [| exact Hpr].
+    unfold WF_PeerRecord. simpl.
+    split; [exact Hmgmt | split; [constructor | split; [constructor | exact I]]].
+  - constructor; [| exact Hnd_n].
+    intro Hin. apply in_map_iff in Hin.
+    destruct Hin as [r [Hrn Hrin]].
+    exact (proj1 (lookup_by_node_none_iff _ _) Hno_node r Hrin Hrn).
+  - constructor; [| exact Hnd_k].
+    intro Hin. apply in_map_iff in Hin.
+    destruct Hin as [r [Hrk Hrin]].
+    exact (Hno_pk r Hrin Hrk).
+  - intros r1 r2 ip [<- | H1] [<- | H2] Hown1 Hown2.
+    + reflexivity.
+    + exfalso.
+      unfold peer_owns_ip, peer_allowed_ips in Hown1. simpl in Hown1.
+      destruct Hown1 as [<- | Hfalse]; [| contradiction].
+      exact (Hunused r2 H2 Hown2).
+    + exfalso.
+      unfold peer_owns_ip, peer_allowed_ips in Hown2. simpl in Hown2.
+      destruct Hown2 as [<- | Hfalse]; [| contradiction].
+      exact (Hunused r1 H1 Hown1).
+    + exact (Hip_u r1 r2 ip H1 H2 Hown1 Hown2).
+  - intros r1 r2 mk [<- | H1] [<- | H2] Hmk1 Hmk2.
+    + reflexivity.
+    + simpl in Hmk1. discriminate.
+    + simpl in Hmk2. discriminate.
+    + exact (Hmlkem_u r1 r2 mk H1 H2 Hmk1 Hmk2).
+Qed.
+
+Lemma WF_KeyTable_allocate :
+  forall commit_fn kt new_epoch issued_at expires_at nid client_ip,
+    WF_KeyTable commit_fn kt ->
+    is_client_ip client_ip ->
+    ip_unused kt client_ip ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (add_client_ip_rec client_ip) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid client_ip
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]] Hcli Hunused.
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r [Hr ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r Hr) as Hr_wf.
+    destruct (Nat.eqb r.(pr_node) nid); [| exact Hr_wf].
+    destruct Hr_wf as [Hrm [Hrc [Hndc Hmlkem]]].
+    unfold WF_PeerRecord, add_client_ip_rec. simpl.
+    split; [exact Hrm | split; [constructor; assumption | split; [| exact Hmlkem]]].
+    constructor; [| exact Hndc].
+    intro Hin_c.
+    apply (Hunused r Hr).
+    unfold peer_owns_ip, peer_allowed_ips. right; exact Hin_c.
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r; reflexivity].
+  - rewrite update_peer_map_preserves; [exact Hnd_k | intro r; reflexivity].
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    destruct (nat_eq_dec ip client_ip) as [-> | Hneq_ip].
+    + destruct (Nat.eqb r1.(pr_node) nid) eqn:E1.
+      * destruct (Nat.eqb r2.(pr_node) nid) eqn:E2.
+        -- apply nat_eqb_eq in E1. apply nat_eqb_eq in E2.
+           assert (Heq : r1 = r2).
+           { eapply NoDup_map_unique; [exact Hnd_n | exact Hr1 | exact Hr2 | congruence]. }
+           subst. reflexivity.
+        -- exfalso. exact (Hunused r2 Hr2 Hown2').
+      * exfalso. exact (Hunused r1 Hr1 Hown1').
+    + assert (Hown1 : peer_owns_ip r1 ip).
+      {
+        destruct (Nat.eqb r1.(pr_node) nid); [| exact Hown1'].
+        unfold peer_owns_ip, peer_allowed_ips, add_client_ip_rec in Hown1'. simpl in Hown1'.
+        destruct Hown1' as [Hm | [Hc | Ht]].
+        - left; exact Hm.
+        - exfalso; apply Hneq_ip; symmetry; exact Hc.
+        - right; exact Ht.
+      }
+      assert (Hown2 : peer_owns_ip r2 ip).
+      {
+        destruct (Nat.eqb r2.(pr_node) nid); [| exact Hown2'].
+        unfold peer_owns_ip, peer_allowed_ips, add_client_ip_rec in Hown2'. simpl in Hown2'.
+        destruct Hown2' as [Hm | [Hc | Ht]].
+        - left; exact Hm.
+        - exfalso; apply Hneq_ip; symmetry; exact Hc.
+        - right; exact Ht.
+      }
+      pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+      reflexivity.
+  - intros r1' r2' mk H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hmk1 : r1.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hmk1').
+    assert (Hmk2 : r2.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hmk2').
+    pose proof (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2) as ->.
+    reflexivity.
+Qed.
+
+Lemma WF_KeyTable_release :
+  forall commit_fn kt new_epoch issued_at expires_at nid client_ip,
+    WF_KeyTable commit_fn kt ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (remove_client_ip_rec client_ip) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid client_ip
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]].
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r [Hr ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r Hr) as Hr_wf.
+    destruct (Nat.eqb r.(pr_node) nid); [| exact Hr_wf].
+    destruct Hr_wf as [Hrm [Hrc [Hndc Hmlkem]]].
+    unfold WF_PeerRecord, remove_client_ip_rec, remove_ip_from_list. simpl.
+    split; [exact Hrm | split; [| split; [apply NoDup_filter; exact Hndc | exact Hmlkem]]].
+    apply Forall_forall. intros ip Hip.
+    apply filter_In in Hip. destruct Hip as [Hip _].
+    exact (proj1 (Forall_forall _ _) Hrc ip Hip).
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r; reflexivity].
+  - rewrite update_peer_map_preserves; [exact Hnd_k | intro r; reflexivity].
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hsub : forall r, peer_owns_ip (remove_client_ip_rec client_ip r) ip -> peer_owns_ip r ip).
+    {
+      intros r Hown.
+      unfold peer_owns_ip, peer_allowed_ips, remove_client_ip_rec, remove_ip_from_list in *.
+      simpl in Hown.
+      destruct Hown as [Hm | Hc].
+      - left; exact Hm.
+      - right. apply filter_In in Hc. exact (proj1 Hc).
+    }
+    assert (Hown1 : peer_owns_ip r1 ip)
+      by (destruct (Nat.eqb r1.(pr_node) nid); [apply Hsub; exact Hown1' | exact Hown1']).
+    assert (Hown2 : peer_owns_ip r2 ip)
+      by (destruct (Nat.eqb r2.(pr_node) nid); [apply Hsub; exact Hown2' | exact Hown2']).
+    pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+    reflexivity.
+  - intros r1' r2' mk H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hmk1 : r1.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hmk1').
+    assert (Hmk2 : r2.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hmk2').
+    pose proof (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2) as ->.
+    reflexivity.
+Qed.
+
+Lemma WF_KeyTable_underlay :
+  forall commit_fn kt new_epoch issued_at expires_at nid new_underlay,
+    WF_KeyTable commit_fn kt ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (set_underlay_rec new_underlay) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid new_underlay
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]].
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r [Hr ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r Hr) as Hr_wf.
+    destruct (Nat.eqb r.(pr_node) nid); [exact Hr_wf | exact Hr_wf].
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r; reflexivity].
+  - rewrite update_peer_map_preserves; [exact Hnd_k | intro r; reflexivity].
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hown1 : peer_owns_ip r1 ip)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hown1').
+    assert (Hown2 : peer_owns_ip r2 ip)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hown2').
+    pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+    reflexivity.
+  - intros r1' r2' mk H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hmk1 : r1.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hmk1').
+    assert (Hmk2 : r2.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hmk2').
+    pose proof (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2) as ->.
+    reflexivity.
+Qed.
+
+Lemma WF_KeyTable_revoke :
+  forall commit_fn kt new_epoch issued_at expires_at nid,
+    WF_KeyTable commit_fn kt ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := remove_peer_from_list nid kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]].
+  unfold WF_KeyTable, remove_peer_from_list. simpl.
+  repeat split.
+  - apply Forall_forall. intros r Hr.
+    apply filter_In in Hr. destruct Hr as [Hr _].
+    exact (proj1 (Forall_forall _ _) Hpr r Hr).
+  - apply NoDup_map_filter. exact Hnd_n.
+  - apply NoDup_map_filter. exact Hnd_k.
+  - intros r1 r2 ip H1 H2 Hown1 Hown2.
+    apply filter_In in H1. destruct H1 as [H1 _].
+    apply filter_In in H2. destruct H2 as [H2 _].
+    exact (Hip_u r1 r2 ip H1 H2 Hown1 Hown2).
+  - intros r1 r2 mk H1 H2 Hmk1 Hmk2.
+    apply filter_In in H1. destruct H1 as [H1 _].
+    apply filter_In in H2. destruct H2 as [H2 _].
+    exact (Hmlkem_u r1 r2 mk H1 H2 Hmk1 Hmk2).
+Qed.
+
+Lemma WF_KeyTable_rotate :
+  forall commit_fn kt new_epoch issued_at expires_at nid new_pk,
+    WF_KeyTable commit_fn kt ->
+    (forall r, In r kt.(kt_entries) -> r.(pr_pubkey) <> new_pk) ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (rotate_key_rec new_pk) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid new_pk
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]] Hfresh.
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r [Hr ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r Hr) as Hr_wf.
+    destruct (Nat.eqb r.(pr_node) nid); [exact Hr_wf | exact Hr_wf].
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r; reflexivity].
+  - apply update_peer_rotate_NoDup_pubkey; try assumption.
+    intro Hin. apply in_map_iff in Hin.
+    destruct Hin as [r [Hpk Hr]].
+    exact (Hfresh r Hr Hpk).
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hown1 : peer_owns_ip r1 ip)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hown1').
+    assert (Hown2 : peer_owns_ip r2 ip)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hown2').
+    pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+    reflexivity.
+  - intros r1' r2' mk H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hmk1 : r1.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hmk1').
+    assert (Hmk2 : r2.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hmk2').
+    pose proof (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2) as ->.
+    reflexivity.
+Qed.
+
+Lemma WF_KeyTable_set_mlkem_commit :
+  forall commit_fn kt new_epoch issued_at expires_at nid r h,
+    WF_KeyTable commit_fn kt ->
+    lookup_by_node kt nid = Some r ->
+    r.(pr_mlkem_key) = None ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (set_mlkem_commit_rec h) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid r h
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]] Hlu Hnokey.
+  destruct (lookup_by_node_sound _ _ _ Hlu) as [Hr_in Hr_nid].
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r0 [Hr0 ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r0 Hr0) as Hr0_wf.
+    destruct (Nat.eqb r0.(pr_node) nid) eqn:En; [| exact Hr0_wf].
+    apply nat_eqb_eq in En.
+    assert (Heq : r0 = r).
+    { eapply NoDup_map_unique; [exact Hnd_n | exact Hr0 | exact Hr_in | congruence]. }
+    subst r0.
+    destruct Hr0_wf as [Hrm [Hrc [Hndc _]]].
+    unfold WF_PeerRecord, set_mlkem_commit_rec. simpl.
+    rewrite Hnokey.
+    split; [exact Hrm | split; [exact Hrc | split; [exact Hndc | exact I]]].
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r0; reflexivity].
+  - rewrite update_peer_map_preserves; [exact Hnd_k | intro r0; reflexivity].
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hown1 : peer_owns_ip r1 ip)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hown1').
+    assert (Hown2 : peer_owns_ip r2 ip)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hown2').
+    pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+    reflexivity.
+  - intros r1' r2' mk H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hmk1 : r1.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hmk1').
+    assert (Hmk2 : r2.(pr_mlkem_key) = Some mk)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hmk2').
+    pose proof (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2) as ->.
+    reflexivity.
+Qed.
+
+Lemma WF_KeyTable_register_mlkem_key :
+  forall commit_fn kt new_epoch issued_at expires_at nid r h mk,
+    WF_KeyTable commit_fn kt ->
+    lookup_by_node kt nid = Some r ->
+    r.(pr_mlkem_commit) = Some h ->
+    commit_fn mk = h ->
+    (forall r', In r' kt.(kt_entries) -> r'.(pr_node) <> nid -> r'.(pr_mlkem_key) <> Some mk) ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := update_peer_in_list nid (register_mlkem_key_rec mk) kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at nid r h mk
+    [Hpr [Hnd_n [Hnd_k [Hip_u Hmlkem_u]]]] Hlu Hcommit Hmatch Hfresh.
+  destruct (lookup_by_node_sound _ _ _ Hlu) as [Hr_in Hr_nid].
+  unfold WF_KeyTable. simpl.
+  repeat split.
+  - apply Forall_forall. intros r' Hin'.
+    apply update_peer_in_list_In in Hin'.
+    destruct Hin' as [r0 [Hr0 ->]].
+    pose proof (proj1 (Forall_forall _ _) Hpr r0 Hr0) as Hr0_wf.
+    destruct (Nat.eqb r0.(pr_node) nid) eqn:En; [| exact Hr0_wf].
+    apply nat_eqb_eq in En.
+    assert (Heq : r0 = r).
+    { eapply NoDup_map_unique; [exact Hnd_n | exact Hr0 | exact Hr_in | congruence]. }
+    subst r0.
+    destruct Hr0_wf as [Hrm [Hrc [Hndc _]]].
+    unfold WF_PeerRecord, register_mlkem_key_rec. simpl.
+    rewrite Hcommit.
+    split; [exact Hrm | split; [exact Hrc | split; [exact Hndc | exact Hmatch]]].
+  - rewrite update_peer_map_preserves; [exact Hnd_n | intro r0; reflexivity].
+  - rewrite update_peer_map_preserves; [exact Hnd_k | intro r0; reflexivity].
+  - intros r1' r2' ip H1' H2' Hown1' Hown2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    assert (Hown1 : peer_owns_ip r1 ip)
+      by (destruct (Nat.eqb r1.(pr_node) nid); exact Hown1').
+    assert (Hown2 : peer_owns_ip r2 ip)
+      by (destruct (Nat.eqb r2.(pr_node) nid); exact Hown2').
+    pose proof (Hip_u r1 r2 ip Hr1 Hr2 Hown1 Hown2) as ->.
+    reflexivity.
+  - intros r1' r2' mk0 H1' H2' Hmk1' Hmk2'.
+    apply update_peer_in_list_In in H1'.
+    apply update_peer_in_list_In in H2'.
+    destruct H1' as [r1 [Hr1 ->]].
+    destruct H2' as [r2 [Hr2 ->]].
+    destruct (Nat.eqb r1.(pr_node) nid) eqn:E1;
+    destruct (Nat.eqb r2.(pr_node) nid) eqn:E2.
+    + apply nat_eqb_eq in E1. apply nat_eqb_eq in E2.
+      assert (Heq : r1 = r2).
+      { eapply NoDup_map_unique; [exact Hnd_n | exact Hr1 | exact Hr2 | congruence]. }
+      subst. reflexivity.
+    + simpl in Hmk1'. inversion Hmk1'; subst mk0.
+      apply nat_eqb_neq in E2.
+      exfalso. exact (Hfresh r2 Hr2 E2 Hmk2').
+    + simpl in Hmk2'. inversion Hmk2'; subst mk0.
+      apply nat_eqb_neq in E1.
+      exfalso. exact (Hfresh r1 Hr1 E1 Hmk1').
+    + pose proof (Hmlkem_u r1 r2 mk0 Hr1 Hr2 Hmk1' Hmk2') as ->.
+      reflexivity.
+Qed.
+
+Lemma WF_KeyTable_refresh :
+  forall commit_fn kt new_epoch issued_at expires_at,
+    WF_KeyTable commit_fn kt ->
+    WF_KeyTable commit_fn {|
+      kt_epoch := new_epoch;
+      kt_issued_at := issued_at;
+      kt_expires_at := expires_at;
+      kt_entries := kt.(kt_entries);
+    |}.
+Proof.
+  intros commit_fn kt new_epoch issued_at expires_at Hwf.
+  exact Hwf.
+Qed.
+
+(** ** Global Inductive System Invariant *)
+
+Record SysInv (commit_fn : MLKEMPubKey -> MLKEMCommit) (st : SysState) : Prop := {
+  inv_empty_in_history :
+    In empty_key_table st.(server).(srv_history);
+  inv_srv_table_in_history :
+    In st.(server).(srv_table) st.(server).(srv_history);
+  inv_srv_epoch :
+    st.(server).(srv_table).(kt_epoch) = st.(server).(srv_epoch);
+  inv_history_wf :
+    Forall (WF_KeyTable commit_fn) st.(server).(srv_history);
+  inv_history_epochs :
+    Forall (fun kt => kt.(kt_epoch) <= st.(server).(srv_epoch))
+      st.(server).(srv_history);
+  inv_history_times :
+    Forall (fun kt =>
+      kt.(kt_issued_at) <= st.(sys_time) /\
+      kt.(kt_expires_at) <= kt.(kt_issued_at) + LEASE_TTL)
+      st.(server).(srv_history);
+  inv_history_keys_ever :
+    Forall
+      (fun kt => Forall (fun r => In r.(pr_pubkey) st.(server).(srv_ever_keys))
+                        kt.(kt_entries))
+      st.(server).(srv_history);
+  inv_revoked_meta :
+    forall pk e_rev t_rev,
+      In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+      In pk st.(server).(srv_ever_keys) /\
+      e_rev <= st.(server).(srv_epoch) /\
+      t_rev <= st.(sys_time);
+  inv_revoked_enforced :
+    forall pk e_rev t_rev kt,
+      In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+      In kt st.(server).(srv_history) ->
+      e_rev <= kt.(kt_epoch) ->
+      lookup_by_key kt pk = None;
+  inv_revoked_pre_expiry :
+    forall pk e_rev t_rev kt,
+      In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+      In kt st.(server).(srv_history) ->
+      kt.(kt_epoch) < e_rev ->
+      kt.(kt_expires_at) <= t_rev + LEASE_TTL;
+  inv_signed_ctrl_in_history :
+    forall cm,
+      In cm st.(net_ctrl) ->
+      cm.(cm_signed) = true ->
+      In cm.(cm_table) st.(server).(srv_history);
+  inv_net_relay_mode :
+    Forall (fun pkt => pkt.(dp_mode) = BlindRelay) st.(net_relay);
+  inv_nodes :
+    forall nid nd,
+      st.(nodes) nid = Some nd ->
+      In nd.(nd_local_table) st.(server).(srv_history) /\
+      nd.(nd_local_table).(kt_epoch) = nd.(nd_max_epoch) /\
+      forall pkt,
+        In pkt nd.(nd_delivered) ->
+        exists kt sender_rec,
+          In kt st.(server).(srv_history) /\
+          lookup_by_key kt pkt.(dp_sender_pk) = Some sender_rec /\
+          peer_owns_ip sender_rec pkt.(dp_src_ip);
+}.
+
+Lemma SysInv_init : forall commit_fn, SysInv commit_fn init_state.
+Proof.
+  intro commit_fn.
+  constructor; simpl.
+  - left; reflexivity.
+  - left; reflexivity.
+  - reflexivity.
+  - constructor; [exact (WF_KeyTable_empty commit_fn) | constructor].
+  - constructor; [apply nat_le_refl | constructor].
+  - constructor; [split; [apply nat_le_refl | apply nat_le_0_l] | constructor].
+  - constructor; [constructor | constructor].
+  - intros pk e_rev t_rev Hrev. contradiction.
+  - intros pk e_rev t_rev kt Hrev. contradiction.
+  - intros pk e_rev t_rev kt Hrev. contradiction.
+  - intros cm Hcm. contradiction.
+  - constructor.
+  - intros nid nd Hnd. discriminate.
+Qed.
+
+(** Shared helper for the six key-preserving server updates
+    ([Step_AllocateClientIP], [Step_ReleaseClientIP], [Step_UpdateUnderlay],
+     [Step_SetMLKEMCommitment], [Step_RegisterMLKEMKey], and
+     [Step_RefreshLease]). *)
+Lemma SysInv_key_preserving_update :
+  forall commit_fn st new_table,
+    SysInv commit_fn st ->
+    new_table.(kt_epoch) = S st.(server).(srv_epoch) ->
+    new_table.(kt_issued_at) = st.(sys_time) ->
+    new_table.(kt_expires_at) = st.(sys_time) + LEASE_TTL ->
+    WF_KeyTable commit_fn new_table ->
+    (forall r', In r' new_table.(kt_entries) ->
+       exists r, In r st.(server).(srv_table).(kt_entries) /\
+                 r'.(pr_pubkey) = r.(pr_pubkey)) ->
+    SysInv commit_fn {|
+      sys_time := st.(sys_time);
+      server := {|
+        srv_epoch := S st.(server).(srv_epoch);
+        srv_table := new_table;
+        srv_revoked := st.(server).(srv_revoked);
+        srv_ever_keys := st.(server).(srv_ever_keys);
+        srv_history := new_table :: st.(server).(srv_history);
+      |};
+      nodes := st.(nodes);
+      net_ctrl := {| cm_signed := true; cm_table := new_table |} :: st.(net_ctrl);
+      net_data := st.(net_data);
+      net_relay := st.(net_relay);
+    |}.
+Proof.
+  intros commit_fn st new_table Hinv Hep Hiss Hexp Hwf Hkeys_sub.
+  assert (Hsrv_keys : Forall (fun r => In r.(pr_pubkey) st.(server).(srv_ever_keys))
+                             st.(server).(srv_table).(kt_entries))
+    by exact (proj1 (Forall_forall _ _) (inv_history_keys_ever _ _ Hinv) _
+                    (inv_srv_table_in_history _ _ Hinv)).
+  constructor; simpl.
+  - right. exact (inv_empty_in_history _ _ Hinv).
+  - left; reflexivity.
+  - exact Hep.
+  - constructor; [exact Hwf | exact (inv_history_wf _ _ Hinv)].
+  - constructor; [rewrite Hep; apply nat_le_refl |].
+    eapply Forall_weaken; [| exact (inv_history_epochs _ _ Hinv)].
+    intros kt Hle. apply le_S. exact Hle.
+  - constructor.
+    + rewrite Hiss, Hexp. split; apply nat_le_refl.
+    + exact (inv_history_times _ _ Hinv).
+  - constructor.
+    + apply Forall_forall. intros r' Hr'.
+      destruct (Hkeys_sub r' Hr') as [r [Hr Hpk]].
+      rewrite Hpk.
+      exact (proj1 (Forall_forall _ _) Hsrv_keys r Hr).
+    + exact (inv_history_keys_ever _ _ Hinv).
+  - intros pk' e_rev t_rev Hrev.
+    destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hev [Hlep Hlt]].
+    split; [exact Hev | split; [apply le_S; exact Hlep | exact Hlt]].
+  - intros pk' e_rev t_rev kt Hrev [<- | Hhist] Hle.
+    + apply lookup_by_key_none_iff. intros r' Hr'.
+      destruct (Hkeys_sub r' Hr') as [r [Hr Hpk]].
+      rewrite Hpk.
+      destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+      rewrite <- (inv_srv_epoch _ _ Hinv) in Hrev_le.
+      pose proof (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev st.(server).(srv_table)
+                    Hrev (inv_srv_table_in_history _ _ Hinv) Hrev_le) as Hnone.
+      exact (proj1 (lookup_by_key_none_iff _ _) Hnone r Hr).
+    + exact (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hle).
+  - intros pk' e_rev t_rev kt Hrev [<- | Hhist] Hlt.
+    + exfalso.
+      destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+      rewrite Hep in Hlt.
+      exact (nat_le_not_lt _ _ Hrev_le (nat_lt_trans _ _ _ (le_n (S st.(server).(srv_epoch))) Hlt)).
+    + exact (inv_revoked_pre_expiry _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hlt).
+  - intros cm [<- | Hcm] Hsig.
+    + left; reflexivity.
+    + right. exact (inv_signed_ctrl_in_history _ _ Hinv cm Hcm Hsig).
+  - exact (inv_net_relay_mode _ _ Hinv).
+  - intros nid' nd' Hnd'.
+    destruct (inv_nodes _ _ Hinv nid' nd' Hnd') as [Hlt [Hme Hdel]].
+    split; [right; exact Hlt | split; [exact Hme |]].
+    intros pkt Hpkt.
+    destruct (Hdel pkt Hpkt) as [kt [srec [Hkt [Hlu Hown]]]].
+    exists kt, srec. repeat split; [right; exact Hkt | exact Hlu | exact Hown].
+Qed.
+
+Lemma SysInv_step :
+  forall commit_fn st st',
+    SysInv commit_fn st -> Step commit_fn st st' -> SysInv commit_fn st'.
+Proof.
+  intros commit_fn st st' Hinv Hstep.
+  destruct Hstep.
+
+  (* 1. Step_EnrollNode *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    assert (Hsrv_keys : Forall (fun r => In r.(pr_pubkey) st.(server).(srv_ever_keys))
+                               st.(server).(srv_table).(kt_entries))
+      by exact (proj1 (Forall_forall _ _) (inv_history_keys_ever _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    assert (Hno_pk : forall r, In r st.(server).(srv_table).(kt_entries) -> r.(pr_pubkey) <> pk).
+    {
+      intros r Hr Heq.
+      apply H1. rewrite <- Heq.
+      exact (proj1 (Forall_forall _ _) Hsrv_keys r Hr).
+    }
+    constructor; simpl.
+    + right. exact (inv_empty_in_history _ _ Hinv).
+    + left; reflexivity.
+    + reflexivity.
+    + constructor.
+      * apply WF_KeyTable_enroll; assumption.
+      * exact (inv_history_wf _ _ Hinv).
+    + constructor; [apply nat_le_refl |].
+      eapply Forall_weaken; [| exact (inv_history_epochs _ _ Hinv)].
+      intros kt Hle. apply le_S. exact Hle.
+    + constructor; [split; apply nat_le_refl | exact (inv_history_times _ _ Hinv)].
+    + constructor.
+      * constructor; [left; reflexivity |].
+        eapply Forall_weaken; [| exact Hsrv_keys].
+        intros r Hr. right; exact Hr.
+      * eapply Forall_weaken; [| exact (inv_history_keys_ever _ _ Hinv)].
+        intros kt Hkt. eapply Forall_weaken; [| exact Hkt].
+        intros r Hr. right; exact Hr.
+    + intros pk' e_rev t_rev Hrev.
+      destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hev [Hlep Hlt]].
+      split; [right; exact Hev | split; [apply le_S; exact Hlep | exact Hlt]].
+    + intros pk' e_rev t_rev kt Hrev [<- | Hhist] Hep.
+      * apply lookup_by_key_none_iff. intros r [<- | Hr].
+        -- simpl. intro Heq. subst.
+           destruct (inv_revoked_meta _ _ Hinv _ _ _ Hrev) as [Hin_ev _].
+           exact (H1 Hin_ev).
+        -- destruct (inv_revoked_meta _ _ Hinv _ _ _ Hrev) as [_ [Hrev_le _]].
+           rewrite <- (inv_srv_epoch _ _ Hinv) in Hrev_le.
+           pose proof (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev st.(server).(srv_table)
+                         Hrev (inv_srv_table_in_history _ _ Hinv) Hrev_le) as Hnone.
+           exact (proj1 (lookup_by_key_none_iff _ _) Hnone r Hr).
+      * exact (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hep).
+    + intros pk' e_rev t_rev kt Hrev [<- | Hhist] Hlt.
+      * exfalso. simpl in Hlt.
+        destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+        exact (nat_le_not_lt _ _ Hrev_le (nat_lt_trans _ _ _ (le_n (S st.(server).(srv_epoch))) Hlt)).
+      * exact (inv_revoked_pre_expiry _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hlt).
+    + intros cm [<- | Hcm] Hsig.
+      * left; reflexivity.
+      * right. exact (inv_signed_ctrl_in_history _ _ Hinv cm Hcm Hsig).
+    + exact (inv_net_relay_mode _ _ Hinv).
+    + intros nid' nd' Hnd'.
+      destruct (nat_eq_dec nid' nid) as [-> | Hneq].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst; simpl.
+        split; [right; exact (inv_empty_in_history _ _ Hinv) | split; [reflexivity |]].
+        intros pkt Hpkt. contradiction.
+      * rewrite update_node_neq in Hnd' by exact Hneq.
+        destruct (inv_nodes _ _ Hinv nid' nd' Hnd') as [Hlt [Hme Hdel]].
+        split; [right; exact Hlt | split; [exact Hme |]].
+        intros pkt Hpkt.
+        destruct (Hdel pkt Hpkt) as [kt [srec [Hkt [Hlu Hown]]]].
+        exists kt, srec. repeat split; [right; exact Hkt | exact Hlu | exact Hown].
+
+  (* 2. Step_AllocateClientIP *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + apply WF_KeyTable_allocate; assumption.
+    + intros r' Hr'. simpl in Hr'.
+      apply update_peer_in_list_In in Hr'.
+      destruct Hr' as [r0 [Hr0 ->]].
+      exists r0. split; [exact Hr0 |].
+      destruct (Nat.eqb r0.(pr_node) nid); reflexivity.
+
+  (* 3. Step_ReleaseClientIP *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + apply WF_KeyTable_release; assumption.
+    + intros r' Hr'. simpl in Hr'.
+      apply update_peer_in_list_In in Hr'.
+      destruct Hr' as [r0 [Hr0 ->]].
+      exists r0. split; [exact Hr0 |].
+      destruct (Nat.eqb r0.(pr_node) nid); reflexivity.
+
+  (* 4. Step_UpdateUnderlay *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + apply WF_KeyTable_underlay; assumption.
+    + intros r' Hr'. simpl in Hr'.
+      apply update_peer_in_list_In in Hr'.
+      destruct Hr' as [r0 [Hr0 ->]].
+      exists r0. split; [exact Hr0 |].
+      destruct (Nat.eqb r0.(pr_node) nid); reflexivity.
+
+  (* 5. Step_RevokeNode *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    assert (Hsrv_keys : Forall (fun r => In r.(pr_pubkey) st.(server).(srv_ever_keys))
+                               st.(server).(srv_table).(kt_entries))
+      by exact (proj1 (Forall_forall _ _) (inv_history_keys_ever _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    destruct (lookup_by_node_sound _ _ _ H) as [Hr_in Hr_nid].
+    constructor; simpl.
+    + right. exact (inv_empty_in_history _ _ Hinv).
+    + left; reflexivity.
+    + reflexivity.
+    + constructor; [apply WF_KeyTable_revoke; exact Hsrv_wf | exact (inv_history_wf _ _ Hinv)].
+    + constructor; [apply nat_le_refl |].
+      eapply Forall_weaken; [| exact (inv_history_epochs _ _ Hinv)].
+      intros kt Hle. apply le_S. exact Hle.
+    + constructor; [split; apply nat_le_refl | exact (inv_history_times _ _ Hinv)].
+    + constructor.
+      * apply Forall_forall. intros r' Hr'.
+        unfold remove_peer_from_list in Hr'.
+        apply filter_In in Hr'. destruct Hr' as [Hr' _].
+        exact (proj1 (Forall_forall _ _) Hsrv_keys r' Hr').
+      * exact (inv_history_keys_ever _ _ Hinv).
+    + intros pk' e_rev t_rev [Htrip | Hrev].
+      * inversion Htrip; subst.
+        split; [exact (proj1 (Forall_forall _ _) Hsrv_keys r Hr_in) | split; apply nat_le_refl].
+      * destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hev [Hlep Hlt]].
+        split; [exact Hev | split; [apply le_S; exact Hlep | exact Hlt]].
+    + intros pk' e_rev t_rev kt [Htrip | Hrev] [<- | Hhist] Hle.
+      * inversion Htrip; subst.
+        apply lookup_by_key_none_iff. intros r' Hr'. simpl in Hr'.
+        unfold remove_peer_from_list in Hr'.
+        apply filter_In in Hr'. destruct Hr' as [Hr' Hfilt].
+        intro Hpk_eq.
+        destruct Hsrv_wf as [_ [_ [Hnd_k _]]].
+        pose proof (NoDup_map_unique pr_pubkey _ r' r Hnd_k Hr' Hr_in Hpk_eq) as ->.
+        rewrite nat_eqb_refl in Hfilt. simpl in Hfilt. discriminate.
+      * inversion Htrip; subst.
+        exfalso.
+        pose proof (proj1 (Forall_forall _ _) (inv_history_epochs _ _ Hinv) kt Hhist) as Hkt_le.
+        exact (nat_le_not_lt _ _ Hkt_le Hle).
+      * apply lookup_by_key_none_iff. intros r' Hr'. simpl in Hr'.
+        unfold remove_peer_from_list in Hr'.
+        apply filter_In in Hr'. destruct Hr' as [Hr' _].
+        destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+        rewrite <- (inv_srv_epoch _ _ Hinv) in Hrev_le.
+        pose proof (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev st.(server).(srv_table)
+                      Hrev (inv_srv_table_in_history _ _ Hinv) Hrev_le) as Hnone.
+        exact (proj1 (lookup_by_key_none_iff _ _) Hnone r' Hr').
+      * exact (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hle).
+    + intros pk' e_rev t_rev kt [Htrip | Hrev] [<- | Hhist] Hlt.
+      * inversion Htrip; subst. simpl in Hlt.
+        exfalso. exact (nat_lt_irrefl _ Hlt).
+      * inversion Htrip; subst.
+        destruct (proj1 (Forall_forall _ _) (inv_history_times _ _ Hinv) kt Hhist) as [Hiss Hexp].
+        exact (nat_le_trans _ _ _ Hexp (nat_add_le_mono_r LEASE_TTL _ _ Hiss)).
+      * exfalso. simpl in Hlt.
+        destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+        exact (nat_le_not_lt _ _ Hrev_le (nat_lt_trans _ _ _ (le_n (S st.(server).(srv_epoch))) Hlt)).
+      * exact (inv_revoked_pre_expiry _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hlt).
+    + intros cm [<- | Hcm] Hsig.
+      * left; reflexivity.
+      * right. exact (inv_signed_ctrl_in_history _ _ Hinv cm Hcm Hsig).
+    + exact (inv_net_relay_mode _ _ Hinv).
+    + intros nid' nd' Hnd'.
+      destruct (inv_nodes _ _ Hinv nid' nd' Hnd') as [Hlt [Hme Hdel]].
+      split; [right; exact Hlt | split; [exact Hme |]].
+      intros pkt Hpkt.
+      destruct (Hdel pkt Hpkt) as [kt [srec [Hkt [Hlu Hown]]]].
+      exists kt, srec. repeat split; [right; exact Hkt | exact Hlu | exact Hown].
+
+  (* 6. Step_KeyRotate *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    assert (Hsrv_keys : Forall (fun r => In r.(pr_pubkey) st.(server).(srv_ever_keys))
+                               st.(server).(srv_table).(kt_entries))
+      by exact (proj1 (Forall_forall _ _) (inv_history_keys_ever _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    destruct (lookup_by_node_sound _ _ _ H) as [Hr_in Hr_nid].
+    assert (Hno_new_pk : forall r0, In r0 st.(server).(srv_table).(kt_entries) -> r0.(pr_pubkey) <> new_pk).
+    {
+      intros r0 Hr0 Heq.
+      apply H1. rewrite <- Heq.
+      exact (proj1 (Forall_forall _ _) Hsrv_keys r0 Hr0).
+    }
+    constructor; simpl.
+    + right. exact (inv_empty_in_history _ _ Hinv).
+    + left; reflexivity.
+    + reflexivity.
+    + constructor; [apply WF_KeyTable_rotate; assumption | exact (inv_history_wf _ _ Hinv)].
+    + constructor; [apply nat_le_refl |].
+      eapply Forall_weaken; [| exact (inv_history_epochs _ _ Hinv)].
+      intros kt Hle. apply le_S. exact Hle.
+    + constructor; [split; apply nat_le_refl | exact (inv_history_times _ _ Hinv)].
+    + constructor.
+      * apply Forall_forall. intros r' Hr'.
+        apply update_peer_in_list_In in Hr'.
+        destruct Hr' as [r0 [Hr0 ->]].
+        destruct (Nat.eqb r0.(pr_node) nid).
+        -- simpl. left; reflexivity.
+        -- right. exact (proj1 (Forall_forall _ _) Hsrv_keys r0 Hr0).
+      * eapply Forall_weaken; [| exact (inv_history_keys_ever _ _ Hinv)].
+        intros kt Hkt. eapply Forall_weaken; [| exact Hkt].
+        intros r0 Hr0. right; exact Hr0.
+    + intros pk' e_rev t_rev [Htrip | Hrev].
+      * inversion Htrip; subst.
+        split; [right; exact (proj1 (Forall_forall _ _) Hsrv_keys r Hr_in) | split; apply nat_le_refl].
+      * destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hev [Hlep Hlt]].
+        split; [right; exact Hev | split; [apply le_S; exact Hlep | exact Hlt]].
+    + intros pk' e_rev t_rev kt [Htrip | Hrev] [<- | Hhist] Hle.
+      * inversion Htrip; subst.
+        apply lookup_by_key_none_iff. intros r' Hr'. simpl in Hr'.
+        apply update_peer_in_list_In in Hr'.
+        destruct Hr' as [r0 [Hr0 ->]].
+        destruct (Nat.eqb r0.(pr_node) r.(pr_node)) eqn:En.
+        -- simpl. intro Heq.
+           apply H1. rewrite Heq.
+           exact (proj1 (Forall_forall _ _) Hsrv_keys r Hr_in).
+        -- intro Hpk_eq.
+           destruct Hsrv_wf as [_ [_ [Hnd_k _]]].
+           pose proof (NoDup_map_unique pr_pubkey _ r0 r Hnd_k Hr0 Hr_in Hpk_eq) as ->.
+           rewrite nat_eqb_refl in En. discriminate.
+      * inversion Htrip; subst.
+        exfalso.
+        pose proof (proj1 (Forall_forall _ _) (inv_history_epochs _ _ Hinv) kt Hhist) as Hkt_le.
+        exact (nat_le_not_lt _ _ Hkt_le Hle).
+      * apply lookup_by_key_none_iff. intros r' Hr'. simpl in Hr'.
+        apply update_peer_in_list_In in Hr'.
+        destruct Hr' as [r0 [Hr0 ->]].
+        destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hin_ev [Hrev_le _]].
+        destruct (Nat.eqb r0.(pr_node) nid).
+        -- simpl. intro Heq. apply H1. rewrite Heq. exact Hin_ev.
+        -- rewrite <- (inv_srv_epoch _ _ Hinv) in Hrev_le.
+           pose proof (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev st.(server).(srv_table)
+                         Hrev (inv_srv_table_in_history _ _ Hinv) Hrev_le) as Hnone.
+           exact (proj1 (lookup_by_key_none_iff _ _) Hnone r0 Hr0).
+      * exact (inv_revoked_enforced _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hle).
+    + intros pk' e_rev t_rev kt [Htrip | Hrev] [<- | Hhist] Hlt.
+      * inversion Htrip; subst. simpl in Hlt.
+        exfalso. exact (nat_lt_irrefl _ Hlt).
+      * inversion Htrip; subst.
+        destruct (proj1 (Forall_forall _ _) (inv_history_times _ _ Hinv) kt Hhist) as [Hiss Hexp].
+        exact (nat_le_trans _ _ _ Hexp (nat_add_le_mono_r LEASE_TTL _ _ Hiss)).
+      * exfalso. simpl in Hlt.
+        destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [_ [Hrev_le _]].
+        exact (nat_le_not_lt _ _ Hrev_le (nat_lt_trans _ _ _ (le_n (S st.(server).(srv_epoch))) Hlt)).
+      * exact (inv_revoked_pre_expiry _ _ Hinv pk' e_rev t_rev kt Hrev Hhist Hlt).
+    + intros cm [<- | Hcm] Hsig.
+      * left; reflexivity.
+      * right. exact (inv_signed_ctrl_in_history _ _ Hinv cm Hcm Hsig).
+    + exact (inv_net_relay_mode _ _ Hinv).
+    + intros nid' nd' Hnd'.
+      destruct (nat_eq_dec nid' nid) as [-> | Hneq].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst; simpl.
+        destruct (inv_nodes _ _ Hinv _ nd H0) as [Hlt [Hme Hdel]].
+        split; [right; exact Hlt | split; [exact Hme |]].
+        intros pkt Hpkt.
+        destruct (Hdel pkt Hpkt) as [kt [srec [Hkt [Hlu Hown]]]].
+        exists kt, srec. repeat split; [right; exact Hkt | exact Hlu | exact Hown].
+      * rewrite update_node_neq in Hnd' by exact Hneq.
+        destruct (inv_nodes _ _ Hinv nid' nd' Hnd') as [Hlt [Hme Hdel]].
+        split; [right; exact Hlt | split; [exact Hme |]].
+        intros pkt Hpkt.
+        destruct (Hdel pkt Hpkt) as [kt [srec [Hkt [Hlu Hown]]]].
+        exists kt, srec. repeat split; [right; exact Hkt | exact Hlu | exact Hown].
+
+  (* 7. Step_SetMLKEMCommitment *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + eapply WF_KeyTable_set_mlkem_commit; eassumption.
+    + intros r' Hr'. simpl in Hr'.
+      apply update_peer_in_list_In in Hr'.
+      destruct Hr' as [r0 [Hr0 ->]].
+      exists r0. split; [exact Hr0 |].
+      destruct (Nat.eqb r0.(pr_node) nid); reflexivity.
+
+  (* 8. Step_RegisterMLKEMKey *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + eapply WF_KeyTable_register_mlkem_key; eassumption.
+    + intros r' Hr'. simpl in Hr'.
+      apply update_peer_in_list_In in Hr'.
+      destruct Hr' as [r0 [Hr0 ->]].
+      exists r0. split; [exact Hr0 |].
+      destruct (Nat.eqb r0.(pr_node) nid); reflexivity.
+
+  (* 9. Step_RefreshLease *)
+  - assert (Hsrv_wf : WF_KeyTable commit_fn st.(server).(srv_table))
+      by exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ (inv_srv_table_in_history _ _ Hinv)).
+    apply SysInv_key_preserving_update; [exact Hinv | reflexivity | reflexivity | reflexivity | |].
+    + apply WF_KeyTable_refresh. exact Hsrv_wf.
+    + intros r' Hr'. exists r'. split; [exact Hr' | reflexivity].
+
+  (* 10. Step_Tick *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    + eapply Forall_weaken; [| exact (inv_history_times _ _ Hinv)].
+      intros kt [Hiss Hexp]. split; [apply le_S; exact Hiss | exact Hexp].
+    + intros pk' e_rev t_rev Hrev.
+      destruct (inv_revoked_meta _ _ Hinv pk' e_rev t_rev Hrev) as [Hev [Hlep Hlt]].
+      split; [exact Hev | split; [exact Hlep | apply le_S; exact Hlt]].
+
+  (* 11. Step_NodeSync *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv).
+    intros nid' nd' Hnd'.
+    destruct (nat_eq_dec nid' nid) as [-> | Hneq].
+    + rewrite update_node_eq in Hnd'. inversion Hnd'; subst; simpl.
+      destruct (inv_nodes _ _ Hinv nid nd H) as [_ [_ Hdel]].
+      split; [exact (inv_signed_ctrl_in_history _ _ Hinv cm H0 H1) | split; [reflexivity | exact Hdel]].
+    + rewrite update_node_neq in Hnd' by exact Hneq.
+      exact (inv_nodes _ _ Hinv nid' nd' Hnd').
+
+  (* 12. Step_SendDirect *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+
+  (* 13. Step_SendViaBlindRelay *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    constructor; [reflexivity | exact (inv_net_relay_mode _ _ Hinv)].
+
+  (* 14. Step_BlindRelayForward *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+
+  (* 15. Step_ReceiveDirect *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv).
+    intros nid' nd' Hnd'.
+    destruct (nat_eq_dec nid' nid) as [-> | Hneq].
+    + rewrite update_node_eq in Hnd'. inversion Hnd'; subst; simpl.
+      destruct (inv_nodes _ _ Hinv nid nd H) as [Hlt [Hme Hdel]].
+      split; [exact Hlt | split; [exact Hme |]].
+      intros pkt' [<- | Hpkt'].
+      * exists nd.(nd_local_table), sender_rec.
+        repeat split; assumption.
+      * exact (Hdel pkt' Hpkt').
+    + rewrite update_node_neq in Hnd' by exact Hneq.
+      exact (inv_nodes _ _ Hinv nid' nd' Hnd').
+
+  (* 16. Step_RevokedOrCompromisedSend *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+
+  (* 17. Step_RevokedOrCompromisedSendRelay *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    constructor; [reflexivity | exact (inv_net_relay_mode _ _ Hinv)].
+
+  (* 18. Step_AdversaryForgeControl *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    intros cm [<- | Hcm] Hsig.
+    + simpl in Hsig. discriminate.
+    + exact (inv_signed_ctrl_in_history _ _ Hinv cm Hcm Hsig).
+
+  (* 19. Step_AdversarySpoofData *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+
+  (* 20. Step_NetworkDropCtrl *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    intros cm' Hcm' Hsig.
+    apply (inv_signed_ctrl_in_history _ _ Hinv cm'); [| exact Hsig].
+    rewrite H.
+    apply in_app_iff in Hcm'. apply in_app_iff.
+    destruct Hcm' as [H1 | H2]; [left; exact H1 | right; right; exact H2].
+
+  (* 21. Step_NetworkDropData *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_net_relay_mode _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+
+  (* 22. Step_NetworkDropRelay *)
+  - constructor; simpl;
+      try exact (inv_empty_in_history _ _ Hinv);
+      try exact (inv_srv_table_in_history _ _ Hinv);
+      try exact (inv_srv_epoch _ _ Hinv);
+      try exact (inv_history_wf _ _ Hinv);
+      try exact (inv_history_epochs _ _ Hinv);
+      try exact (inv_history_times _ _ Hinv);
+      try exact (inv_history_keys_ever _ _ Hinv);
+      try exact (inv_revoked_meta _ _ Hinv);
+      try exact (inv_revoked_enforced _ _ Hinv);
+      try exact (inv_revoked_pre_expiry _ _ Hinv);
+      try exact (inv_signed_ctrl_in_history _ _ Hinv);
+      try exact (inv_nodes _ _ Hinv).
+    apply Forall_forall. intros pkt' Hpkt'.
+    apply (proj1 (Forall_forall _ _) (inv_net_relay_mode _ _ Hinv)).
+    rewrite H.
+    apply in_app_iff in Hpkt'. apply in_app_iff.
+    destruct Hpkt' as [H1 | H2]; [left; exact H1 | right; right; exact H2].
+Qed.
+
+Lemma SysInv_steps :
+  forall commit_fn st1 st2,
+    SysInv commit_fn st1 -> Steps commit_fn st1 st2 -> SysInv commit_fn st2.
+Proof.
+  intros commit_fn st1 st2 Hinv Hsteps.
+  induction Hsteps.
+  - exact Hinv.
+  - exact (SysInv_step commit_fn st2 st3 (IHHsteps Hinv) H).
+Qed.
+
+Theorem SysInv_reachable :
+  forall commit_fn st, Reachable commit_fn st -> SysInv commit_fn st.
+Proof.
+  intros commit_fn st Hreach.
+  exact (SysInv_steps commit_fn init_state st (SysInv_init commit_fn) Hreach).
+Qed.
+
+(** * Main Distributed Protocol Theorems *)
+
+Theorem reachable_server_wf :
+  forall commit_fn st,
+    Reachable commit_fn st ->
+    WF_KeyTable commit_fn st.(server).(srv_table) /\
+    Forall (WF_KeyTable commit_fn) st.(server).(srv_history) /\
+    (forall cm,
+       In cm st.(net_ctrl) ->
+       cm.(cm_signed) = true ->
+       In cm.(cm_table) st.(server).(srv_history)).
+Proof.
+  intros commit_fn st Hreach.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  split.
+  - exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _
+                 (inv_srv_table_in_history _ _ Hinv)).
+  - split.
+    + exact (inv_history_wf _ _ Hinv).
+    + exact (inv_signed_ctrl_in_history _ _ Hinv).
+Qed.
+
+Theorem reachable_nodes_authentic_and_wf :
+  forall commit_fn st nid nd,
+    Reachable commit_fn st ->
+    st.(nodes) nid = Some nd ->
+    In nd.(nd_local_table) st.(server).(srv_history) /\
+    WF_KeyTable commit_fn nd.(nd_local_table).
+Proof.
+  intros commit_fn st nid nd Hreach Hnd.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  destruct (inv_nodes _ _ Hinv nid nd Hnd) as [Hin _].
+  split.
+  - exact Hin.
+  - exact (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) _ Hin).
+Qed.
+
+Theorem node_epoch_monotone_step :
+  forall commit_fn st st' nid nd,
+    Step commit_fn st st' ->
+    st.(nodes) nid = Some nd ->
+    exists nd',
+      st'.(nodes) nid = Some nd' /\
+      nd.(nd_max_epoch) <= nd'.(nd_max_epoch).
+Proof.
+  intros commit_fn st st' nid nd Hstep Hnd.
+  destruct Hstep; simpl;
+    try (exists nd; split; [exact Hnd | apply nat_le_refl]).
+  - (* Step_EnrollNode *)
+    destruct (nat_eq_dec nid nid0) as [-> | Hneq].
+    + rewrite H in Hnd. discriminate.
+    + rewrite update_node_neq by exact Hneq.
+      exists nd. split; [exact Hnd | apply nat_le_refl].
+  - (* Step_KeyRotate *)
+    destruct (nat_eq_dec nid nid0) as [-> | Hneq].
+    + rewrite update_node_eq.
+      rewrite H0 in Hnd. inversion Hnd; subst.
+      eexists; split; [reflexivity | simpl; apply nat_le_refl].
+    + rewrite update_node_neq by exact Hneq.
+      exists nd. split; [exact Hnd | apply nat_le_refl].
+  - (* Step_NodeSync *)
+    destruct (nat_eq_dec nid nid0) as [-> | Hneq].
+    + rewrite update_node_eq.
+      rewrite H in Hnd. inversion Hnd; subst.
+      eexists; split; [reflexivity | simpl; apply le_S_n; apply le_S; exact H2].
+    + rewrite update_node_neq by exact Hneq.
+      exists nd. split; [exact Hnd | apply nat_le_refl].
+  - (* Step_ReceiveDirect *)
+    destruct (nat_eq_dec nid nid0) as [-> | Hneq].
+    + rewrite update_node_eq.
+      rewrite H in Hnd. inversion Hnd; subst.
+      eexists; split; [reflexivity | simpl; apply nat_le_refl].
+    + rewrite update_node_neq by exact Hneq.
+      exists nd. split; [exact Hnd | apply nat_le_refl].
+Qed.
+
+Theorem node_epoch_monotone :
+  forall commit_fn st st' nid nd,
+    Steps commit_fn st st' ->
+    st.(nodes) nid = Some nd ->
+    exists nd',
+      st'.(nodes) nid = Some nd' /\
+      nd.(nd_max_epoch) <= nd'.(nd_max_epoch).
+Proof.
+  intros commit_fn st st' nid nd Hsteps Hnd.
+  induction Hsteps.
+  - exists nd. split; [exact Hnd | apply nat_le_refl].
+  - destruct (IHHsteps Hnd) as [nd2 [Hnd2 Hle12]].
+    destruct (node_epoch_monotone_step commit_fn st2 st3 nid nd2 H Hnd2) as [nd3 [Hnd3 Hle23]].
+    exists nd3. split; [exact Hnd3 | exact (nat_le_trans _ _ _ Hle12 Hle23)].
+Qed.
+
+Theorem clock_monotone_step :
+  forall commit_fn st st', Step commit_fn st st' -> st.(sys_time) <= st'.(sys_time).
+Proof.
+  intros commit_fn st st' Hstep.
+  destruct Hstep; simpl; try apply nat_le_refl.
+  apply le_S. apply nat_le_refl.
+Qed.
+
+Theorem clock_monotone :
+  forall commit_fn st st', Steps commit_fn st st' -> st.(sys_time) <= st'.(sys_time).
+Proof.
+  intros commit_fn st st' Hsteps.
+  induction Hsteps.
+  - apply nat_le_refl.
+  - exact (nat_le_trans _ _ _ IHHsteps (clock_monotone_step commit_fn _ _ H)).
+Qed.
+
+Theorem no_central_data_transit :
+  forall commit_fn,
+    (forall st nid nd pkt,
+       Reachable commit_fn st ->
+       st.(nodes) nid = Some nd ->
+       In pkt nd.(nd_delivered) ->
+       pkt.(dp_mode) = DirectP2P \/ pkt.(dp_mode) = BlindRelay) /\
+    (forall st st',
+       Step commit_fn st st' ->
+       (st'.(net_data) <> st.(net_data) \/
+        st'.(net_relay) <> st.(net_relay) \/
+        exists nid nd nd',
+          st.(nodes) nid = Some nd /\
+          st'.(nodes) nid = Some nd' /\
+          nd'.(nd_delivered) <> nd.(nd_delivered)) ->
+       st'.(server) = st.(server)).
+Proof.
+  intro commit_fn.
+  split.
+  - intros st nid nd pkt _ _ _.
+    destruct pkt.(dp_mode); [left | right]; reflexivity.
+  - intros st st' Hstep Hdata.
+    destruct Hstep; simpl in *; try reflexivity;
+      exfalso;
+      destruct Hdata as [Hnet | [Hrel | [nid0 [nd0 [nd0' [Hnd0 [Hnd0' Hneq]]]]]]];
+      try (apply Hnet; reflexivity);
+      try (apply Hrel; reflexivity).
+    + (* Step_EnrollNode *)
+      destruct (nat_eq_dec nid0 nid) as [-> | Hne].
+      * rewrite H in Hnd0. discriminate.
+      * rewrite update_node_neq in Hnd0' by exact Hne.
+        rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst.
+        exact (Hneq eq_refl).
+    + (* Step_AllocateClientIP *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_ReleaseClientIP *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_UpdateUnderlay *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_RevokeNode *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_KeyRotate *)
+      destruct (nat_eq_dec nid0 nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd0'. inversion Hnd0'; subst.
+        rewrite H0 in Hnd0. inversion Hnd0; subst.
+        exact (Hneq eq_refl).
+      * rewrite update_node_neq in Hnd0' by exact Hne.
+        rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst.
+        exact (Hneq eq_refl).
+    + (* Step_SetMLKEMCommitment *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_RegisterMLKEMKey *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+    + (* Step_RefreshLease *)
+      rewrite Hnd0 in Hnd0'. inversion Hnd0'; subst. exact (Hneq eq_refl).
+Qed.
+
+Theorem delivered_packet_source_authenticated :
+  forall commit_fn st v nd pkt,
+    Reachable commit_fn st ->
+    st.(nodes) v = Some nd ->
+    In pkt nd.(nd_delivered) ->
+    exists kt sender_rec,
+      In kt st.(server).(srv_history) /\
+      WF_KeyTable commit_fn kt /\
+      lookup_by_key kt pkt.(dp_sender_pk) = Some sender_rec /\
+      lookup_by_ip kt pkt.(dp_src_ip) = Some sender_rec /\
+      (forall r',
+         In r' kt.(kt_entries) ->
+         peer_owns_ip r' pkt.(dp_src_ip) ->
+         r' = sender_rec).
+Proof.
+  intros commit_fn st v nd pkt Hreach Hnd Hpkt.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  destruct (inv_nodes _ _ Hinv v nd Hnd) as [_ [_ Hdel]].
+  destruct (Hdel pkt Hpkt) as [kt [sender_rec [Hkt [Hlu Hown]]]].
+  pose proof (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) kt Hkt) as Hwf.
+  destruct (lookup_by_key_sound _ _ _ Hlu) as [Hin_s _].
+  exists kt, sender_rec.
+  split; [exact Hkt |].
+  split; [exact Hwf |].
+  split; [exact Hlu |].
+  split; [exact (lookup_by_ip_complete commit_fn kt sender_rec pkt.(dp_src_ip) Hwf Hin_s Hown) |].
+  intros r' Hr' Hown'.
+  exact (proj1 (cryptokey_routing_unique_owner commit_fn kt r' sender_rec pkt.(dp_src_ip)
+                  Hwf Hr' Hin_s Hown' Hown)).
+Qed.
+
+Theorem outsider_cannot_deliver :
+  forall commit_fn st v nd pkt,
+    Reachable commit_fn st ->
+    st.(nodes) v = Some nd ->
+    ~ In pkt.(dp_sender_pk) st.(server).(srv_ever_keys) ->
+    ~ In pkt nd.(nd_delivered).
+Proof.
+  intros commit_fn st v nd pkt Hreach Hnd Hout Hdel_in.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  destruct (inv_nodes _ _ Hinv v nd Hnd) as [_ [_ Hdel]].
+  destruct (Hdel pkt Hdel_in) as [kt [sender_rec [Hkt [Hlu _]]]].
+  destruct (lookup_by_key_sound _ _ _ Hlu) as [Hin_s Hpk_eq].
+  pose proof (proj1 (Forall_forall _ _) (inv_history_keys_ever _ _ Hinv) kt Hkt) as Hkt_keys.
+  pose proof (proj1 (Forall_forall _ _) Hkt_keys sender_rec Hin_s) as Hin_ev.
+  simpl in Hin_ev.
+  rewrite Hpk_eq in Hin_ev.
+  exact (Hout Hin_ev).
+Qed.
+
+(** Even with DERP-style [BlindRelay] fallback:
+    1. Every data-plane or blind-relay transition leaves the entire central
+       server state ([srv_epoch], [srv_table], [srv_revoked], [srv_ever_keys],
+       [srv_history]) completely untouched;
+    2. Every packet queued at the blind relay is tagged [BlindRelay];
+    3. The blind relay holds no registered node key, so any outsider/relay-forged
+       packet (whether [DirectP2P] or [BlindRelay]) can never be delivered. *)
+Theorem no_central_data_termination :
+  forall commit_fn,
+    (forall st st',
+       Step commit_fn st st' ->
+       (st'.(net_data) <> st.(net_data) \/
+        st'.(net_relay) <> st.(net_relay) \/
+        exists nid nd nd',
+          st.(nodes) nid = Some nd /\
+          st'.(nodes) nid = Some nd' /\
+          nd'.(nd_delivered) <> nd.(nd_delivered)) ->
+       st'.(server) = st.(server) /\
+       st'.(server).(srv_epoch) = st.(server).(srv_epoch) /\
+       st'.(server).(srv_table) = st.(server).(srv_table) /\
+       st'.(server).(srv_revoked) = st.(server).(srv_revoked) /\
+       st'.(server).(srv_ever_keys) = st.(server).(srv_ever_keys) /\
+       st'.(server).(srv_history) = st.(server).(srv_history)) /\
+    (forall st pkt,
+       Reachable commit_fn st ->
+       In pkt st.(net_relay) ->
+       pkt.(dp_mode) = BlindRelay) /\
+    (forall st v nd pkt,
+       Reachable commit_fn st ->
+       st.(nodes) v = Some nd ->
+       ~ In pkt.(dp_sender_pk) st.(server).(srv_ever_keys) ->
+       ~ In pkt nd.(nd_delivered)).
+Proof.
+  intro commit_fn.
+  split; [| split].
+  - intros st st' Hstep Hdata.
+    pose proof (proj2 (no_central_data_transit commit_fn) st st' Hstep Hdata) as Hsrv.
+    rewrite Hsrv. repeat split.
+  - intros st pkt Hreach Hrel.
+    pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+    exact (proj1 (Forall_forall _ _) (inv_net_relay_mode _ _ Hinv) pkt Hrel).
+  - exact (outsider_cannot_deliver commit_fn).
+Qed.
+
+Theorem revocation_enforced_after_sync :
+  forall commit_fn st pk e_rev t_rev,
+    Reachable commit_fn st ->
+    In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+    (forall kt,
+       In kt st.(server).(srv_history) ->
+       e_rev <= kt.(kt_epoch) ->
+       lookup_by_key kt pk = None) /\
+    (forall v nd,
+       st.(nodes) v = Some nd ->
+       e_rev <= nd.(nd_max_epoch) ->
+       (forall st' nd' pkt,
+          Step commit_fn st st' ->
+          st'.(nodes) v = Some nd' ->
+          pkt.(dp_sender_pk) = pk ->
+          In pkt nd'.(nd_delivered) ->
+          In pkt nd.(nd_delivered)) /\
+       (forall dst_ip peer_rec,
+          lookup_by_ip nd.(nd_local_table) dst_ip = Some peer_rec ->
+          peer_rec.(pr_pubkey) <> pk)).
+Proof.
+  intros commit_fn st pk e_rev t_rev Hreach Hrev.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  assert (Hpart_a :
+    forall kt,
+      In kt st.(server).(srv_history) ->
+      e_rev <= kt.(kt_epoch) ->
+      lookup_by_key kt pk = None).
+  {
+    intros kt Hkt Hep.
+    exact (inv_revoked_enforced _ _ Hinv pk e_rev t_rev kt Hrev Hkt Hep).
+  }
+  split; [exact Hpart_a |].
+  intros v nd Hnd Hsynced.
+  destruct (inv_nodes _ _ Hinv v nd Hnd) as [Hlt_hist [Hlt_ep _]].
+  assert (Hnone : lookup_by_key nd.(nd_local_table) pk = None).
+  {
+    apply Hpart_a; [exact Hlt_hist | rewrite Hlt_ep; exact Hsynced].
+  }
+  split.
+  - intros st' nd' pkt Hstep Hnd' Hsender Hin'.
+    destruct Hstep; simpl in *;
+      try (rewrite Hnd in Hnd'; inversion Hnd'; subst; exact Hin').
+    + (* Step_EnrollNode *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite H in Hnd. discriminate.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_KeyRotate *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H0 in Hnd. inversion Hnd; subst. exact Hin'.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_NodeSync *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst. exact Hin'.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_ReceiveDirect *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst.
+        destruct Hin' as [<- | Hin_old].
+        -- exfalso.
+           rewrite Hnone in H3. discriminate.
+        -- exact Hin_old.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+  - intros dst_ip peer_rec Hlu.
+    destruct (lookup_by_ip_sound _ _ _ Hlu) as [Hpeer_in _].
+    exact (proj1 (lookup_by_key_none_iff _ _) Hnone peer_rec Hpeer_in).
+Qed.
+
+(** ** Bounded-Time Revocation Without Sync (Under Partition)
+
+    Once the global clock advances strictly past one lease window after
+    revocation ([t_rev + LEASE_TTL < st.(sys_time)]), EVERY node [v] in the
+    network — even a completely partitioned node that NEVER synced to [e_rev] —
+    either:
+      (1) has already synced to [nd_max_epoch >= e_rev] (so [pk] is absent from
+          its local table), OR
+      (2) still holds a pre-revocation table ([nd_max_epoch < e_rev]) whose
+          lease has already expired ([kt_expires_at <= t_rev + LEASE_TTL < sys_time])
+          and therefore fails closed.
+
+    Consequently, NO node in the network (synced or partitioned) can execute
+    [Step_ReceiveDirect] for a packet from [pk] (whether [DirectP2P] or
+    [BlindRelay]), nor can it execute [Step_SendDirect] or [Step_SendViaBlindRelay]
+    to (or as) [pk]. *)
+Theorem bounded_revocation_under_partition :
+  forall commit_fn st pk e_rev t_rev,
+    Reachable commit_fn st ->
+    In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+    t_rev + LEASE_TTL < st.(sys_time) ->
+    forall v nd,
+      st.(nodes) v = Some nd ->
+      ((e_rev <= nd.(nd_max_epoch) /\
+        lookup_by_key nd.(nd_local_table) pk = None) \/
+       (nd.(nd_max_epoch) < e_rev /\
+        nd.(nd_local_table).(kt_expires_at) <= t_rev + LEASE_TTL /\
+        nd.(nd_local_table).(kt_expires_at) < st.(sys_time))) /\
+      (forall st' nd' pkt,
+         Step commit_fn st st' ->
+         st'.(nodes) v = Some nd' ->
+         pkt.(dp_sender_pk) = pk ->
+         In pkt nd'.(nd_delivered) ->
+         In pkt nd.(nd_delivered)) /\
+      (st.(sys_time) <= nd.(nd_local_table).(kt_expires_at) ->
+       lookup_by_key nd.(nd_local_table) pk = None /\
+       forall dst_ip peer_rec,
+         lookup_by_ip nd.(nd_local_table) dst_ip = Some peer_rec ->
+         peer_rec.(pr_pubkey) <> pk).
+Proof.
+  intros commit_fn st pk e_rev t_rev Hreach Hrev Hpast v nd Hnd.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  destruct (inv_nodes _ _ Hinv v nd Hnd) as [Hlt_hist [Hlt_ep _]].
+  assert (Hdich :
+    (e_rev <= nd.(nd_max_epoch) /\
+     lookup_by_key nd.(nd_local_table) pk = None) \/
+    (nd.(nd_max_epoch) < e_rev /\
+     nd.(nd_local_table).(kt_expires_at) <= t_rev + LEASE_TTL /\
+     nd.(nd_local_table).(kt_expires_at) < st.(sys_time))).
+  {
+    destruct (nat_le_lt_dec e_rev nd.(nd_max_epoch)) as [Hge | Hlt].
+    - left. split; [exact Hge |].
+      apply (inv_revoked_enforced _ _ Hinv pk e_rev t_rev nd.(nd_local_table) Hrev Hlt_hist).
+      rewrite Hlt_ep. exact Hge.
+    - right.
+      assert (Hexp_le : nd.(nd_local_table).(kt_expires_at) <= t_rev + LEASE_TTL).
+      {
+        apply (inv_revoked_pre_expiry _ _ Hinv pk e_rev t_rev nd.(nd_local_table) Hrev Hlt_hist).
+        rewrite Hlt_ep. exact Hlt.
+      }
+      split; [exact Hlt |].
+      split; [exact Hexp_le |].
+      exact (nat_le_lt_trans _ _ _ Hexp_le Hpast).
+  }
+  assert (Hunexp_none :
+    st.(sys_time) <= nd.(nd_local_table).(kt_expires_at) ->
+    lookup_by_key nd.(nd_local_table) pk = None).
+  {
+    intro Hvalid.
+    destruct Hdich as [[_ Hnone] | [_ [_ Hexp_lt]]].
+    - exact Hnone.
+    - exfalso. exact (nat_lt_not_le _ _ Hexp_lt Hvalid).
+  }
+  split; [exact Hdich |].
+  split.
+  - intros st' nd' pkt Hstep Hnd' Hsender Hin'.
+    destruct Hstep; simpl in *;
+      try (rewrite Hnd in Hnd'; inversion Hnd'; subst; exact Hin').
+    + (* Step_EnrollNode *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite H in Hnd. discriminate.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_KeyRotate *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H0 in Hnd. inversion Hnd; subst. exact Hin'.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_NodeSync *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst. exact Hin'.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+    + (* Step_ReceiveDirect *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst.
+        destruct Hin' as [<- | Hin_old].
+        -- exfalso.
+           pose proof (Hunexp_none H1) as Hnone.
+           rewrite Hnone in H3. discriminate.
+        -- exact Hin_old.
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. exact Hin'.
+  - intro Hvalid.
+    pose proof (Hunexp_none Hvalid) as Hnone.
+    split; [exact Hnone |].
+    intros dst_ip peer_rec Hlu.
+    destruct (lookup_by_ip_sound _ _ _ Hlu) as [Hpeer_in _].
+    exact (proj1 (lookup_by_key_none_iff _ _) Hnone peer_rec Hpeer_in).
+Qed.
+
+Theorem direct_p2p_connectivity :
+  forall commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload,
+    Reachable commit_fn st ->
+    st.(nodes) u = Some nd_u ->
+    st.(nodes) v = Some nd_v ->
+    In rec_u st.(server).(srv_table).(kt_entries) ->
+    rec_u.(pr_node) = u ->
+    nd_u.(nd_pubkey) = rec_u.(pr_pubkey) ->
+    In rec_v st.(server).(srv_table).(kt_entries) ->
+    rec_v.(pr_node) = v ->
+    nd_v.(nd_pubkey) = rec_v.(pr_pubkey) ->
+    nd_u.(nd_local_table) = st.(server).(srv_table) ->
+    nd_v.(nd_local_table) = st.(server).(srv_table) ->
+    st.(sys_time) <= st.(server).(srv_table).(kt_expires_at) ->
+    peer_owns_ip rec_u ip_u ->
+    peer_owns_ip rec_v ip_v ->
+    exists st1 st2 pkt nd_v',
+      Step commit_fn st st1 /\
+      Step commit_fn st1 st2 /\
+      st1.(server) = st.(server) /\
+      st2.(server) = st.(server) /\
+      pkt.(dp_sender_pk) = nd_u.(nd_pubkey) /\
+      pkt.(dp_receiver_pk) = nd_v.(nd_pubkey) /\
+      pkt.(dp_src_ip) = ip_u /\
+      pkt.(dp_dst_ip) = ip_v /\
+      pkt.(dp_payload) = payload /\
+      pkt.(dp_mode) = DirectP2P /\
+      st2.(nodes) v = Some nd_v' /\
+      In pkt nd_v'.(nd_delivered).
+Proof.
+  intros commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload
+    Hreach Hnd_u Hnd_v Hru_in Hru_id Hpku Hrv_in Hrv_id Hpkv
+    Htab_u Htab_v Hlease Hown_u Hown_v.
+  destruct (reachable_server_wf commit_fn st Hreach) as [Hwf _].
+  pose proof (lookup_by_key_complete commit_fn _ rec_u Hwf Hru_in) as Hlu_u.
+  pose proof (lookup_by_key_complete commit_fn _ rec_v Hwf Hrv_in) as Hlu_v.
+  pose proof (lookup_by_ip_complete commit_fn _ rec_v ip_v Hwf Hrv_in Hown_v) as Hlu_ipv.
+  set (pkt := {|
+    dp_sender_pk := nd_u.(nd_pubkey);
+    dp_receiver_pk := rec_v.(pr_pubkey);
+    dp_src_ip := ip_u;
+    dp_dst_ip := ip_v;
+    dp_payload := payload;
+    dp_mode := DirectP2P;
+  |}).
+  set (st1 := {|
+    sys_time := st.(sys_time);
+    server := st.(server);
+    nodes := st.(nodes);
+    net_ctrl := st.(net_ctrl);
+    net_data := pkt :: st.(net_data);
+    net_relay := st.(net_relay);
+  |}).
+  set (nd_v' := {|
+    nd_id := nd_v.(nd_id);
+    nd_pubkey := nd_v.(nd_pubkey);
+    nd_local_table := nd_v.(nd_local_table);
+    nd_max_epoch := nd_v.(nd_max_epoch);
+    nd_delivered := pkt :: nd_v.(nd_delivered);
+  |}).
+  set (st2 := {|
+    sys_time := st1.(sys_time);
+    server := st1.(server);
+    nodes := update_node st1.(nodes) v nd_v';
+    net_ctrl := st1.(net_ctrl);
+    net_data := st1.(net_data);
+    net_relay := st1.(net_relay);
+  |}).
+  exists st1, st2, pkt, nd_v'.
+  repeat split.
+  - eapply Step_SendDirect with (nid := u) (nd := nd_u) (self_rec := rec_u) (peer_rec := rec_v).
+    + exact Hnd_u.
+    + rewrite Htab_u. exact Hlease.
+    + rewrite Htab_u, Hpku. exact Hlu_u.
+    + exact Hown_u.
+    + rewrite Htab_u. exact Hlu_ipv.
+  - eapply Step_ReceiveDirect with (nid := v) (nd := nd_v) (pkt := pkt)
+                                   (sender_rec := rec_u) (self_rec := rec_v).
+    + exact Hnd_v.
+    + simpl. left; reflexivity.
+    + simpl. rewrite Htab_v. exact Hlease.
+    + simpl. symmetry; exact Hpkv.
+    + simpl. rewrite Htab_v, Hpku. exact Hlu_u.
+    + simpl. exact Hown_u.
+    + rewrite Htab_v, Hpkv. exact Hlu_v.
+    + simpl. exact Hown_v.
+  - simpl. symmetry; exact Hpkv.
+  - simpl. rewrite update_node_eq. reflexivity.
+  - simpl. left; reflexivity.
+Qed.
+
+(** End-to-end connectivity through the untrusted DERP-style blind relay in
+    3 steps ([Step_SendViaBlindRelay] -> [Step_BlindRelayForward] ->
+    [Step_ReceiveDirect]) when direct UDP hole-punching is blocked. *)
+Theorem relayed_p2p_connectivity :
+  forall commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload,
+    Reachable commit_fn st ->
+    st.(nodes) u = Some nd_u ->
+    st.(nodes) v = Some nd_v ->
+    In rec_u st.(server).(srv_table).(kt_entries) ->
+    rec_u.(pr_node) = u ->
+    nd_u.(nd_pubkey) = rec_u.(pr_pubkey) ->
+    In rec_v st.(server).(srv_table).(kt_entries) ->
+    rec_v.(pr_node) = v ->
+    nd_v.(nd_pubkey) = rec_v.(pr_pubkey) ->
+    nd_u.(nd_local_table) = st.(server).(srv_table) ->
+    nd_v.(nd_local_table) = st.(server).(srv_table) ->
+    st.(sys_time) <= st.(server).(srv_table).(kt_expires_at) ->
+    peer_owns_ip rec_u ip_u ->
+    peer_owns_ip rec_v ip_v ->
+    exists st1 st2 st3 pkt nd_v',
+      Step commit_fn st st1 /\
+      Step commit_fn st1 st2 /\
+      Step commit_fn st2 st3 /\
+      st1.(server) = st.(server) /\
+      st2.(server) = st.(server) /\
+      st3.(server) = st.(server) /\
+      pkt.(dp_sender_pk) = nd_u.(nd_pubkey) /\
+      pkt.(dp_receiver_pk) = nd_v.(nd_pubkey) /\
+      pkt.(dp_src_ip) = ip_u /\
+      pkt.(dp_dst_ip) = ip_v /\
+      pkt.(dp_payload) = payload /\
+      pkt.(dp_mode) = BlindRelay /\
+      st3.(nodes) v = Some nd_v' /\
+      In pkt nd_v'.(nd_delivered).
+Proof.
+  intros commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload
+    Hreach Hnd_u Hnd_v Hru_in Hru_id Hpku Hrv_in Hrv_id Hpkv
+    Htab_u Htab_v Hlease Hown_u Hown_v.
+  destruct (reachable_server_wf commit_fn st Hreach) as [Hwf _].
+  pose proof (lookup_by_key_complete commit_fn _ rec_u Hwf Hru_in) as Hlu_u.
+  pose proof (lookup_by_key_complete commit_fn _ rec_v Hwf Hrv_in) as Hlu_v.
+  pose proof (lookup_by_ip_complete commit_fn _ rec_v ip_v Hwf Hrv_in Hown_v) as Hlu_ipv.
+  set (pkt := {|
+    dp_sender_pk := nd_u.(nd_pubkey);
+    dp_receiver_pk := rec_v.(pr_pubkey);
+    dp_src_ip := ip_u;
+    dp_dst_ip := ip_v;
+    dp_payload := payload;
+    dp_mode := BlindRelay;
+  |}).
+  set (st1 := {|
+    sys_time := st.(sys_time);
+    server := st.(server);
+    nodes := st.(nodes);
+    net_ctrl := st.(net_ctrl);
+    net_data := st.(net_data);
+    net_relay := pkt :: st.(net_relay);
+  |}).
+  set (st2 := {|
+    sys_time := st1.(sys_time);
+    server := st1.(server);
+    nodes := st1.(nodes);
+    net_ctrl := st1.(net_ctrl);
+    net_data := pkt :: st1.(net_data);
+    net_relay := st1.(net_relay);
+  |}).
+  set (nd_v' := {|
+    nd_id := nd_v.(nd_id);
+    nd_pubkey := nd_v.(nd_pubkey);
+    nd_local_table := nd_v.(nd_local_table);
+    nd_max_epoch := nd_v.(nd_max_epoch);
+    nd_delivered := pkt :: nd_v.(nd_delivered);
+  |}).
+  set (st3 := {|
+    sys_time := st2.(sys_time);
+    server := st2.(server);
+    nodes := update_node st2.(nodes) v nd_v';
+    net_ctrl := st2.(net_ctrl);
+    net_data := st2.(net_data);
+    net_relay := st2.(net_relay);
+  |}).
+  exists st1, st2, st3, pkt, nd_v'.
+  repeat split.
+  - eapply Step_SendViaBlindRelay with (nid := u) (nd := nd_u) (self_rec := rec_u) (peer_rec := rec_v).
+    + exact Hnd_u.
+    + rewrite Htab_u. exact Hlease.
+    + rewrite Htab_u, Hpku. exact Hlu_u.
+    + exact Hown_u.
+    + rewrite Htab_u. exact Hlu_ipv.
+  - eapply Step_BlindRelayForward with (pkt := pkt).
+    + simpl. left; reflexivity.
+    + reflexivity.
+  - eapply Step_ReceiveDirect with (nid := v) (nd := nd_v) (pkt := pkt)
+                                   (sender_rec := rec_u) (self_rec := rec_v).
+    + exact Hnd_v.
+    + simpl. left; reflexivity.
+    + simpl. rewrite Htab_v. exact Hlease.
+    + simpl. symmetry; exact Hpkv.
+    + simpl. rewrite Htab_v, Hpku. exact Hlu_u.
+    + simpl. exact Hown_u.
+    + rewrite Htab_v, Hpkv. exact Hlu_v.
+    + simpl. exact Hown_v.
+  - simpl. symmetry; exact Hpkv.
+  - simpl. rewrite update_node_eq. reflexivity.
+  - simpl. left; reflexivity.
+Qed.
+
+Theorem key_table_convergence_step :
+  forall commit_fn st u nd,
+    Reachable commit_fn st ->
+    In {| cm_signed := true; cm_table := st.(server).(srv_table) |} st.(net_ctrl) ->
+    st.(nodes) u = Some nd ->
+    nd.(nd_max_epoch) < st.(server).(srv_epoch) ->
+    st.(sys_time) <= st.(server).(srv_table).(kt_expires_at) ->
+    exists st' nd',
+      Step commit_fn st st' /\
+      st'.(nodes) u = Some nd' /\
+      nd'.(nd_local_table) = st.(server).(srv_table) /\
+      nd'.(nd_max_epoch) = st.(server).(srv_epoch).
+Proof.
+  intros commit_fn st u nd Hreach Hcm Hnd Hlt Hlease.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  set (cm := {| cm_signed := true; cm_table := st.(server).(srv_table) |}).
+  set (nd' := {|
+    nd_id := nd.(nd_id);
+    nd_pubkey := nd.(nd_pubkey);
+    nd_local_table := cm.(cm_table);
+    nd_max_epoch := cm.(cm_table).(kt_epoch);
+    nd_delivered := nd.(nd_delivered);
+  |}).
+  set (st' := {|
+    sys_time := st.(sys_time);
+    server := st.(server);
+    nodes := update_node st.(nodes) u nd';
+    net_ctrl := st.(net_ctrl);
+    net_data := st.(net_data);
+    net_relay := st.(net_relay);
+  |}).
+  exists st', nd'.
+  repeat split.
+  - eapply Step_NodeSync with (nid := u) (nd := nd) (cm := cm).
+    + exact Hnd.
+    + exact Hcm.
+    + reflexivity.
+    + simpl. rewrite (inv_srv_epoch _ _ Hinv). exact Hlt.
+    + simpl. exact Hlease.
+  - simpl. rewrite update_node_eq. reflexivity.
+  - simpl. exact (inv_srv_epoch _ _ Hinv).
+Qed.
+
+(** Even after arbitrary clock advancement (when all previously issued tables
+    have expired), the central server can execute [Step_RefreshLease] and any
+    reachable node can immediately sync to the freshly leased table. *)
+Theorem lease_refresh_restores_sync :
+  forall commit_fn st u nd,
+    Reachable commit_fn st ->
+    st.(nodes) u = Some nd ->
+    exists st1 st2 nd',
+      Step commit_fn st st1 /\
+      Step commit_fn st1 st2 /\
+      st2.(nodes) u = Some nd' /\
+      nd'.(nd_local_table) = st2.(server).(srv_table) /\
+      nd'.(nd_max_epoch) = st2.(server).(srv_epoch) /\
+      st2.(sys_time) <= nd'.(nd_local_table).(kt_expires_at).
+Proof.
+  intros commit_fn st u nd Hreach Hnd.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  destruct (inv_nodes _ _ Hinv u nd Hnd) as [Hlt_hist [Hlt_ep _]].
+  pose proof (proj1 (Forall_forall _ _) (inv_history_epochs _ _ Hinv) _ Hlt_hist) as Hnd_le.
+  simpl in Hnd_le.
+  rewrite Hlt_ep in Hnd_le.
+  set (new_epoch := S st.(server).(srv_epoch)).
+  set (new_table := {|
+    kt_epoch := new_epoch;
+    kt_issued_at := st.(sys_time);
+    kt_expires_at := st.(sys_time) + LEASE_TTL;
+    kt_entries := st.(server).(srv_table).(kt_entries);
+  |}).
+  set (new_srv := {|
+    srv_epoch := new_epoch;
+    srv_table := new_table;
+    srv_revoked := st.(server).(srv_revoked);
+    srv_ever_keys := st.(server).(srv_ever_keys);
+    srv_history := new_table :: st.(server).(srv_history);
+  |}).
+  set (cm := {| cm_signed := true; cm_table := new_table |}).
+  set (st1 := {|
+    sys_time := st.(sys_time);
+    server := new_srv;
+    nodes := st.(nodes);
+    net_ctrl := cm :: st.(net_ctrl);
+    net_data := st.(net_data);
+    net_relay := st.(net_relay);
+  |}).
+  set (nd' := {|
+    nd_id := nd.(nd_id);
+    nd_pubkey := nd.(nd_pubkey);
+    nd_local_table := new_table;
+    nd_max_epoch := new_epoch;
+    nd_delivered := nd.(nd_delivered);
+  |}).
+  set (st2 := {|
+    sys_time := st1.(sys_time);
+    server := st1.(server);
+    nodes := update_node st1.(nodes) u nd';
+    net_ctrl := st1.(net_ctrl);
+    net_data := st1.(net_data);
+    net_relay := st1.(net_relay);
+  |}).
+  exists st1, st2, nd'.
+  repeat split.
+  - apply Step_RefreshLease.
+  - eapply Step_NodeSync with (nid := u) (nd := nd) (cm := cm).
+    + exact Hnd.
+    + simpl. left; reflexivity.
+    + reflexivity.
+    + simpl. unfold new_epoch. apply le_n_S. exact Hnd_le.
+    + simpl. apply nat_le_add_r.
+  - simpl. rewrite update_node_eq. reflexivity.
+  - simpl. apply nat_le_add_r.
+Qed.
+
+(** ** Option A: In-Person ML-KEM-1024 Commitment & Registration Binding
+
+    For EVERY hash/commitment function [commit_fn], in every reachable state,
+    every peer record carrying a registered ML-KEM-1024 public key [Some mk]
+    in any authentic server-published table (or any synced node's local table)
+    MUST carry the matching in-person commitment [Some (commit_fn mk)].
+    No peer can ever inject an uncommitted or mismatched ML-KEM key into the mesh. *)
+Theorem mlkem_registration_preserves_commitment :
+  forall commit_fn st,
+    Reachable commit_fn st ->
+    (forall kt r mk,
+       In kt st.(server).(srv_history) ->
+       In r kt.(kt_entries) ->
+       r.(pr_mlkem_key) = Some mk ->
+       r.(pr_mlkem_commit) = Some (commit_fn mk)) /\
+    (forall nid nd r mk,
+       st.(nodes) nid = Some nd ->
+       In r nd.(nd_local_table).(kt_entries) ->
+       r.(pr_mlkem_key) = Some mk ->
+       r.(pr_mlkem_commit) = Some (commit_fn mk)).
+Proof.
+  intros commit_fn st Hreach.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  assert (Hhist :
+    forall kt r mk,
+      In kt st.(server).(srv_history) ->
+      In r kt.(kt_entries) ->
+      r.(pr_mlkem_key) = Some mk ->
+      r.(pr_mlkem_commit) = Some (commit_fn mk)).
+  {
+    intros kt r mk Hkt Hr Hmk.
+    pose proof (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) kt Hkt) as [Hpr _].
+    pose proof (proj1 (Forall_forall _ _) Hpr r Hr) as Hrwf.
+    exact (WF_PeerRecord_mlkem_commit commit_fn r mk Hrwf Hmk).
+  }
+  split; [exact Hhist |].
+  intros nid nd r mk Hnd Hr Hmk.
+  destruct (inv_nodes _ _ Hinv nid nd Hnd) as [Hlt_hist _].
+  exact (Hhist nd.(nd_local_table) r mk Hlt_hist Hr Hmk).
+Qed.
+
+(** For EVERY hash/commitment function [commit_fn], in every reachable state,
+    no two distinct peer records in any authentic server-published table (or
+    any synced node's local table) share the same registered ML-KEM-1024
+    public key. *)
+Theorem mlkem_keys_globally_unique :
+  forall commit_fn st,
+    Reachable commit_fn st ->
+    (forall kt r1 r2 mk,
+       In kt st.(server).(srv_history) ->
+       In r1 kt.(kt_entries) ->
+       In r2 kt.(kt_entries) ->
+       r1.(pr_mlkem_key) = Some mk ->
+       r2.(pr_mlkem_key) = Some mk ->
+       r1 = r2) /\
+    (forall nid nd r1 r2 mk,
+       st.(nodes) nid = Some nd ->
+       In r1 nd.(nd_local_table).(kt_entries) ->
+       In r2 nd.(nd_local_table).(kt_entries) ->
+       r1.(pr_mlkem_key) = Some mk ->
+       r2.(pr_mlkem_key) = Some mk ->
+       r1 = r2).
+Proof.
+  intros commit_fn st Hreach.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
+  assert (Hhist :
+    forall kt r1 r2 mk,
+      In kt st.(server).(srv_history) ->
+      In r1 kt.(kt_entries) ->
+      In r2 kt.(kt_entries) ->
+      r1.(pr_mlkem_key) = Some mk ->
+      r2.(pr_mlkem_key) = Some mk ->
+      r1 = r2).
+  {
+    intros kt r1 r2 mk Hkt Hr1 Hr2 Hmk1 Hmk2.
+    pose proof (proj1 (Forall_forall _ _) (inv_history_wf _ _ Hinv) kt Hkt)
+      as [_ [_ [_ [_ Hmlkem_u]]]].
+    exact (Hmlkem_u r1 r2 mk Hr1 Hr2 Hmk1 Hmk2).
+  }
+  split; [exact Hhist |].
+  intros nid nd r1 r2 mk Hnd Hr1 Hr2 Hmk1 Hmk2.
+  destruct (inv_nodes _ _ Hinv nid nd Hnd) as [Hlt_hist _].
+  exact (Hhist nd.(nd_local_table) r1 r2 mk Hlt_hist Hr1 Hr2 Hmk1 Hmk2).
+Qed.

@@ -1,0 +1,44 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "mockmesh",
+    srcs = ["mesh.go"],
+    importpath = "retrocomp.network/testing/mockmesh",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/server",
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//test/bufconn",
+    ],
+)
+
+go_test(
+    name = "mockmesh_test",
+    srcs = [
+        "generative_test.go",
+        "mesh_test.go",
+    ],
+    deps = [
+        ":mockmesh",
+        "//coord/server",
+        "//coord/store",
+        "//endpoint/db",
+        "//endpoint/syncer",
+        "//endpoint/wireguard",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_grpc//test/bufconn",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

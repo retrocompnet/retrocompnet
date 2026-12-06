@@ -1,0 +1,660 @@
+package store_test
+
+import (
+	"bytes"
+	"crypto/mlkem"
+	"crypto/sha256"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"retrocomp.network/coord/store"
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
+)
+
+func newTestSQLiteStore(t *testing.T) (*store.SQLiteStore, string, *keytable.SignerV1, *keytable.Verifier, *fakeClock) {
+	t.Helper()
+	signer, err := keytable.GenerateSignerV1("coord-sqlite-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
+	dbPath := filepath.Join(t.TempDir(), "coord.sqlite")
+	st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error: %v", err)
+	}
+	t.Cleanup(func() {
+		// Ignore close error if test already closed st explicitly to test reopen.
+		_ = st.Close()
+	})
+	return st, dbPath, signer, verifier, clk
+}
+
+func TestNewSQLiteStoreValidation(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-sqlite-val")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "coord.sqlite")
+
+	if _, err := store.NewSQLiteStore("", signer, time.Hour, nil); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Errorf("NewSQLiteStore(empty path) error = %v, want %v", err, store.ErrInvalidConfig)
+	}
+	if _, err := store.NewSQLiteStore(dbPath, nil, time.Hour, nil); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Errorf("NewSQLiteStore(nil signer) error = %v, want %v", err, store.ErrInvalidConfig)
+	}
+	if _, err := store.NewSQLiteStore(dbPath, signer, 0, nil); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Errorf("NewSQLiteStore(zero ttl) error = %v, want %v", err, store.ErrInvalidConfig)
+	}
+	st, err := store.NewSQLiteStore(dbPath, signer, time.Hour, nil)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(default clock) error: %v", err)
+	}
+	if st.Latest() == nil {
+		t.Fatal("Latest() returned nil on freshly initialized SQLiteStore")
+	}
+	if err := st.Close(); err != nil {
+		t.Errorf("Close() error: %v", err)
+	}
+}
+
+func TestSQLiteStoreRestartDurabilityAndMonotonicEpoch(t *testing.T) {
+	t.Parallel()
+
+	st, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+
+	key1 := testWGKey(1)
+	key1Rot := testWGKey(11)
+	key2 := testWGKey(2)
+
+	// Epoch 1: enroll node 1.
+	if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 0, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	// Epoch 2: enroll node 2.
+	if _, err := st.EnrollNode(2, key2, keytable.IPv4(10, 253, 0, 2), nil, "eu-central"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	// Epoch 3: allocate client IP to node 1.
+	alloc1, _, err := st.AllocateNextClientIP(1, 16)
+	if err != nil {
+		t.Fatalf("AllocateNextClientIP(1) error: %v", err)
+	}
+	if alloc1.Address != keytable.IPv4(10, 128, 0, 1) {
+		t.Fatalf("first AllocateNextClientIP = %s, want 10.128.0.1", keytable.FormatIPv4(alloc1.Address))
+	}
+	// Promote bucket_idx 0 -> 1 -> 2 (must persist across reopen).
+	for wantBucket := 1; wantBucket <= 2; wantBucket++ {
+		dealloc, nextBucket, signed, evalErr := st.EvaluateAllocationTTL(alloc1.Address, 10, 4, 4)
+		if evalErr != nil {
+			t.Fatalf("EvaluateAllocationTTL() error: %v", evalErr)
+		}
+		if dealloc || nextBucket != wantBucket || signed != nil {
+			t.Fatalf("EvaluateAllocationTTL() = (%v, %d, %v), want (false, %d, nil)", dealloc, nextBucket, signed, wantBucket)
+		}
+	}
+
+	// Epoch 4: rotate key on node 1 (revokes key1).
+	clk.Advance(time.Hour)
+	rotTime := clk.Now()
+	if _, err := st.RotateKey(1, key1Rot); err != nil {
+		t.Fatalf("RotateKey(1) error: %v", err)
+	}
+	// Epoch 5: revoke node 2 (revokes key2).
+	clk.Advance(time.Hour)
+	revTime := clk.Now()
+	if _, err := st.RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+
+	ktBeforeRestart, err := verifier.VerifySignedKeyTable(st.Latest(), clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(before restart) error: %v", err)
+	}
+	if ktBeforeRestart.Epoch != 5 {
+		t.Fatalf("epoch before restart = %d, want 5", ktBeforeRestart.Epoch)
+	}
+
+	// Close and reopen SQLiteStore to simulate a full process restart.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() before restart error: %v", err)
+	}
+
+	reopened, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(reopen) error: %v", err)
+	}
+	defer func() {
+		if closeErr := reopened.Close(); closeErr != nil {
+			t.Errorf("reopened.Close() error: %v", closeErr)
+		}
+	}()
+
+	// Persisted Latest() must stay at epoch 5 (no reset!).
+	ktAfterRestart, err := verifier.VerifySignedKeyTable(reopened.Latest(), clk.Now(), 4)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(after restart) error: %v", err)
+	}
+	if ktAfterRestart.Epoch != 5 || len(ktAfterRestart.Peers) != 1 || ktAfterRestart.Peers[0].NodeId != 1 {
+		t.Fatalf("after restart: epoch=%d peers=%d, want epoch=5 peers=1", ktAfterRestart.Epoch, len(ktAfterRestart.Peers))
+	}
+
+	// Allocation TTL bucket index must survive restart.
+	allocs, err := reopened.ListAllocations(1)
+	if err != nil {
+		t.Fatalf("reopened.ListAllocations(1) error: %v", err)
+	}
+	if len(allocs) != 1 || allocs[0].Address != alloc1.Address || allocs[0].BucketIdx != 2 {
+		t.Fatalf("reopened.ListAllocations(1) = %+v, want single allocation at bucket 2", allocs)
+	}
+
+	// Permanent revocations and ever_nodes / ever_keys must survive restart.
+	if ep, revAt, ok := reopened.IsRevoked(key1); !ok || ep != 4 || !revAt.Equal(rotTime) {
+		t.Errorf("reopened.IsRevoked(key1) = (%d, %v, %v), want (4, %v, true)", ep, revAt, ok, rotTime)
+	}
+	if ep, revAt, ok := reopened.IsRevoked(key2); !ok || ep != 5 || !revAt.Equal(revTime) {
+		t.Errorf("reopened.IsRevoked(key2) = (%d, %v, %v), want (5, %v, true)", ep, revAt, ok, revTime)
+	}
+	revokedList, err := reopened.ListRevoked()
+	if err != nil {
+		t.Fatalf("reopened.ListRevoked() error: %v", err)
+	}
+	if len(revokedList) != 2 || revokedList[0].Epoch != 4 || revokedList[1].Epoch != 5 {
+		t.Fatalf("reopened.ListRevoked() = %+v, want 2 entries at epochs 4 and 5", revokedList)
+	}
+	if _, err := reopened.EnrollNode(2, testWGKey(99), keytable.IPv4(10, 253, 0, 99), nil, ""); !errors.Is(err, store.ErrNodeExists) {
+		t.Errorf("re-enroll revoked nodeID 2 error = %v, want %v", err, store.ErrNodeExists)
+	}
+	if _, err := reopened.EnrollNode(3, key1, keytable.IPv4(10, 253, 0, 3), nil, ""); !errors.Is(err, store.ErrKeyAlreadyUsed) {
+		t.Errorf("re-enroll revoked key1 error = %v, want %v", err, store.ErrKeyAlreadyUsed)
+	}
+	if _, err := reopened.EnrollNode(3, key2, keytable.IPv4(10, 253, 0, 3), nil, ""); !errors.Is(err, store.ErrKeyAlreadyUsed) {
+		t.Errorf("re-enroll revoked key2 error = %v, want %v", err, store.ErrKeyAlreadyUsed)
+	}
+
+	// Next mutation after reopen must advance strictly from epoch 5 -> 6.
+	skt6, err := reopened.RefreshLease()
+	if err != nil {
+		t.Fatalf("reopened.RefreshLease() error: %v", err)
+	}
+	kt6, err := verifier.VerifySignedKeyTable(skt6, clk.Now(), 5)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 6) error: %v", err)
+	}
+	if kt6.Epoch != 6 {
+		t.Errorf("epoch after reopen mutation = %d, want 6", kt6.Epoch)
+	}
+}
+
+func TestStoreQuotaAllocationAndTTLBothBackends(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, verifier, clk := newTestStore(t)
+				t.Cleanup(func() {
+					if err := st.Close(); err != nil {
+						t.Errorf("MemoryStore.Close() error: %v", err)
+					}
+				})
+				return st, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, verifier, clk := b.make(t)
+			if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			// ListPeers returns both nodes in ascending NodeId order.
+			peers, err := st.ListPeers()
+			if err != nil {
+				t.Fatalf("ListPeers() error: %v", err)
+			}
+			if len(peers) != 2 || peers[0].NodeId != 1 || peers[1].NodeId != 2 {
+				t.Fatalf("ListPeers() = %+v, want nodes [1, 2]", peers)
+			}
+
+			// AllocateNextClientIP picks lowest unused starting at 10.128.0.1 and enforces quota.
+			a1, _, err := st.AllocateNextClientIP(1, 2)
+			if err != nil {
+				t.Fatalf("AllocateNextClientIP(1 #1) error: %v", err)
+			}
+			a2, _, err := st.AllocateNextClientIP(1, 2)
+			if err != nil {
+				t.Fatalf("AllocateNextClientIP(1 #2) error: %v", err)
+			}
+			if a1.Address != keytable.IPv4(10, 128, 0, 1) || a2.Address != keytable.IPv4(10, 128, 0, 2) {
+				t.Fatalf("allocated IPs = (%s, %s), want (10.128.0.1, 10.128.0.2)",
+					keytable.FormatIPv4(a1.Address), keytable.FormatIPv4(a2.Address))
+			}
+
+			// 3rd allocation on node 1 hits quota.
+			if _, _, err := st.AllocateNextClientIP(1, 2); !errors.Is(err, store.ErrQuotaExceeded) {
+				t.Errorf("AllocateNextClientIP(over quota) error = %v, want %v", err, store.ErrQuotaExceeded)
+			}
+			// Unknown node rejected.
+			if _, _, err := st.AllocateNextClientIP(99, 2); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("AllocateNextClientIP(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+			if _, err := st.ListAllocations(99); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("ListAllocations(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+
+			// Release 10.128.0.1 and verify node 2 reuses the lowest free gap 10.128.0.1.
+			if _, err := st.ReleaseClientIP(1, a1.Address); err != nil {
+				t.Fatalf("ReleaseClientIP(a1) error: %v", err)
+			}
+			a3, _, err := st.AllocateNextClientIP(2, 2)
+			if err != nil {
+				t.Fatalf("AllocateNextClientIP(node 2) error: %v", err)
+			}
+			if a3.Address != keytable.IPv4(10, 128, 0, 1) {
+				t.Errorf("reused gap IP = %s, want 10.128.0.1", keytable.FormatIPv4(a3.Address))
+			}
+
+			// TTL evaluation: unknown IP fails.
+			if _, _, _, err := st.EvaluateAllocationTTL(keytable.IPv4(10, 128, 9, 9), 1, 1, 1); !errors.Is(err, store.ErrAllocationNotFound) {
+				t.Errorf("EvaluateAllocationTTL(unknown) error = %v, want %v", err, store.ErrAllocationNotFound)
+			}
+
+			// Promote a2 (node 1, 10.128.0.2): bucket 0 -> 1 -> 2, then demote 2 -> 1 -> 0 -> deallocate.
+			clk.Advance(48 * time.Hour)
+			dealloc, nextIdx, signed, err := st.EvaluateAllocationTTL(a2.Address, 10, 3, 5)
+			if err != nil || dealloc || nextIdx != 1 || signed != nil {
+				t.Fatalf("TTL promote 0->1 = (%v, %d, %v, %v), want (false, 1, nil, nil)", dealloc, nextIdx, signed, err)
+			}
+			dealloc, nextIdx, signed, err = st.EvaluateAllocationTTL(a2.Address, 1, 1, 1)
+			if err != nil || dealloc || nextIdx != 2 || signed != nil {
+				t.Fatalf("TTL promote 1->2 = (%v, %d, %v, %v), want (false, 2, nil, nil)", dealloc, nextIdx, signed, err)
+			}
+
+			// Demote 2 -> 1 -> 0.
+			dealloc, nextIdx, signed, err = st.EvaluateAllocationTTL(a2.Address, 0, 5, 5)
+			if err != nil || dealloc || nextIdx != 1 || signed != nil {
+				t.Fatalf("TTL demote 2->1 = (%v, %d, %v, %v), want (false, 1, nil, nil)", dealloc, nextIdx, signed, err)
+			}
+			dealloc, nextIdx, signed, err = st.EvaluateAllocationTTL(a2.Address, 10, 1, 5)
+			if err != nil || dealloc || nextIdx != 0 || signed != nil {
+				t.Fatalf("TTL demote 1->0 = (%v, %d, %v, %v), want (false, 0, nil, nil)", dealloc, nextIdx, signed, err)
+			}
+
+			// Unhealthy at bucket 0 triggers deallocation and signs a fresh KeyTable!
+			dealloc, nextIdx, signed, err = st.EvaluateAllocationTTL(a2.Address, 0, 0, 0)
+			if err != nil || !dealloc || nextIdx != 0 || signed == nil {
+				t.Fatalf("TTL deallocate 0->drop = (%v, %d, %v, %v), want (true, 0, non-nil, nil)", dealloc, nextIdx, signed, err)
+			}
+			kt, err := verifier.VerifySignedKeyTable(signed, clk.Now(), 0)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(after TTL dealloc) error: %v", err)
+			}
+			idx, err := keytable.BuildIndex(kt)
+			if err != nil {
+				t.Fatalf("BuildIndex() error: %v", err)
+			}
+			if _, exists := idx.ByIP(a2.Address); exists {
+				t.Errorf("deallocated IP %s still present in KeyTable", keytable.FormatIPv4(a2.Address))
+			}
+
+			// Revoking node 2 cascades and frees 10.128.0.1 for reuse by node 1.
+			if _, err := st.RevokeNode(2); err != nil {
+				t.Fatalf("RevokeNode(2) error: %v", err)
+			}
+			reclaimed, _, err := st.AllocateNextClientIP(1, 2)
+			if err != nil {
+				t.Fatalf("AllocateNextClientIP(after revoke cascade) error: %v", err)
+			}
+			if reclaimed.Address != keytable.IPv4(10, 128, 0, 1) {
+				t.Errorf("reclaimed IP after RevokeNode cascade = %s, want 10.128.0.1", keytable.FormatIPv4(reclaimed.Address))
+			}
+		})
+	}
+}
+
+func TestSQLiteStoreSubscribeLatestWinsAndClose(t *testing.T) {
+	t.Parallel()
+
+	st, _, _, verifier, clk := newTestSQLiteStore(t)
+
+	ch, unsub := st.Subscribe()
+	defer unsub()
+
+	if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, ""); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, ""); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if _, err := st.RefreshLease(); err != nil {
+		t.Fatalf("RefreshLease() error: %v", err)
+	}
+
+	select {
+	case skt, ok := <-ch:
+		if !ok {
+			t.Fatal("subscription channel closed unexpectedly")
+		}
+		kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 0)
+		if err != nil {
+			t.Fatalf("VerifySignedKeyTable() error: %v", err)
+		}
+		if kt.Epoch != 3 {
+			t.Errorf("received epoch = %d, want 3", kt.Epoch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SQLiteStore broadcast")
+	}
+
+	// Closing the store closes active subscriber channels safely and unsub remains idempotent.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if _, ok := <-ch; ok {
+		t.Error("expected subscriber channel closed after Close()")
+	}
+	unsub()
+}
+
+func TestSQLiteStoreErrorInvariants(t *testing.T) {
+	t.Parallel()
+
+	st, _, _, _, _ := newTestSQLiteStore(t)
+
+	key1 := testWGKey(1)
+	mgmt1 := keytable.IPv4(10, 253, 0, 1)
+	if _, err := st.EnrollNode(1, key1, mgmt1, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	if _, err := st.EnrollNode(0, testWGKey(90), keytable.IPv4(10, 253, 0, 90), nil, ""); !errors.Is(err, store.ErrInvalidNodeID) {
+		t.Errorf("EnrollNode(0) error = %v, want %v", err, store.ErrInvalidNodeID)
+	}
+	if _, err := st.EnrollNode(1, testWGKey(91), keytable.IPv4(10, 253, 0, 91), nil, ""); !errors.Is(err, store.ErrNodeExists) {
+		t.Errorf("EnrollNode(dup node) error = %v, want %v", err, store.ErrNodeExists)
+	}
+	if _, err := st.EnrollNode(2, key1, keytable.IPv4(10, 253, 0, 2), nil, ""); !errors.Is(err, store.ErrKeyAlreadyUsed) {
+		t.Errorf("EnrollNode(dup key) error = %v, want %v", err, store.ErrKeyAlreadyUsed)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 128, 0, 1), nil, ""); !errors.Is(err, store.ErrInvalidIP) {
+		t.Errorf("EnrollNode(wrong subnet) error = %v, want %v", err, store.ErrInvalidIP)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(2), mgmt1, nil, ""); !errors.Is(err, store.ErrIPInUse) {
+		t.Errorf("EnrollNode(dup mgmt IP) error = %v, want %v", err, store.ErrIPInUse)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "", Port: 51820}}, ""); !errors.Is(err, store.ErrInvalidUnderlay) {
+		t.Errorf("EnrollNode(bad underlay) error = %v, want %v", err, store.ErrInvalidUnderlay)
+	}
+
+	clientIP := keytable.IPv4(10, 128, 3, 4)
+	if _, err := st.AllocateClientIP(1, clientIP); err != nil {
+		t.Fatalf("AllocateClientIP() error: %v", err)
+	}
+	if _, err := st.AllocateClientIP(99, keytable.IPv4(10, 128, 3, 5)); !errors.Is(err, store.ErrNodeNotFound) {
+		t.Errorf("AllocateClientIP(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+	}
+	if _, err := st.AllocateClientIP(1, keytable.IPv4(10, 253, 0, 99)); !errors.Is(err, store.ErrInvalidIP) {
+		t.Errorf("AllocateClientIP(wrong subnet) error = %v, want %v", err, store.ErrInvalidIP)
+	}
+	if _, err := st.AllocateClientIP(1, clientIP); !errors.Is(err, store.ErrIPInUse) {
+		t.Errorf("AllocateClientIP(in use) error = %v, want %v", err, store.ErrIPInUse)
+	}
+
+	if _, err := st.ReleaseClientIP(99, clientIP); !errors.Is(err, store.ErrNodeNotFound) {
+		t.Errorf("ReleaseClientIP(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+	}
+	if _, err := st.ReleaseClientIP(1, keytable.IPv4(10, 128, 9, 9)); !errors.Is(err, store.ErrIPNotOwned) {
+		t.Errorf("ReleaseClientIP(not owned) error = %v, want %v", err, store.ErrIPNotOwned)
+	}
+
+	if _, err := st.UpdateUnderlay(99, []*rcnpb.UnderlayEndpoint{{Host: "203.0.113.9", Port: 51820}}); !errors.Is(err, store.ErrNodeNotFound) {
+		t.Errorf("UpdateUnderlay(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+	}
+	if _, err := st.UpdateUnderlay(1, []*rcnpb.UnderlayEndpoint{{Host: "203.0.113.9", Port: 0}}); !errors.Is(err, store.ErrInvalidUnderlay) {
+		t.Errorf("UpdateUnderlay(bad port) error = %v, want %v", err, store.ErrInvalidUnderlay)
+	}
+
+	if _, err := st.RotateKey(99, testWGKey(50)); !errors.Is(err, store.ErrNodeNotFound) {
+		t.Errorf("RotateKey(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+	}
+	if _, err := st.RotateKey(1, key1); !errors.Is(err, store.ErrKeyAlreadyUsed) {
+		t.Errorf("RotateKey(already used) error = %v, want %v", err, store.ErrKeyAlreadyUsed)
+	}
+
+	if _, err := st.RevokeNode(99); !errors.Is(err, store.ErrNodeNotFound) {
+		t.Errorf("RevokeNode(unknown node) error = %v, want %v", err, store.ErrNodeNotFound)
+	}
+}
+
+func TestMLKEMCommitmentAndRegistrationBothBackendsAndSQLiteRestart(t *testing.T) {
+	t.Parallel()
+
+	dk1, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(1) error: %v", err)
+	}
+	dk2, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(2) error: %v", err)
+	}
+	ek1 := dk1.EncapsulationKey().Bytes()
+	ek2 := dk2.EncapsulationKey().Bytes()
+	commit1 := sha256.Sum256(ek1)
+	commit2 := sha256.Sum256(ek2)
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, verifier, clk := newTestStore(t)
+				t.Cleanup(func() {
+					if err := st.Close(); err != nil {
+						t.Errorf("MemoryStore.Close() error: %v", err)
+					}
+				})
+				return st, verifier, clk
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				st, _, _, verifier, clk := newTestSQLiteStore(t)
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+
+			st, verifier, clk := b.make(t)
+			if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			// Registration before commitment must fail with ErrNoMLKEMCommitment.
+			if _, err := st.RegisterMLKEMKey(1, ek1); !errors.Is(err, store.ErrNoMLKEMCommitment) {
+				t.Errorf("RegisterMLKEMKey(before commit) error = %v, want %v", err, store.ErrNoMLKEMCommitment)
+			}
+
+			// Invalid inputs and unknown node checks.
+			if _, err := st.SetMLKEMCommitment(1, [32]byte{}); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("SetMLKEMCommitment(zero) error = %v, want %v", err, store.ErrInvalidInput)
+			}
+			if _, err := st.SetMLKEMCommitment(99, commit1); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("SetMLKEMCommitment(unknown) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+			if _, err := st.RegisterMLKEMKey(1, []byte{1, 2, 3}); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("RegisterMLKEMKey(short) error = %v, want %v", err, store.ErrInvalidInput)
+			}
+			if _, err := st.RegisterMLKEMKey(1, bytes.Repeat([]byte{0xff}, keytable.MLKEMPublicKeySize)); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("RegisterMLKEMKey(invalid encoding) error = %v, want %v", err, store.ErrInvalidInput)
+			}
+			if _, err := st.RegisterMLKEMKey(99, ek1); !errors.Is(err, store.ErrNodeNotFound) {
+				t.Errorf("RegisterMLKEMKey(unknown) error = %v, want %v", err, store.ErrNodeNotFound)
+			}
+
+			// Enroll commitment for node 1.
+			skt, err := st.SetMLKEMCommitment(1, commit1)
+			if err != nil {
+				t.Fatalf("SetMLKEMCommitment(1) error: %v", err)
+			}
+			kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), 2)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(commit1) error: %v", err)
+			}
+			if !bytes.Equal(kt.Peers[0].MlkemPubkeySha256, commit1[:]) || len(kt.Peers[0].MlkemPublicKey) != 0 {
+				t.Fatalf("peer 1 after SetMLKEMCommitment: commitLen=%d pubLen=%d",
+					len(kt.Peers[0].MlkemPubkeySha256), len(kt.Peers[0].MlkemPublicKey))
+			}
+
+			// Duplicate commitment on node 2 must fail.
+			if _, err := st.SetMLKEMCommitment(2, commit1); !errors.Is(err, store.ErrCommitmentInUse) {
+				t.Errorf("SetMLKEMCommitment(2, dup commit1) error = %v, want %v", err, store.ErrCommitmentInUse)
+			}
+
+			// Registering a mismatched ML-KEM key on node 1 must fail with ErrCommitmentMismatch.
+			if _, err := st.RegisterMLKEMKey(1, ek2); !errors.Is(err, store.ErrCommitmentMismatch) {
+				t.Errorf("RegisterMLKEMKey(1, wrong key) error = %v, want %v", err, store.ErrCommitmentMismatch)
+			}
+
+			// Valid registration on node 1 succeeds and publishes verified mlkem_public_key.
+			skt, err = st.RegisterMLKEMKey(1, ek1)
+			if err != nil {
+				t.Fatalf("RegisterMLKEMKey(1, valid) error: %v", err)
+			}
+			kt, err = verifier.VerifySignedKeyTable(skt, clk.Now(), 3)
+			if err != nil {
+				t.Fatalf("VerifySignedKeyTable(register1) error: %v", err)
+			}
+			if !bytes.Equal(kt.Peers[0].MlkemPublicKey, ek1) {
+				t.Fatal("peer 1 mlkem_public_key mismatch after RegisterMLKEMKey")
+			}
+
+			// Enroll commitment and register key for node 2 as well.
+			if _, err := st.SetMLKEMCommitment(2, commit2); err != nil {
+				t.Fatalf("SetMLKEMCommitment(2) error: %v", err)
+			}
+			if _, err := st.RegisterMLKEMKey(2, ek2); err != nil {
+				t.Fatalf("RegisterMLKEMKey(2) error: %v", err)
+			}
+		})
+	}
+
+	// Verify commitment and registered ML-KEM key persist across full SQLite restart.
+	st, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+	if _, err := st.EnrollNode(1, testWGKey(10), keytable.IPv4(10, 253, 1, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(11), keytable.IPv4(10, 253, 1, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if _, err := st.SetMLKEMCommitment(1, commit1); err != nil {
+		t.Fatalf("SetMLKEMCommitment(1) error: %v", err)
+	}
+	if _, err := st.SetMLKEMCommitment(2, commit2); err != nil {
+		t.Fatalf("SetMLKEMCommitment(2) error: %v", err)
+	}
+	if _, err := st.RegisterMLKEMKey(1, ek1); err != nil {
+		t.Fatalf("RegisterMLKEMKey(1) error: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() before restart error: %v", err)
+	}
+
+	reopened, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(reopen) error: %v", err)
+	}
+	defer func() {
+		if closeErr := reopened.Close(); closeErr != nil {
+			t.Errorf("reopened.Close() error: %v", closeErr)
+		}
+	}()
+
+	peers, err := reopened.ListPeers()
+	if err != nil {
+		t.Fatalf("reopened.ListPeers() error: %v", err)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("reopened.ListPeers() len = %d, want 2", len(peers))
+	}
+	if !bytes.Equal(peers[0].MlkemPubkeySha256, commit1[:]) || !bytes.Equal(peers[0].MlkemPublicKey, ek1) {
+		t.Fatal("node 1 ML-KEM commitment/key did not persist across SQLite restart")
+	}
+	if !bytes.Equal(peers[1].MlkemPubkeySha256, commit2[:]) || len(peers[1].MlkemPublicKey) != 0 {
+		t.Fatal("node 2 ML-KEM commitment did not persist across SQLite restart")
+	}
+
+	// Node 2 can register against its persisted commitment after restart.
+	sktAfterRestart, err := reopened.RegisterMLKEMKey(2, ek2)
+	if err != nil {
+		t.Fatalf("reopened.RegisterMLKEMKey(2) error: %v", err)
+	}
+	ktAfterRestart, err := verifier.VerifySignedKeyTable(sktAfterRestart, clk.Now(), 5)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(after restart) error: %v", err)
+	}
+	if !bytes.Equal(ktAfterRestart.Peers[1].MlkemPublicKey, ek2) {
+		t.Fatal("node 2 mlkem_public_key mismatch after post-restart registration")
+	}
+}
+
+func TestSQLiteStatefulGenerativeModelConformance(t *testing.T) {
+	t.Parallel()
+
+	runStatefulGenerativeModelConformance(t, func(
+		t *testing.T,
+		signer *keytable.SignerV1,
+		leaseTTL time.Duration,
+		now func() time.Time,
+	) store.Store {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "gen.sqlite")
+		st, err := store.NewSQLiteStore(dbPath, signer, leaseTTL, now)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := st.Close(); err != nil {
+				t.Errorf("SQLiteStore.Close() error: %v", err)
+			}
+		})
+		return st
+	})
+}

@@ -1,0 +1,50 @@
+From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs.
+
+(** * Axiom & Assumption Verification Audit for All Main RCN Theorems *)
+
+(** ** Types.v *)
+Print Assumptions service_mgmt_disjoint.
+Print Assumptions service_client_disjoint.
+Print Assumptions mgmt_client_disjoint.
+Print Assumptions rpc_is_service.
+Print Assumptions dns_is_service.
+Print Assumptions design_pdf_cidr_misaligned.
+Print Assumptions design_pdf_upper_slash9_overlaps_service.
+
+(** ** KeyTable.v *)
+Print Assumptions LEASE_TTL_pos.
+Print Assumptions peer_owns_ipb_iff.
+Print Assumptions lookup_by_node_complete.
+Print Assumptions lookup_by_key_complete.
+Print Assumptions lookup_by_ip_complete.
+Print Assumptions cryptokey_routing_unique_owner.
+Print Assumptions mgmt_ip_authenticates_node.
+
+(** ** AllocationTTL.v *)
+Print Assumptions bucket_days_bounds.
+Print Assumptions bucket_days_strictly_increasing.
+Print Assumptions ttl_step_preserves_bounds.
+Print Assumptions ttl_healthy_monotone.
+Print Assumptions ttl_healthy_saturates_at_365.
+Print Assumptions ttl_unhealthy_dealloc_bound.
+Print Assumptions ttl_max_reclamation_days.
+
+(** ** Proofs.v *)
+Print Assumptions reachable_server_wf.
+Print Assumptions reachable_nodes_authentic_and_wf.
+Print Assumptions node_epoch_monotone_step.
+Print Assumptions node_epoch_monotone.
+Print Assumptions clock_monotone_step.
+Print Assumptions clock_monotone.
+Print Assumptions no_central_data_transit.
+Print Assumptions no_central_data_termination.
+Print Assumptions delivered_packet_source_authenticated.
+Print Assumptions outsider_cannot_deliver.
+Print Assumptions revocation_enforced_after_sync.
+Print Assumptions bounded_revocation_under_partition.
+Print Assumptions direct_p2p_connectivity.
+Print Assumptions relayed_p2p_connectivity.
+Print Assumptions key_table_convergence_step.
+Print Assumptions lease_refresh_restores_sync.
+Print Assumptions mlkem_registration_preserves_commitment.
+Print Assumptions mlkem_keys_globally_unique.

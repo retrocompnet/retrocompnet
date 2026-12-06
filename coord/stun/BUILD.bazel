@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "stun",
+    srcs = ["stun.go"],
+    importpath = "retrocomp.network/coord/stun",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "stun_test",
+    srcs = ["stun_test.go"],
+    deps = [":stun"],
+)

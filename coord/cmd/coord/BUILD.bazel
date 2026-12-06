@@ -1,0 +1,35 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "coord_lib",
+    srcs = ["main.go"],
+    importpath = "retrocomp.network/coord/cmd/coord",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//coord/auth",
+        "//coord/server",
+        "//coord/store",
+        "//coord/stun",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials",
+    ],
+)
+
+go_binary(
+    name = "coord",
+    embed = [":coord_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "coord_test",
+    srcs = ["main_test.go"],
+    embed = [":coord_lib"],
+    deps = [
+        "//coord/auth",
+        "//coord/server",
+        "//coord/store",
+        "//pkg/keytable",
+    ],
+)

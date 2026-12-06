@@ -1,0 +1,6 @@
+{
+  "ecdsa_private_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcNbIZw3SpvB9LoOI\nyl84UBIJTtsEg0FUcXuRP12+rmOhRANCAARRa5S50Eu+y3G68pZUt7JcDMTiFC98\nBwB4HDC1Cy4387ouj1ZDgF0jwqFDBGMvHZrArmEelHfSNdlsi/mVlpop\n-----END PRIVATE KEY-----\n",
+  "key_id": "rcn-fuzz-authority-v1",
+  "mldsa65_seed": "hiCZpn1lHohgRMbIlG1L2B7AzYyRdhIXGHJjWn+RD0M=",
+  "suite_version": "CRYPTO_SUITE_VERSION_V1"
+}

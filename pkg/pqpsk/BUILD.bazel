@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pqpsk",
+    srcs = ["pqpsk.go"],
+    importpath = "retrocomp.network/pkg/pqpsk",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "pqpsk_test",
+    srcs = ["pqpsk_test.go"],
+    deps = [":pqpsk"],
+)

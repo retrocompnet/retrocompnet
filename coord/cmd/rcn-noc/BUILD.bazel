@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "rcn-noc_lib",
+    srcs = ["main.go"],
+    importpath = "retrocomp.network/coord/cmd/rcn-noc",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_binary(
+    name = "rcn-noc",
+    embed = [":rcn-noc_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "rcn-noc_test",
+    srcs = ["main_test.go"],
+    embed = [":rcn-noc_lib"],
+    deps = [
+        "//coord/store",
+        "//librcn-api:go",
+        "//pkg/keytable",
+    ],
+)
