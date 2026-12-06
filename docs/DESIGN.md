@@ -126,6 +126,8 @@ Implemented in `relay/` and `relay/cmd/relay`:
   - `MsgTypeForward (2)` (74-byte header + up to `4,096`-byte opaque payload): `... | ReceiverWGPub[32] | PayloadLen[2] | Payload[N]`. Supports both standard WireGuard MTU frames and 1,624-byte `pqdaemon` ML-KEM-1024 datagrams.
 - **Optional Public-Key Allowlist (`relay.KeyTableFilter`)**: When started with `--coord-addr` and `--coord-pub-file`, the relay streams `WatchKeyTable`, verifies `CRYPTO_SUITE_VERSION_V1` signatures and lease expiration, and drops packets from or to non-enrolled/revoked public keys—preventing unauthorized bandwidth abuse while still holding zero secret material.
 
+> **Operational Runbooks:** For concrete multi-region home-relay sharding (`PeerRecord.relay_region`, zero cross-relay trunking), Yellow/Orange/Red relay capacity thresholds, IPv6-first underlay rollout, and emergency drain procedures, see [NOC Operations Manual — Section 7 (Blind Relay Horizontal Scaling Plan)](OPERATIONS_MANUAL.md#7-blind-relay-horizontal-scaling-plan). For single-node and `go.etcd.io/raft/v3` HA coordinator rolling upgrades and rollback epoch-bump recovery, see [Section 8 (Coordinator Rollouts, Upgrades & Multi-Axis Versioning Plan)](OPERATIONS_MANUAL.md#8-coordinator-rollouts-upgrades--multi-axis-versioning-plan).
+
 ---
 
 ## 3. IP Addressing Plan & 1:1 NAT Model
@@ -182,6 +184,8 @@ Defined in `librcn-api/coord.proto` and implemented in `pkg/keytable/crypto.go`:
   5. Enforces **strict epoch monotonicity**: `KeyTable.epoch > last_seen_epoch` (persisted in SQLite `syncer.last_seen_epoch` to prevent rollback across reboots).
   6. Enforces **fail-closed lease validity**: `now.Unix() <= KeyTable.expires_at_unix` (default `LEASE_TTL = 24h`). If an Endpoint is partitioned past `expires_at_unix`, it tears down non-coordination WireGuard peers and purges all PQ PSKs until it receives a newly signed, unexpired `KeyTable`.
   7. Validates every `WF_KeyTable` structural invariant (`pkg/keytable/validate.go`): valid subnets, unique `node_id`, unique `wg_public_key`, globally disjoint `AllowedIPs`, valid Option A ML-KEM commitment bindings, and globally unique ML-KEM public keys.
+
+> **Suite & Protocol Versioning:** For the 4-phase `CRYPTO_SUITE_VERSION_V1` → `V2` anti-downgrade cutover, `key_id` overlap rotation + `coord-recovery-v1` safe-deposit-box recovery, Protobuf/`RCNP`/`RCNR` wire evolution, and SQLite schema migration rules, see [NOC Operations Manual — Section 8.4 (4-Axis Versioning Policy)](OPERATIONS_MANUAL.md#84-4-axis-versioning-policy-wireguard-style-immutable-suites).
 
 ### 4.2 Option A Data-Plane Post-Quantum Hardening (`pkg/pqpsk` + `endpoint/pqdaemon`)
 

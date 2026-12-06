@@ -289,6 +289,8 @@ Exact thresholds solved directly by `tools/loadmodel` under default workload par
    - **Regionally sharded blind relays (`relay-{sjc,ewr,fra,nrt}`):** leverage the existing `PeerRecord.relay_region` field to horizontally partition symmetric-NAT relay traffic (`2.81 Gbps` conservative / `312.6 Mbps` sym-to-sym at $N = 10{,}000$) across inexpensive regional nodes with high-egress bandwidth plans (or unmetered 10 Gbps peers).
    - **In-process WireGuard netlink (`wgctrl`):** eliminates the final `0.76 exec/s` `wg syncconf` degradation on Pi endpoints at $N = 10{,}000$.
 
+> **Operational Execution Runbooks:** For concrete NOC alert thresholds (Yellow/Orange/Red), the 4-stage multi-region blind relay sharding & IPv6-first rollout playbook, and emergency relay drain procedures translating these models into day-to-day operations, see [NOC Operations Manual — Section 7 (Blind Relay Horizontal Scaling Plan)](OPERATIONS_MANUAL.md#7-blind-relay-horizontal-scaling-plan). For zero-downtime `coord` / Raft HA cluster upgrades and the 4-axis cryptographic/wire/schema versioning policy, see [Section 8 (Coordinator Rollouts, Upgrades & Multi-Axis Versioning Plan)](OPERATIONS_MANUAL.md#8-coordinator-rollouts-upgrades--multi-axis-versioning-plan).
+
 ---
 
 ## 6. Reproducibility & Verification
