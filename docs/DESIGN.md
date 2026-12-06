@@ -5,6 +5,7 @@
 **Supersedes:** Draft design sections of `design.pdf` (pp. 1–8, 17–20)  
 **Companion Documents:**
 - [NOC Operations Manual](OPERATIONS_MANUAL.md)
+- [2 AM On-Call NOC Playbooks](NOC_PLAYBOOKS.md)
 - [Terms of Service & Acceptable Use Policy](TERMS_OF_SERVICE.md)
 - [Subscriber User Guide](USER_GUIDE.md)
 - [Formal Mathematical Model & Verification](../formal/MODEL.md)
@@ -51,15 +52,15 @@ RCN strictly separates its **Control & Services Plane** from its **Peer-to-Peer 
 
 ```mermaid
 flowchart TB
-  subgraph ControlPlane["Control and Services Plane (coord-sjc)"]
+  subgraph ControlPlane["Control and Services Plane (StatefulSet/coord on VKE, 3-Node Raft HA)"]
     CoordGRPC["Coordination and IPAllocation gRPC Server (TCP 9443 / 10.254.254.254)"]
-    Store["SQLite WAL Store and CRYPTO_SUITE_VERSION_V1 Signer"]
+    Store["3-Node Raft SQLite WAL Store and CRYPTO_SUITE_VERSION_V1 Signer"]
     CoordSTUN["Embedded RFC 5389 STUN Server (UDP 3478)"]
     RootDNS["Internal Root DNS (10.254.254.253 / UDP+TCP 53)"]
     CoordGRPC <--> Store
   end
 
-  subgraph RelayPlane["Optional Blind Encrypted Relay (relay-sjc)"]
+  subgraph RelayPlane["Optional Blind Encrypted Relay (Deployment/relay-us-west on VKE)"]
     RelayUDP["Stateless RCNR UDP Relay (UDP 51820, Zero Private Keys)"]
     RelaySTUN["Embedded RFC 5389 STUN Server (UDP 3478)"]
     RelayFilter["Public-Key-Only KeyTable Allowlist Filter"]
@@ -104,7 +105,7 @@ Implemented in `coord/cmd/coord`, `coord/server`, `coord/store`, `coord/auth`, a
   - `Release(ReleaseRequest) returns (common.Nothing)`: Releases a client IP owned by the authenticated Endpoint (rejecting cross-node release attempts with `PermissionDenied`).
   - `GetAll(common.Nothing) returns (stream AllocationResponse)`: Streams all currently allocated client IPs for the calling Endpoint along with `days_since_allocated` and `time_to_live_days`.
 - **Embedded RFC 5389 STUN Responder (`coord/stun`)**: Listens on UDP `3478` (configurable via `--stun-listen`) so Endpoints discover their public reflexive `IP:port` without relying on third-party public STUN infrastructure.
-- **Persistent SQLite WAL Store (`coord/store/sqlite.go`)**: Uses `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`, and single-writer serialization across six tables (`meta`, `peers`, `allocations`, `ever_nodes`, `ever_keys`, `revoked_keys`). Every state mutation validates `WF_KeyTable` and signs the resulting `KeyTable` inside an atomic transaction before committing and fanning out to `WatchKeyTable` subscribers.
+- **Persistent SQLite WAL Store & 3-Node Raft HA on VKE (`coord/store/sqlite.go`, `coord/raft/`)**: Uses `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`, and single-writer serialization across six tables (`meta`, `peers`, `allocations`, `ever_nodes`, `ever_keys`, `revoked_keys`). In production on **Vultr Kubernetes Engine (VKE)**, `coord` deploys in namespace `rcn` as a 3-replica `StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2`) running `go.etcd.io/raft/v3` over `Service/coord-headless` (`:9444` mTLS), backed by per-pod `PersistentVolumeClaim`s (`coord.db` + `raft.db`), `Secret/rcn-coord-signing-key`, `Secret/rcn-coord-tls`, and `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`). Every state mutation validates `WF_KeyTable` and signs the resulting `KeyTable` inside an atomic transaction before committing and fanning out to `WatchKeyTable` subscribers.
 - **Automatic Lease Refresher**: Background ticker runs at `leaseTTL / 2` (every **12 hours** for the default `24h` lease) calling `RefreshLease()` (`Step_RefreshLease`) so healthy connected Endpoints continuously renew leases without service disruption.
 
 ### 2.2 Direct Peer-to-Peer WireGuard Data Plane (`endpoint`)
@@ -119,14 +120,14 @@ Implemented in `endpoint/` (daemon binary `/usr/bin/endpoint` on Alpine `rcn-os`
 
 Implemented in `relay/` and `relay/cmd/relay`:
 - **Why Needed**: STUN + UDP hole punching succeeds across full-cone and restricted-cone NATs, but fails when both peers sit behind symmetric NAT or ISP CGNAT.
-- **Zero-Trust Blind Design**: The relay (`relay-sjc`, UDP `51820` + embedded STUN on UDP `3478`) holds **zero subscriber private keys**, performs **zero WireGuard decryption**, and never inspects or modifies payload bytes.
+- **Zero-Trust Blind Design**: The relay (`Deployment/relay-us-west` and regional siblings `Deployment/relay-us-east`, `Deployment/relay-eu` on Vultr VKE, exposed via `LoadBalancer` `Service` with `externalTrafficPolicy: Local` on UDP `51820` + embedded STUN on UDP `3478`) holds **zero subscriber private keys**, mounts only the public `ConfigMap/rcn-coord-pub` bundle, performs **zero WireGuard decryption**, and never inspects or modifies payload bytes.
 - **Versioned Wire Protocol (`relay/protocol.go`)**:
   - 4-byte ASCII magic `RCNR`, fixed `Version = 1`, `Flags = 0`.
   - `MsgTypeRegister (1)` & `MsgTypeKeepalive (3)` (40 bytes): `Magic[4] | Version[1] | Type[1] | Flags[2] | SenderWGPub[32]`. Registers or refreshes the peer's source UDP `IP:port` mapping (bounded by `--peer-ttl` and `--max-peers`).
   - `MsgTypeForward (2)` (74-byte header + up to `4,096`-byte opaque payload): `... | ReceiverWGPub[32] | PayloadLen[2] | Payload[N]`. Supports both standard WireGuard MTU frames and 1,624-byte `pqdaemon` ML-KEM-1024 datagrams.
 - **Optional Public-Key Allowlist (`relay.KeyTableFilter`)**: When started with `--coord-addr` and `--coord-pub-file`, the relay streams `WatchKeyTable`, verifies `CRYPTO_SUITE_VERSION_V1` signatures and lease expiration, and drops packets from or to non-enrolled/revoked public keys—preventing unauthorized bandwidth abuse while still holding zero secret material.
 
-> **Operational Runbooks:** For concrete multi-region home-relay sharding (`PeerRecord.relay_region`, zero cross-relay trunking), Yellow/Orange/Red relay capacity thresholds, IPv6-first underlay rollout, and emergency drain procedures, see [NOC Operations Manual — Section 7 (Blind Relay Horizontal Scaling Plan)](OPERATIONS_MANUAL.md#7-blind-relay-horizontal-scaling-plan). For single-node and `go.etcd.io/raft/v3` HA coordinator rolling upgrades and rollback epoch-bump recovery, see [Section 8 (Coordinator Rollouts, Upgrades & Multi-Axis Versioning Plan)](OPERATIONS_MANUAL.md#8-coordinator-rollouts-upgrades--multi-axis-versioning-plan).
+> **Operational Runbooks & Playbooks:** For Kubernetes (VKE) multi-region home-relay sharding (`PeerRecord.relay_region`, zero cross-relay trunking), Yellow/Orange/Red relay capacity thresholds, IPv6-first underlay rollout, and emergency drain procedures, see [NOC Operations Manual — Section 7 (Blind Relay Horizontal Scaling Plan)](OPERATIONS_MANUAL.md#7-blind-relay-horizontal-scaling-plan). For 3-node `go.etcd.io/raft/v3` `StatefulSet/coord` rolling upgrades and stale-backup `bump-epoch` recovery, see [Section 8](OPERATIONS_MANUAL.md#8-coordinator-rollouts-upgrades--multi-axis-versioning-plan). For fast-reference 2 AM on-call `kubectl` + `rcn-noc` checklists, see [NOC_PLAYBOOKS.md](NOC_PLAYBOOKS.md).
 
 ---
 
@@ -254,8 +255,8 @@ RCN operates a split-horizon namespace rooted at `retrocomp.network` so internal
 | Zone / Record | Visibility | Authoritative Host | Purpose |
 | :--- | :--- | :--- | :--- |
 | `retrocomp.network` | Public | Public DNS | Project website, announcements, downloads |
-| `coord.retrocomp.network` | Public | Public DNS → `coord-sjc` | Public control-plane endpoint (gRPC TLS `:9443`, STUN `:3478`) |
-| `relay-*.retrocomp.network` | Public | Public DNS → `relay-*` | Regional blind encrypted WireGuard relays (`:51820`, STUN `:3478`) |
+| `coord.retrocomp.network` | Public | Public DNS → `Service/coord` (`StatefulSet/coord` on VKE) | Public control-plane endpoint (gRPC TLS `:9443`, STUN `:3478`) |
+| `*.relay.retrocomp.network` | Public | Public DNS → `Service/relay-*` (`Deployment/relay-*` on VKE) | Regional blind encrypted WireGuard relays (`:51820`, STUN `:3478`) |
 | `i.retrocomp.network` | Internal Overlay Only | `10.254.254.253` | Root of the private RCN overlay namespace |
 | `svc.i.retrocomp.network` | Internal Overlay Only | `10.254.254.253` | Core network services (`ns.svc.i.retrocomp.network` → `10.254.254.253`, `mgmt.svc.i.retrocomp.network` → `10.254.254.254`) |
 | `user.i.retrocomp.network` | Internal Overlay Only | `10.254.254.253` | Parent zone for all subscriber subdomains |
