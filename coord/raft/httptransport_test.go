@@ -81,13 +81,11 @@ func TestHTTPTransportTLSThreeNodeCluster(t *testing.T) {
 
 		nodeID := id
 		node, err := raft.New(raft.Config{
-			ID:                 nodeID,
-			Peers:              peerIDs,
-			Transport:          tr,
-			ElectionTimeoutMin: 80 * time.Millisecond,
-			ElectionTimeoutMax: 160 * time.Millisecond,
-			HeartbeatInterval:  25 * time.Millisecond,
-			RPCTimeout:         500 * time.Millisecond,
+			ID:           nodeID,
+			Peers:        peerIDs,
+			Transport:    tr,
+			TickInterval: 15 * time.Millisecond,
+			RPCTimeout:   500 * time.Millisecond,
 			Apply: func(e raft.LogEntry) error {
 				appliedMu.Lock()
 				applied[nodeID] = append(applied[nodeID], e)
@@ -160,25 +158,32 @@ func TestHTTPTransportTLSThreeNodeCluster(t *testing.T) {
 	}
 
 	// Propose 5 commands through the leader and confirm all 3 nodes apply identical logs.
-	wantCmds := make([][]byte, 5)
-	for i := range wantCmds {
-		wantCmds[i] = []byte(fmt.Sprintf("tls-cmd-%d", i+1))
+	wantEntries := make([]raft.LogEntry, 0, 5)
+	var prevIdx uint64
+	for i := 1; i <= 5; i++ {
+		cmd := []byte(fmt.Sprintf("tls-cmd-%d", i))
 		propCtx, propCancel := context.WithTimeout(ctx, 3*time.Second)
-		entry, err := leader.Propose(propCtx, wantCmds[i])
+		entry, err := leader.Propose(propCtx, cmd)
 		propCancel()
 		if err != nil {
-			t.Fatalf("leader.Propose(%q) error = %v", wantCmds[i], err)
+			t.Fatalf("leader.Propose(%q) error = %v", cmd, err)
 		}
-		if entry.Index != uint64(i+1) {
-			t.Fatalf("leader.Propose(%q) index = %d, want %d", wantCmds[i], entry.Index, i+1)
+		if entry.Index <= prevIdx {
+			t.Fatalf("leader.Propose(%q) index = %d, want > %d", cmd, entry.Index, prevIdx)
 		}
+		if !bytes.Equal(entry.Command, cmd) {
+			t.Fatalf("leader.Propose(%q) command = %q, want %q", cmd, entry.Command, cmd)
+		}
+		prevIdx = entry.Index
+		wantEntries = append(wantEntries, entry)
 	}
 
+	lastIdx := wantEntries[len(wantEntries)-1].Index
 	waitDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		allApplied := true
 		for _, id := range peerIDs {
-			if nodes[id].Status().LastApplied < uint64(len(wantCmds)) {
+			if nodes[id].Status().LastApplied < lastIdx {
 				allApplied = false
 				break
 			}
@@ -193,13 +198,13 @@ func TestHTTPTransportTLSThreeNodeCluster(t *testing.T) {
 	defer appliedMu.Unlock()
 	for _, id := range peerIDs {
 		got := applied[id]
-		if len(got) != len(wantCmds) {
-			t.Fatalf("node %d applied %d entries, want %d", id, len(got), len(wantCmds))
+		if len(got) != len(wantEntries) {
+			t.Fatalf("node %d applied %d entries, want %d", id, len(got), len(wantEntries))
 		}
-		for i, want := range wantCmds {
-			if got[i].Index != uint64(i+1) || !bytes.Equal(got[i].Command, want) {
-				t.Errorf("node %d applied[%d] = {Index:%d Command:%q}, want {Index:%d Command:%q}",
-					id, i, got[i].Index, got[i].Command, i+1, want)
+		for i, want := range wantEntries {
+			if got[i].Index != want.Index || got[i].Term != want.Term || !bytes.Equal(got[i].Command, want.Command) {
+				t.Errorf("node %d applied[%d] = {Index:%d Term:%d Command:%q}, want {Index:%d Term:%d Command:%q}",
+					id, i, got[i].Index, got[i].Term, got[i].Command, want.Index, want.Term, want.Command)
 			}
 		}
 	}

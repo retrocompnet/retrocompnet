@@ -1,4 +1,4 @@
-From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs CRDT MerkleGossip RaftCoord.
+From RCN Require Import Types KeyTable AllocationTTL DistributedNetwork Proofs CRDT MerkleGossip RaftCoord CoordFailure EndpointFailure.
 
 (** * Axiom & Assumption Verification Audit for All Main RCN Theorems *)
 
@@ -77,3 +77,24 @@ Print Assumptions raft_election_safety.
 Print Assumptions raft_log_matching_prefix.
 Print Assumptions raft_committed_entry_unique.
 Print Assumptions raft_state_machine_safety.
+
+(** ** CoordFailure.v *)
+Print Assumptions coord_down_steps_preserve_server.
+Print Assumptions coord_down_steps_are_steps.
+Print Assumptions coord_outage_p2p_survives_within_lease.
+Print Assumptions coord_outage_fail_closed_after_lease_expiry.
+Print Assumptions coord_recovery_restores_p2p_connectivity.
+Print Assumptions stale_backup_blocks_sync.
+Print Assumptions epoch_bump_unblocks_sync.
+Print Assumptions outage_crdt_revocation_still_enforced.
+
+(** ** EndpointFailure.v *)
+Print Assumptions node_offline_steps_preserve_node.
+Print Assumptions node_offline_steps_are_steps.
+Print Assumptions endpoint_crash_isolates_other_peers.
+Print Assumptions endpoint_reboot_preserves_anti_rollback.
+Print Assumptions pi_wall_clock_skew_bypass_diagnosis.
+Print Assumptions monotonic_lease_defeats_rtc_skew.
+Print Assumptions sd_loss_revoke_and_reenroll_isolates_old_key.
+Print Assumptions adversary_action_is_step.
+Print Assumptions compromised_endpoint_blast_radius_bounded.

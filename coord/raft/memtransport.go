@@ -7,6 +7,9 @@ import (
 	"errors"
 	mathrand "math/rand/v2"
 	"sync"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -14,7 +17,7 @@ var (
 	// registered or is partitioned/isolated from the sender.
 	ErrPeerUnreachable = errors.New("raft: peer unreachable")
 
-	// ErrPacketDropped is returned by Network when an RPC is dropped due to
+	// ErrPacketDropped is returned by Network when a message is dropped due to
 	// the configured packet drop rate.
 	ErrPacketDropped = errors.New("raft: packet dropped")
 )
@@ -67,23 +70,23 @@ func newNetwork(s1, s2 uint64) *Network {
 	}
 }
 
-// Register attaches node to the network so peers can deliver RPCs to it.
+// Register attaches node to the network so peers can deliver messages to it.
 func (net *Network) Register(node *Node) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	net.nodes[node.cfg.ID] = node
 }
 
-// Unregister detaches a node from the network so RPCs targeting it fail with
-// ErrPeerUnreachable.
+// Unregister detaches a node from the network so messages targeting it fail
+// with ErrPeerUnreachable.
 func (net *Network) Unregister(id NodeID) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	delete(net.nodes, id)
 }
 
-// Partition blocks bidirectional RPC traffic between every node in groupA and
-// every node in groupB. Call HealAll to restore full connectivity.
+// Partition blocks bidirectional message traffic between every node in groupA
+// and every node in groupB. Call HealAll to restore full connectivity.
 func (net *Network) Partition(groupA, groupB []NodeID) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
@@ -98,7 +101,7 @@ func (net *Network) Partition(groupA, groupB []NodeID) {
 	}
 }
 
-// Isolate blocks all inbound and outbound RPC traffic for id.
+// Isolate blocks all inbound and outbound message traffic for id.
 func (net *Network) Isolate(id NodeID) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
@@ -125,7 +128,7 @@ func (net *Network) HealAll() {
 	clear(net.isolated)
 }
 
-// DropRate sets the probability in [0.0, 1.0] that any RPC is dropped with
+// DropRate sets the probability in [0.0, 1.0] that any message is dropped with
 // ErrPacketDropped. Values outside [0.0, 1.0] are clamped.
 func (net *Network) DropRate(rate float64) {
 	net.mu.Lock()
@@ -138,33 +141,28 @@ func (net *Network) DropRate(rate float64) {
 	net.dropRate = rate
 }
 
-// SendRequestVote delivers a RequestVote RPC to target unless cancelled,
-// partitioned, isolated, unregistered, or dropped.
-func (net *Network) SendRequestVote(ctx context.Context, target NodeID, args RequestVoteArgs) (RequestVoteReply, error) {
+// Send delivers msg to peer NodeID(msg.GetTo()) unless ctx is cancelled, or
+// the link is partitioned, isolated, unregistered, or dropped.
+func (net *Network) Send(ctx context.Context, msg *raftpb.Message) error {
 	if err := ctx.Err(); err != nil {
-		return RequestVoteReply{}, err
+		return err
 	}
-	peer, err := net.resolveTarget(args.CandidateID, target)
+	if msg == nil {
+		return errors.New("raft: cannot send nil message")
+	}
+	from := NodeID(msg.GetFrom())
+	to := NodeID(msg.GetTo())
+	peer, err := net.resolveTarget(from, to)
 	if err != nil {
-		return RequestVoteReply{}, err
+		return err
 	}
-	return peer.HandleRequestVote(args), nil
-}
-
-// SendAppendEntries delivers an AppendEntries RPC to target unless cancelled,
-// partitioned, isolated, unregistered, or dropped.
-func (net *Network) SendAppendEntries(ctx context.Context, target NodeID, args AppendEntriesArgs) (AppendEntriesReply, error) {
-	if err := ctx.Err(); err != nil {
-		return AppendEntriesReply{}, err
+	// Clone the protobuf message across the transport boundary to mimic wire
+	// serialization and prevent aliasing between sender and receiver logs.
+	cloned, ok := proto.Clone(msg).(*raftpb.Message)
+	if !ok {
+		return errors.New("raft: failed to clone message")
 	}
-	peer, err := net.resolveTarget(args.LeaderID, target)
-	if err != nil {
-		return AppendEntriesReply{}, err
-	}
-	// Clone entries across the transport boundary to mimic wire serialization
-	// and prevent aliasing between leader and follower logs.
-	args.Entries = cloneLogEntries(args.Entries)
-	return peer.HandleAppendEntries(args), nil
+	return peer.Step(ctx, cloned)
 }
 
 func (net *Network) resolveTarget(from, to NodeID) (*Node, error) {

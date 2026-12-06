@@ -183,6 +183,9 @@ func TestNOCErrors(t *testing.T) {
 		{name: "allocate_missing_db", args: []string{"allocate", "--node-id", "1"}},
 		{name: "release_missing_ip", args: []string{"release", "--node-id", "1"}},
 		{name: "release_zero_node", args: []string{"release", "--node-id", "0", "--ip", "10.128.0.1"}},
+		{name: "bump_epoch_missing_to", args: []string{"bump-epoch"}},
+		{name: "bump_epoch_zero_to", args: []string{"bump-epoch", "--to", "0"}},
+		{name: "bump_epoch_missing_db", args: []string{"bump-epoch", "--to", "100"}},
 		{name: "list_peers_missing_db", args: []string{"list-peers"}},
 		{name: "list_revoked_missing_db", args: []string{"list-revoked"}},
 	}
@@ -395,5 +398,80 @@ func TestNOCUsernameEnrollmentAndSubcommand(t *testing.T) {
 	}
 	if len(kt.Peers) != 2 || kt.Peers[0].Username != "" || kt.Peers[1].Username != "bob" {
 		t.Fatalf("verified peers = %+v, want node 1 empty and node 2 bob", kt.Peers)
+	}
+}
+
+func TestNOCBumpEpochSubcommand(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "coord-v1.key.json")
+	pubPath := filepath.Join(dir, "coord-v1.pub.json")
+	dbPath := filepath.Join(dir, "coord.sqlite")
+
+	execCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	execCLI(t, "gen-key", "--key-file", keyPath, "--pub-out", pubPath, "--key-id", "noc-bump-v1")
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "1",
+		"--wg-pubkey-b64", testWGKeyB64(40),
+		"--mgmt-ip", "10.253.3.1",
+	)
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "2",
+		"--wg-pubkey-b64", testWGKeyB64(41),
+		"--mgmt-ip", "10.253.3.2",
+	)
+
+	// Target <= current epoch (2) must fail.
+	if err := run([]string{"bump-epoch", "--db", dbPath, "--key-file", keyPath, "--to", "2"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("bump-epoch --to 2 at epoch 2 = nil, want error")
+	}
+
+	out := execCLI(t, "bump-epoch", "--db", dbPath, "--key-file", keyPath, "--to", "100")
+	if !strings.Contains(out, "bumped epoch to 100") {
+		t.Errorf("bump-epoch output = %q, want 'bumped epoch to 100'", out)
+	}
+
+	// Reopen DB and verify signed KeyTable is valid at epoch 100 with both peers intact.
+	signer, err := keytable.LoadSignerV1(keyPath)
+	if err != nil {
+		t.Fatalf("LoadSignerV1() error: %v", err)
+	}
+	pinnedPub, err := keytable.LoadPublicKeyV1(pubPath)
+	if err != nil {
+		t.Fatalf("LoadPublicKeyV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pinnedPub)
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close() error: %v", closeErr)
+		}
+	}()
+
+	kt, err := verifier.VerifySignedKeyTable(st.Latest(), time.Now().UTC(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(100) error: %v", err)
+	}
+	if kt.Epoch != 100 || len(kt.Peers) != 2 {
+		t.Fatalf("verified KeyTable = (epoch=%d, peers=%d), want (100, 2)", kt.Epoch, len(kt.Peers))
 	}
 }

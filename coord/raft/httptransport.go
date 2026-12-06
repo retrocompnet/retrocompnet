@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,26 +12,27 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
-	// RequestVotePath is the HTTP endpoint path for Raft RequestVote RPCs.
-	RequestVotePath = "/raft/v1/request-vote"
-	// AppendEntriesPath is the HTTP endpoint path for Raft AppendEntries RPCs.
-	AppendEntriesPath = "/raft/v1/append-entries"
+	// StepPath is the HTTP endpoint path for protobuf-encoded etcd Raft peer
+	// messages.
+	StepPath = "/raft/v1/step"
 
-	maxRequestVoteBodyBytes   = 1 << 20 // 1 MiB
-	maxAppendEntriesBodyBytes = 4 << 20 // 4 MiB
-	maxReplyBodyBytes         = 1 << 20 // 1 MiB
-	defaultHTTPTimeout        = 2 * time.Second
+	maxStepBodyBytes   = 4 << 20 // 4 MiB
+	defaultHTTPTimeout = 2 * time.Second
 )
 
-// HTTPTransportConfig configures an HTTPTransport for peer-to-peer Raft RPCs.
+// HTTPTransportConfig configures an HTTPTransport for peer-to-peer Raft
+// messaging.
 type HTTPTransportConfig struct {
 	// PeerAddrs maps each cluster member NodeID to its base HTTP/HTTPS URL
 	// (for example, "https://127.0.0.1:9444").
 	PeerAddrs map[NodeID]string
-	// ClientTLS configures TLS 1.3 / mTLS for outbound RPCs. When nil, the
+	// ClientTLS configures TLS 1.3 / mTLS for outbound requests. When nil, the
 	// standard HTTP client TLS defaults apply.
 	ClientTLS *tls.Config
 	// Timeout bounds outbound HTTP requests when the caller's context does not
@@ -41,7 +41,8 @@ type HTTPTransportConfig struct {
 }
 
 // HTTPTransport implements Transport over standard-library net/http with
-// optional TLS 1.3 / mTLS. It is safe for concurrent use.
+// protobuf-encoded raftpb.Message payloads and optional TLS 1.3 / mTLS. It is
+// safe for concurrent use.
 type HTTPTransport struct {
 	peerAddrs map[NodeID]string
 	transport *http.Transport
@@ -111,11 +112,11 @@ func (t *HTTPTransport) Close() {
 	}
 }
 
-// Handler returns an http.Handler serving Raft RequestVote and AppendEntries
-// RPCs for node on RequestVotePath and AppendEntriesPath.
+// Handler returns an http.Handler serving inbound protobuf-encoded etcd Raft
+// messages for node on StepPath.
 func (t *HTTPTransport) Handler(node *Node) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc(RequestVotePath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(StepPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -124,76 +125,64 @@ func (t *HTTPTransport) Handler(node *Node) http.Handler {
 			http.Error(w, "raft node unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		var args RequestVoteArgs
-		if status, err := decodeBoundedJSON(r.Body, maxRequestVoteBodyBytes, &args); err != nil {
-			http.Error(w, err.Error(), status)
-			return
-		}
-		reply := node.HandleRequestVote(args)
-		writeJSONResponse(w, reply)
-	})
 
-	mux.HandleFunc(AppendEntriesPath, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxStepBodyBytes+1))
+		if err != nil {
+			http.Error(w, fmt.Sprintf("read request body: %v", err), http.StatusBadRequest)
 			return
 		}
-		if node == nil {
-			http.Error(w, "raft node unavailable", http.StatusServiceUnavailable)
+		if int64(len(raw)) > maxStepBodyBytes {
+			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", maxStepBodyBytes), http.StatusRequestEntityTooLarge)
 			return
 		}
-		var args AppendEntriesArgs
-		if status, err := decodeBoundedJSON(r.Body, maxAppendEntriesBodyBytes, &args); err != nil {
-			http.Error(w, err.Error(), status)
+
+		var msg raftpb.Message
+		if err := proto.Unmarshal(raw, &msg); err != nil {
+			http.Error(w, fmt.Sprintf("decode protobuf message: %v", err), http.StatusBadRequest)
 			return
 		}
-		reply := node.HandleAppendEntries(args)
-		writeJSONResponse(w, reply)
+
+		if err := node.Step(r.Context(), &msg); err != nil {
+			if errors.Is(err, ErrNodeStopped) {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
 }
 
-// SendRequestVote sends a JSON-encoded RequestVote RPC to target over HTTP/TLS.
-func (t *HTTPTransport) SendRequestVote(ctx context.Context, target NodeID, args RequestVoteArgs) (RequestVoteReply, error) {
-	var reply RequestVoteReply
-	if err := t.postJSON(ctx, target, RequestVotePath, args, &reply); err != nil {
-		return RequestVoteReply{}, err
-	}
-	return reply, nil
-}
-
-// SendAppendEntries sends a JSON-encoded AppendEntries RPC to target over HTTP/TLS.
-func (t *HTTPTransport) SendAppendEntries(ctx context.Context, target NodeID, args AppendEntriesArgs) (AppendEntriesReply, error) {
-	var reply AppendEntriesReply
-	if err := t.postJSON(ctx, target, AppendEntriesPath, args, &reply); err != nil {
-		return AppendEntriesReply{}, err
-	}
-	return reply, nil
-}
-
-func (t *HTTPTransport) postJSON(ctx context.Context, target NodeID, endpoint string, reqBody, respBody any) error {
+// Send marshals msg as protobuf and POSTs it to StepPath on peer msg.GetTo().
+func (t *HTTPTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if msg == nil {
+		return errors.New("raft: cannot send nil message")
+	}
+	target := NodeID(msg.GetTo())
 	baseURL, ok := t.peerAddrs[target]
 	if !ok {
 		return fmt.Errorf("%w: unknown peer %d", ErrPeerUnreachable, target)
 	}
 
-	payload, err := json.Marshal(reqBody)
+	payload, err := proto.Marshal(msg)
 	if err != nil {
-		return fmt.Errorf("raft: marshal RPC %s: %w", endpoint, err)
+		return fmt.Errorf("raft: marshal message %v: %w", msg.GetType(), err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+StepPath, bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("raft: build HTTP request %s: %w", endpoint, err)
+		return fmt.Errorf("raft: build HTTP request %s: %w", StepPath, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/x-protobuf")
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("raft: send RPC %s to peer %d: %w", endpoint, target, err)
+		return fmt.Errorf("raft: send %v to peer %d: %w", msg.GetType(), target, err)
 	}
 	defer func() {
 		// Drain any small trailing bytes so HTTP keep-alive connections can be reused.
@@ -201,46 +190,9 @@ func (t *HTTPTransport) postJSON(ctx context.Context, target NodeID, endpoint st
 		_ = resp.Body.Close() // Read-only response body cleanup.
 	}()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024)) // Best-effort error detail.
-		return fmt.Errorf("raft: peer %d RPC %s returned HTTP %d: %s", target, endpoint, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBodyBytes+1))
-	if err != nil {
-		return fmt.Errorf("raft: read RPC %s reply from peer %d: %w", endpoint, target, err)
-	}
-	if len(raw) > maxReplyBodyBytes {
-		return fmt.Errorf("raft: RPC %s reply from peer %d exceeded %d bytes", endpoint, target, maxReplyBodyBytes)
-	}
-	if err := json.Unmarshal(raw, respBody); err != nil {
-		return fmt.Errorf("raft: decode RPC %s reply from peer %d: %w", endpoint, target, err)
+		return fmt.Errorf("raft: peer %d %s returned HTTP %d: %s", target, StepPath, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
 	}
 	return nil
-}
-
-func decodeBoundedJSON(r io.Reader, limit int64, dst any) (int, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return http.StatusBadRequest, fmt.Errorf("read request body: %w", err)
-	}
-	if int64(len(raw)) > limit {
-		return http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds %d bytes", limit)
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return http.StatusBadRequest, fmt.Errorf("decode JSON body: %w", err)
-	}
-	return http.StatusOK, nil
-}
-
-func writeJSONResponse(w http.ResponseWriter, v any) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, "encode response", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	// Ignore write errors if the peer disconnected after sending its request.
-	_, _ = w.Write(raw)
 }

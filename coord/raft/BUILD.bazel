@@ -16,6 +16,9 @@ go_library(
         "//coord/store",
         "//librcn-api:go",
         "//pkg/crdt",
+        "@io_etcd_go_raft_v3//:raft",
+        "@io_etcd_go_raft_v3//raftpb",
+        "@org_golang_google_protobuf//proto",
         "@org_modernc_sqlite//:sqlite",
     ],
 )
@@ -35,6 +38,7 @@ go_test(
         "//librcn-api:go",
         "//pkg/crdt",
         "//pkg/keytable",
+        "@io_etcd_go_raft_v3//raftpb",
         "@org_golang_google_protobuf//proto",
     ],
 )

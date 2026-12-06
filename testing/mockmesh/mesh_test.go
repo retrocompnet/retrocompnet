@@ -2032,6 +2032,7 @@ func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
 			SelfWGPub:      wgPub,
 			SelfMLKEM:      mlkemKP,
 			RotateInterval: rotateInterval,
+			Now:            clk.Now,
 			AddrResolver:   overlayResolver,
 			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
@@ -2159,6 +2160,13 @@ func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
 	if got := relaySrv.ActivePeers(); got != 2 {
 		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
 	}
+
+	// Drive the initial ML-KEM-1024 handshake deterministically now that both
+	// peers have synced epoch 7 and registered on the blind relay; because
+	// rotateInterval >= 1s enables staggered rotation with clk pinned, this
+	// avoids waiting on random stagger delays or rotating mid-AEAD check.
+	epA.daemon.RotateOnce(epA.relayConn)
+	epB.daemon.RotateOnce(epB.relayConn)
 
 	// 1. Both nodes automatically derive identical non-zero 32-byte ML-KEM-1024
 	// WireGuard PresharedKeys purely through the blind relay and install them
@@ -2440,7 +2448,7 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 
 	const (
 		leaseTTL       = 30 * time.Minute
-		rotateInterval = 10 * time.Second
+		rotateInterval = 250 * time.Millisecond
 	)
 	tmpDir := t.TempDir()
 	clk := &fullStackClock{now: time.Unix(1_700_000_000, 0).UTC()}
@@ -2731,18 +2739,29 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 		t.Fatalf("relayFilter.WaitForEpoch(8) error: %v", err)
 	}
 
-	// 6. Start both endpoints' RelayFallback, Syncer, and pqdaemon loops.
+	// 6. Connect and register both endpoints on the blind relay before starting
+	// Syncer and pqdaemon loops so the initial automatic failover handshake finds
+	// both peers already registered on relaySrv.
+	if err := epA.relayFallback.Connect(ctx); err != nil {
+		t.Fatalf("epA.relayFallback.Connect() error: %v", err)
+	}
+	if err := epB.relayFallback.Connect(ctx); err != nil {
+		t.Fatalf("epB.relayFallback.Connect() error: %v", err)
+	}
+	regDeadline := time.Now().Add(3 * time.Second)
+	for relaySrv.ActivePeers() < 2 && time.Now().Before(regDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := relaySrv.ActivePeers(); got != 2 {
+		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
+	}
+
 	startLoops := func(name string, ep *autoTraversalEndpoint) {
 		t.Helper()
 
 		pqUDP, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
 		if listenErr != nil {
 			t.Fatalf("ListenPacket(pq %s) error: %v", name, listenErr)
-		}
-
-		if connErr := ep.relayFallback.Connect(ctx); connErr != nil {
-			_ = pqUDP.Close()
-			t.Fatalf("%s.relayFallback.Connect() error: %v", name, connErr)
 		}
 
 		epCtx, epCancel := context.WithCancel(ctx)
@@ -2779,14 +2798,6 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 	}
 	if err := epB.syncer.WaitForEpoch(ctx, 8); err != nil {
 		t.Fatalf("epB.syncer.WaitForEpoch(8) error: %v", err)
-	}
-
-	regDeadline := time.Now().Add(3 * time.Second)
-	for relaySrv.ActivePeers() < 2 && time.Now().Before(regDeadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := relaySrv.ActivePeers(); got != 2 {
-		t.Fatalf("relaySrv.ActivePeers() = %d, want 2", got)
 	}
 
 	// 7. Assert pqdaemon automatically fails over its ML-KEM-1024 handshake onto

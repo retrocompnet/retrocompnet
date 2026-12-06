@@ -323,3 +323,71 @@ func TestMemoryStoreSubscribeLatestWins(t *testing.T) {
 		t.Error("expected closed channel after unsubscribe")
 	}
 }
+
+func TestMemoryStoreBumpEpoch(t *testing.T) {
+	t.Parallel()
+
+	st, verifier, clk := newTestStore(t)
+	if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(2), keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	// Reject target epochs <= current epoch (2).
+	for _, bad := range []uint64{0, 1, 2} {
+		if _, err := st.BumpEpoch(bad); !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("BumpEpoch(%d) error = %v, want %v", bad, err, store.ErrInvalidInput)
+		}
+	}
+
+	ch, unsub := st.Subscribe()
+	defer unsub()
+
+	clk.Advance(10 * time.Minute)
+	bumped, err := st.BumpEpoch(100)
+	if err != nil {
+		t.Fatalf("BumpEpoch(100) error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(bumped, clk.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(100) error: %v", err)
+	}
+	if kt.Epoch != 100 || len(kt.Peers) != 2 {
+		t.Fatalf("BumpEpoch(100) = (epoch=%d, peers=%d), want (100, 2)", kt.Epoch, len(kt.Peers))
+	}
+	if kt.IssuedAtUnix != clk.Now().Unix() || kt.ExpiresAtUnix != clk.Now().Add(24*time.Hour).Unix() {
+		t.Errorf("BumpEpoch(100) lease = [%d, %d], want [%d, %d]",
+			kt.IssuedAtUnix, kt.ExpiresAtUnix, clk.Now().Unix(), clk.Now().Add(24*time.Hour).Unix())
+	}
+
+	// Subscriber receives the bumped snapshot.
+	select {
+	case subSKT := <-ch:
+		subKT, vErr := verifier.VerifySignedKeyTable(subSKT, clk.Now(), 2)
+		if vErr != nil || subKT.Epoch != 100 {
+			t.Fatalf("subscriber received (%+v, %v), want epoch 100", subKT, vErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber broadcast on BumpEpoch")
+	}
+
+	// DeltaSince(2) is recorded for incremental catchup from epoch 2 -> 100.
+	if _, ok := st.DeltaSince(2); !ok {
+		t.Error("DeltaSince(2) = false after BumpEpoch(100), want true")
+	}
+
+	// Subsequent mutations advance monotonically from 100 -> 101.
+	nextSKT, err := st.RefreshLease()
+	if err != nil {
+		t.Fatalf("RefreshLease() after BumpEpoch error: %v", err)
+	}
+	nextKT, err := verifier.VerifySignedKeyTable(nextSKT, clk.Now(), 100)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(101) error: %v", err)
+	}
+	if nextKT.Epoch != 101 {
+		t.Errorf("RefreshLease() epoch after BumpEpoch(100) = %d, want 101", nextKT.Epoch)
+	}
+}

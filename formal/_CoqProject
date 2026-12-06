@@ -7,4 +7,6 @@ Proofs.v
 CRDT.v
 MerkleGossip.v
 RaftCoord.v
+CoordFailure.v
+EndpointFailure.v
 Verify.v

@@ -89,6 +89,7 @@ type Store interface {
 	RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error)
 	RotateKey(nodeID uint64, newWGPubKey [32]byte) (*rcnpb.SignedKeyTable, error)
 	RefreshLease() (*rcnpb.SignedKeyTable, error)
+	BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error)
 	Latest() *rcnpb.SignedKeyTable
 	DeltaSince(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool)
 	GetPeerMLKEMKey(nodeID uint64, wgPubKey []byte) (resolvedNodeID uint64, mlkemPubKey []byte, commitment []byte, err error)
@@ -697,6 +698,29 @@ func (s *MemoryStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
+// BumpEpoch jumps the KeyTable epoch straight to minEpoch and re-signs the
+// current peer set with a fresh [now, now+leaseTTL] lease window. It is used
+// during disaster recovery after restoring a stale backup so endpoints with a
+// higher persisted last_seen_epoch can converge without relaxing anti-rollback.
+// Returns ErrInvalidInput if minEpoch does not strictly exceed the current epoch.
+func (s *MemoryStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if minEpoch <= s.epoch {
+		return nil, fmt.Errorf("%w: target epoch %d must exceed current epoch %d", ErrInvalidInput, minEpoch, s.epoch)
+	}
+
+	candidatePeers := s.snapshotPeersLocked()
+	cand, err := s.signCandidateAtEpochLocked(candidatePeers, minEpoch)
+	if err != nil {
+		return nil, err
+	}
+
+	s.commitLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
+}
+
 // Latest returns a defensive copy of the most recently signed KeyTable.
 func (s *MemoryStore) Latest() *rcnpb.SignedKeyTable {
 	s.mu.RLock()
@@ -908,10 +932,13 @@ type signedCandidate struct {
 }
 
 func (s *MemoryStore) signCandidateLocked(peers []*rcnpb.PeerRecord) (signedCandidate, error) {
+	return s.signCandidateAtEpochLocked(peers, s.epoch+1)
+}
+
+func (s *MemoryStore) signCandidateAtEpochLocked(peers []*rcnpb.PeerRecord, newEpoch uint64) (signedCandidate, error) {
 	slices.SortFunc(peers, func(a, b *rcnpb.PeerRecord) int {
 		return cmp.Compare(a.NodeId, b.NodeId)
 	})
-	newEpoch := s.epoch + 1
 	ts := s.now().UTC().Truncate(time.Second)
 	kt := &rcnpb.KeyTable{
 		Epoch:         newEpoch,

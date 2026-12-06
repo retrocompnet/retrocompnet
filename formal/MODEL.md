@@ -14,7 +14,9 @@ All symbol names, state records, operational transitions, and theorem identifier
 | `RCN.CRDT` | `formal/CRDT.v` | State-based join-semilattice CRDTs: `RevocationGSet` (immediate out-of-band cutoff), `LocatorLWWMap` (STUN/NAT underlay churn orthogonality), and `LivenessMaxReg` (no false neglect revocations) |
 | `RCN.MerkleGossip` | `formal/MerkleGossip.v` | Binary Merkle trees over `PeerRecord` leaves and anti-entropy `IHAVE`/`IWANT` reconciliation soundness under explicit `HashInjective` (zero axioms) |
 | `RCN.RaftCoord` | `formal/RaftCoord.v` | Multi-node Raft consensus for split `coord` clusters: constructive pigeonhole `quorum_intersection`, Election Safety, small-step Log Matching, committed entry uniqueness, and linearizable `KeyTable` State Machine Safety |
-| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 62 exported theorems across all 9 modules |
+| `RCN.CoordFailure` | `formal/CoordFailure.v` | Coordinator crash/outage semantics (`CoordDownStep`/`CoordDownSteps`), lease-window P2P survival (`DirectP2P` & `BlindRelay`), deterministic fail-closed expiry, coordinated recovery, stale-backup rollback lockout & epoch-bump recovery, and out-of-band `RevocationGSet` enforcement during outage |
+| `RCN.EndpointFailure` | `formal/EndpointFailure.v` | Endpoint failure modes: crash/offline isolation (`NodeOfflineStep`/`NodeOfflineSteps`), durable anti-rollback across reboots (`reboot_node`), Raspberry Pi no-RTC clock-skew bypass diagnosis & dual-clock monotonic lease remedy (`lease_valid_dual`), SD card loss revoke+reenroll safety, and bounded Byzantine/compromised endpoint blast radius (`AdversaryAction`) |
+| `RCN.Verify` | `formal/Verify.v` | `Print Assumptions` audit over all 79 exported theorems across all 11 modules |
 
 ---
 
@@ -325,9 +327,9 @@ The core verification result is `SysInv_reachable : forall commit_fn st, Reachab
 
 ---
 
-### 5.2 Complete Catalog of All 62 Verified Theorems
+### 5.2 Complete Catalog of All 79 Verified Theorems
 
-All **62 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
+All **79 theorems** listed in `formal/Verify.v` are verified **Closed under the global context** (zero axioms, zero `Admitted`).
 
 #### A. Addressing & CIDR Partition (`Types.v` — 7 Theorems)
 
@@ -426,6 +428,33 @@ All **62 theorems** listed in `formal/Verify.v` are verified **Closed under the 
 | 61 | `raft_committed_entry_unique` | By `quorum_intersection`, any two `CommittedEntry` witnesses at the same log index `idx` must hold the exact same `LogEntry` (`e1 = e2`). |
 | 62 | `raft_state_machine_safety` | Given any well-formed state transition `ApplyCmdWF commit_fn apply_cmd` starting from epoch `0`, replaying every committed prefix `k <= S idx` across any two coordinator replicas yields identical prefixes, identical linearizable `KeyTable` states, `WF_KeyTable commit_fn`, and `kt_epoch = length committed_prefix = k`. |
 
+#### H. Coordinator Failure, Outage Survival, Fail-Closed Expiry, Rollback Lockout & Recovery (`CoordFailure.v` — 8 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 63 | `coord_down_steps_preserve_server` | Across any multi-step coordinator outage `CoordDownSteps commit_fn st st'`, the coordinator state `server` is strictly invariant (`st'.(server) = st.(server)`). |
+| 64 | `coord_down_steps_are_steps` | Every coordinator-down execution `CoordDownSteps commit_fn st st'` embeds into `Steps commit_fn st st'`, so `SysInv` and all safety invariants hold throughout any coordinator outage. |
+| 65 | `coord_outage_p2p_survives_within_lease` | For any `delta` clock ticks while `st.(sys_time) + delta <= st.(server).(srv_table).(kt_expires_at)`, active synced peers `u` and `v` retain full authenticated `DirectP2P` and `BlindRelay` connectivity using strictly `CoordDownSteps` (zero coordinator actions). |
+| 66 | `coord_outage_fail_closed_after_lease_expiry` | Once `st.(sys_time) + LEASE_TTL < st'.(sys_time)` under `CoordDownSteps`, every table in `srv_history`, every node's `nd_local_table`, every signed `ControlMsg` in `net_ctrl`, and every signed `DeltaMsg` in `net_deltas` has expired (`< st'.(sys_time)`), falsifying `Step_SendDirect`, `Step_SendViaBlindRelay`, `Step_ReceiveDirect`, `Step_NodeSync`, and `Step_NodeSyncDelta`, and freezing all node states (`st''.(nodes) = st'.(nodes)` for every subsequent `CoordDownStep`). |
+| 67 | `coord_recovery_restores_p2p_connectivity` | From any reachable state `st` (even after a multi-day outage where every node has expired), executing `Step_RefreshLease` followed by `Step_NodeSync` on active peers `u <> v` immediately restores unexpired leases and 2-step direct P2P connectivity (`Step_SendDirect` → `Step_ReceiveDirect`). |
+| 68 | `stale_backup_blocks_sync` | If a coordinator is restored from a stale backup at `backup_epoch <= nd.(nd_max_epoch)`, every table at `kt_epoch <= backup_epoch` violates the `Step_NodeSync` guard (`~ (nd_max_epoch < kt_epoch)`), and when all signed control/delta messages on the network are at `<= backup_epoch`, no `Step` can modify `nd_local_table` or `nd_max_epoch` (anti-rollback locks out stale backups). |
+| 69 | `epoch_bump_unblocks_sync` | Conversely, once the recovered coordinator bumps `srv_epoch` strictly above `nd.(nd_max_epoch)` (`nd_max_epoch < recovered_epoch`) and issues a fresh signed table (`sys_time <= kt_expires_at`), `Step_NodeSync` immediately succeeds and installs the recovered table with an unexpired lease. |
+| 70 | `outage_crdt_revocation_still_enforced` | Even while the coordinator is completely dead (`CoordDownSteps`) and before `LEASE_TTL` expires, merging a previously coordinator-signed `RevCert` into a peer's `RevocationGSet` immediately blocks the revoked key (`~ packet_allowed_with_gset`) and keeps it permanently blocked across all further CRDT merges. |
+
+#### I. Endpoint Failure Modes, Durable Anti-Rollback, No-RTC Clock Skew, SD Card Loss & Compromised Blast Radius (`EndpointFailure.v` — 9 Theorems)
+
+| # | Theorem Name | What It Proves & Engineering Significance |
+| :-: | :--- | :--- |
+| 71 | `node_offline_steps_preserve_node` | Across any multi-step endpoint-offline execution `NodeOfflineSteps commit_fn c st st'`, the crashed endpoint `c`'s state is strictly invariant (`st'.(nodes) c = st.(nodes) c`). |
+| 72 | `node_offline_steps_are_steps` | Every endpoint-offline execution `NodeOfflineSteps commit_fn c st st'` embeds into `Steps commit_fn st st'`, preserving `SysInv` and all safety invariants while node `c` is crashed. |
+| 73 | `endpoint_crash_isolates_other_peers` | **Zero Crash Blast Radius:** While endpoint `c` is completely crashed/offline, any other distinct active synced peers `u <> v` (`u <> c`, `v <> c`) retain full 2-step `DirectP2P` (`Step_SendDirect` → `Step_ReceiveDirect`) and 3-step `BlindRelay` connectivity strictly via `NodeOfflineSteps commit_fn c` without touching `c` or `server`. |
+| 74 | `endpoint_reboot_preserves_anti_rollback` | **Durable Anti-Rollback Across Reboot:** After wiping volatile memory (`reboot_node nd`: `nd_delivered := []`, empty `nd_local_table` at `nd_max_epoch`) while preserving durable SQLite `nd_id`, `nd_pubkey`, and `nd_max_epoch`, no table with `kt_epoch <= nd_max_epoch` (nor delta with `kd_new_epoch <= nd_max_epoch`) can ever be accepted across any post-reboot trace. |
+| 75 | `pi_wall_clock_skew_bypass_diagnosis` | **Formal Diagnosis of RTC-less Pi Clock Skew:** Constructively proves that under a wall-clock-only check (`lease_valid_wall_only`), if an RTC-less Raspberry Pi boots at `wall_time = 0` (1970-01-01) while `true_time = kt_expires_at + 100` (100 ticks past expiry), `lease_valid_wall_only 0 kt` falsely evaluates to `True` (fail-open bypass). |
+| 76 | `monotonic_lease_defeats_rtc_skew` | **Hardened Dual-Clock Lease Remedy (`lease_valid_dual`):** Under `SysInv`, every authentic server-issued table satisfies `kt_expires_at - kt_issued_at <= LEASE_TTL`; therefore for **any** arbitrary `wall_time` (including `0` or backwards NTP jumps), once `mono_elapsed > LEASE_TTL`, `~ lease_valid_dual wall_time mono_elapsed kt` holds unconditionally, and fast wall clocks (`wall_time > kt_expires_at`) also fail closed safely. |
+| 77 | `sd_loss_revoke_and_reenroll_isolates_old_key` | **SD Card Loss & Key Replacement Safety:** Executing `Step_RevokeNode` for a lost/stolen Pi (`old_pk`) followed by `Step_EnrollNode` for the replacement Pi (`new_pk`) permanently isolates `old_pk` across all future states (every peer synced to `>= e_rev` or past `t_rev + LEASE_TTL` even under partition rejects `old_pk` and never routes to it), while restoring full bidirectional 2-step `DirectP2P` connectivity for `new_pk`. |
+| 78 | `adversary_action_is_step` | Every Byzantine/compromised endpoint attack action (`Adv_ForgeControl`, `Adv_ForgeDelta`, `Adv_SpoofData`, `Adv_RevokedFlood`, `Adv_RevokedFloodRelay`) embeds into `Step commit_fn` while leaving `server` and `nodes` completely untouched. |
+| 79 | `compromised_endpoint_blast_radius_bounded` | **Bounded Compromised Endpoint Blast Radius:** Even under arbitrary interleaved control/delta forgeries, outsider spoofs, and post-revocation direct/relayed floods, every honest node's `nd_local_table` remains an authentic `WF_KeyTable` from `srv_history`, no honest node ever accepts an IP-spoofed or outsider packet, and after NOC revokes the rooted Pi at `(pk, e_rev, t_rev)`, every peer synced to `>= e_rev` OR past `t_rev + LEASE_TTL` (even partitioned) rejects every packet from `pk`. |
+
 ---
 
 ## 6. Model Boundaries & Real-World Engineering Implications
@@ -489,6 +518,25 @@ Scaling RCN beyond a single coordination node and closing stale-epoch windows mo
 3. **Multi-Node Raft Coordinator Consensus (`RaftCoord.v`):**
    - Split `coord` clusters achieve high availability without split-brain key tables: constructive `quorum_intersection` implies `raft_election_safety` (at most one leader per term), which in turn drives `raft_log_matching_prefix`, `raft_committed_entry_unique`, and `raft_state_machine_safety` (every coordinator replica replays the exact same linearizable `WF_KeyTable` sequence with `kt_epoch = length committed_prefix`).
 
+### 6.7 Coordinator Failure, Outage Survival & Disaster Recovery (`CoordFailure.v`)
+Because RCN separates its central control plane from its decentralized WireGuard data plane, coordinator crashes exhibit crisp, machine-checked operational phases:
+1. **Graceful Lease-Window Survival (`coord_outage_p2p_survives_within_lease`):** During a coordinator crash (`CoordDownSteps`, where `st'.(server) = st.(server)`), synced peers continue exchanging authenticated `DirectP2P` and `BlindRelay` traffic for the entire remaining `LEASE_TTL` window (`sys_time + delta <= kt_expires_at`) with zero coordinator involvement, while `coord_down_steps_are_steps` preserves all `SysInv` security invariants.
+2. **Out-of-Band Emergency Revocation During Outage (`outage_crdt_revocation_still_enforced`):** Even while `coord` is dead and before `LEASE_TTL` expires, gossiping a previously `coord`-signed `RevCert` into peers' `RevocationGSet` CRDTs immediately cuts off the revoked key (`~ packet_allowed_with_gset`).
+3. **Deterministic Fail-Closed Cutoff (`coord_outage_fail_closed_after_lease_expiry`):** Once an outage exceeds `LEASE_TTL` (`st.(sys_time) + LEASE_TTL < st'.(sys_time)`), every historical table, node local table, signed snapshot, and signed delta expires—blocking all data-plane sends/receives and all control/delta syncs network-wide rather than failing open with unbounded stale trust.
+4. **Coordinated Recovery & Disaster-Restore Epoch Bumping (`coord_recovery_restores_p2p_connectivity`, `stale_backup_blocks_sync`, `epoch_bump_unblocks_sync`):**
+   - When `coord` recovers with durable `srv_epoch` intact, a single `Step_RefreshLease` + `Step_NodeSync` per peer immediately restores unexpired leases and full direct P2P connectivity.
+   - If `coord` is instead restored from a stale backup with `backup_epoch <= nd_max_epoch`, endpoints' monotonic epoch high-water marks mathematically reject every signed snapshot and delta from the stale backup (`stale_backup_blocks_sync`). Disaster recovery runbooks MUST explicitly bump `srv_epoch` strictly above the fleet's highest `nd_max_epoch` before issuing fresh signed tables, which immediately unblocks `Step_NodeSync` (`epoch_bump_unblocks_sync`).
+
+### 6.8 Endpoint Failure Modes, No-RTC Hardening & Compromised Blast Radius (`EndpointFailure.v`)
+Because RCN endpoints run on commodity Raspberry Pi hardware (which lacks a battery-backed RTC and relies on removable SD cards), `EndpointFailure.v` formalizes five mandatory endpoint resilience guarantees:
+1. **Zero Peer Crash Blast Radius (`endpoint_crash_isolates_other_peers`):** Because the WireGuard data plane is purely decentralized (`DirectP2P` + `BlindRelay`), a crashed or powered-off endpoint `c` (`NodeOfflineSteps commit_fn c`) never disrupts connectivity between any other pair of active peers `u <> v`.
+2. **Durable SQLite Anti-Rollback Across Reboots (`endpoint_reboot_preserves_anti_rollback`):** Endpoints MUST persist `nd_max_epoch` durably (e.g., `fsync`-backed SQLite) so that losing volatile RAM / kernel WireGuard peer tables on reboot (`reboot_node`) still strictly rejects replayed stale snapshots or deltas at `<= nd_max_epoch`.
+3. **Dual-Clock Monotonic Lease Enforcement for RTC-less Raspberry Pis (`pi_wall_clock_skew_bypass_diagnosis`, `monotonic_lease_defeats_rtc_skew`):**
+   - `pi_wall_clock_skew_bypass_diagnosis` proves that a naive wall-clock check (`wall_time <= kt_expires_at`) fails open when a Raspberry Pi boots without an RTC at `1970-01-01` (`wall_time = 0`), accepting tables expired arbitrarily long ago.
+   - Endpoints MUST enforce the dual-clock check `lease_valid_dual` (`wall_time <= kt_expires_at /\ mono_elapsed <= kt_expires_at - kt_issued_at`), where `mono_elapsed` is measured from `CLOCK_MONOTONIC` / `CLOCK_BOOTTIME` since the table was received. Under `SysInv`, `kt_expires_at - kt_issued_at <= LEASE_TTL`, guaranteeing fail-closed expiry within `<= LEASE_TTL` regardless of `wall_time = 0` or backwards NTP jumps, while fast wall clocks also fail closed safely.
+4. **SD Card Loss & Key Replacement (`sd_loss_revoke_and_reenroll_isolates_old_key`):** When a Pi's SD card dies or is stolen, NOC revokes `old_nid`/`old_pk` (`Step_RevokeNode`) and enrolls the replacement Pi with a fresh `new_pk` (`Step_EnrollNode`). The lost key is permanently isolated across all synced peers and (within `LEASE_TTL`) even across partitioned peers, while the replacement Pi immediately achieves full bidirectional `DirectP2P` connectivity.
+5. **Bounded Rooted-Endpoint Blast Radius (`compromised_endpoint_blast_radius_bounded`):** Even if an adversary achieves root on a subscriber Pi and floods forged control tables, forged deltas, spoofed packets, and post-revocation direct/relayed traffic, honest peers' key tables remain authentic and well-formed, WireGuard cryptokey routing prevents IP spoofing across peers, and NOC revocation cuts off the compromised key on every synced peer immediately and on every partitioned peer within `LEASE_TTL`.
+
 ---
 
 ## 7. Building & Verifying the Formalization
@@ -501,9 +549,9 @@ make verify
 ```
 
 `make verify` runs three stages:
-1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, `CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`, and `Verify.v`.
-2. `make check` — Runs the standalone `rocq check` kernel verifier across all nine `.vo` object files.
-3. Re-runs `Verify.v` and prints `Closed under the global context` for all **62 theorems**, confirming zero axioms and zero admitted proofs.
+1. `make all` — Compiles `Types.v`, `KeyTable.v`, `AllocationTTL.v`, `DistributedNetwork.v`, `Proofs.v`, `CRDT.v`, `MerkleGossip.v`, `RaftCoord.v`, `CoordFailure.v`, `EndpointFailure.v`, and `Verify.v`.
+2. `make check` — Runs the standalone `rocq check` kernel verifier across all eleven `.vo` object files.
+3. Re-runs `Verify.v` and prints `Closed under the global context` for all **79 theorems**, confirming zero axioms and zero admitted proofs.
 
 To clean compiled artifacts:
 

@@ -1106,6 +1106,39 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
+// BumpEpoch jumps the persisted KeyTable epoch straight to minEpoch and commits
+// a freshly signed [now, now+leaseTTL] KeyTable atomically. It is intended for
+// disaster recovery after restoring a stale SQLite backup so fleet endpoints
+// that already observed a higher epoch can converge without breaking
+// anti-rollback. Returns ErrInvalidInput if minEpoch <= current epoch.
+func (s *SQLiteStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if minEpoch <= s.epoch {
+		return nil, fmt.Errorf("%w: target epoch %d must exceed current epoch %d", ErrInvalidInput, minEpoch, s.epoch)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("begin bump-epoch tx: %w", err)
+	}
+	committed := false
+	defer rollbackOnError(tx, &committed)
+
+	ts := s.now().UTC().Truncate(time.Second)
+	cand, err := s.signAndPersistMetaTx(tx, minEpoch, ts)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit bump-epoch tx: %w", err)
+	}
+	committed = true
+	s.publishCommittedLocked(cand)
+	return cloneSignedKeyTable(cand.signed), nil
+}
+
 // Latest returns a defensive copy of the most recently committed SignedKeyTable.
 func (s *SQLiteStore) Latest() *rcnpb.SignedKeyTable {
 	s.mu.RLock()

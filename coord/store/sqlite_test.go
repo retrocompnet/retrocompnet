@@ -1262,3 +1262,94 @@ func TestStoreCRDTRevocationsAndLocators(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLiteStoreBumpEpochAndReopenPersistence(t *testing.T) {
+	t.Parallel()
+
+	st, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+	if _, err := st.EnrollNode(1, testWGKey(11), keytable.IPv4(10, 253, 5, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, testWGKey(12), keytable.IPv4(10, 253, 5, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	// Non-increasing target epochs must be rejected without mutating state.
+	for _, bad := range []uint64{0, 1, 2} {
+		if _, err := st.BumpEpoch(bad); !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("BumpEpoch(%d) error = %v, want %v", bad, err, store.ErrInvalidInput)
+		}
+	}
+
+	ch, unsub := st.Subscribe()
+	defer unsub()
+
+	clk.Advance(15 * time.Minute)
+	bumped, err := st.BumpEpoch(100)
+	if err != nil {
+		t.Fatalf("BumpEpoch(100) error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(bumped, clk.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(100) error: %v", err)
+	}
+	if kt.Epoch != 100 || len(kt.Peers) != 2 {
+		t.Fatalf("BumpEpoch(100) = (epoch=%d, peers=%d), want (100, 2)", kt.Epoch, len(kt.Peers))
+	}
+	if kt.IssuedAtUnix != clk.Now().Unix() || kt.ExpiresAtUnix != clk.Now().Add(24*time.Hour).Unix() {
+		t.Errorf("BumpEpoch(100) lease = [%d, %d], want [%d, %d]",
+			kt.IssuedAtUnix, kt.ExpiresAtUnix, clk.Now().Unix(), clk.Now().Add(24*time.Hour).Unix())
+	}
+
+	select {
+	case subSKT := <-ch:
+		subKT, vErr := verifier.VerifySignedKeyTable(subSKT, clk.Now(), 2)
+		if vErr != nil || subKT.Epoch != 100 {
+			t.Fatalf("subscriber received (%+v, %v), want epoch 100", subKT, vErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber broadcast on BumpEpoch")
+	}
+
+	if _, ok := st.DeltaSince(2); !ok {
+		t.Error("DeltaSince(2) = false after BumpEpoch(100), want true")
+	}
+
+	// Close and reopen SQLiteStore to confirm epoch 100 persisted atomically.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	reopened, err := store.NewSQLiteStore(dbPath, signer, time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(reopen) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := reopened.Close(); closeErr != nil {
+			t.Errorf("reopened.Close() error: %v", closeErr)
+		}
+	})
+
+	reopenedKT, err := verifier.VerifySignedKeyTable(reopened.Latest(), clk.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(reopened) error: %v", err)
+	}
+	if reopenedKT.Epoch != 100 || len(reopenedKT.Peers) != 2 {
+		t.Fatalf("reopened KeyTable = (epoch=%d, peers=%d), want (100, 2)", reopenedKT.Epoch, len(reopenedKT.Peers))
+	}
+
+	// Reject stale BumpEpoch after reopen; next RefreshLease advances to 101.
+	if _, err := reopened.BumpEpoch(100); !errors.Is(err, store.ErrInvalidInput) {
+		t.Errorf("reopened.BumpEpoch(100) error = %v, want %v", err, store.ErrInvalidInput)
+	}
+	refreshed, err := reopened.RefreshLease()
+	if err != nil {
+		t.Fatalf("reopened.RefreshLease() error: %v", err)
+	}
+	refKT, err := verifier.VerifySignedKeyTable(refreshed, clk.Now(), 100)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(101) error: %v", err)
+	}
+	if refKT.Epoch != 101 {
+		t.Errorf("reopened.RefreshLease() epoch = %d, want 101", refKT.Epoch)
+	}
+}

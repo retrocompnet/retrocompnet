@@ -12,15 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3/raftpb"
+
 	"retrocomp.network/coord/raft"
 )
 
 const (
-	testElectionMin = 50 * time.Millisecond
-	testElectionMax = 100 * time.Millisecond
-	testHeartbeat   = 15 * time.Millisecond
-	testRPCTimeout  = 50 * time.Millisecond
-	testWaitTimeout = 5 * time.Second
+	testTickInterval = 10 * time.Millisecond
+	testRPCTimeout   = 100 * time.Millisecond
+	testWaitTimeout  = 5 * time.Second
 )
 
 // safetyMonitor records every applied entry and observed leader across a test
@@ -52,11 +52,13 @@ func (m *safetyMonitor) applyFunc(id raft.NodeID) raft.ApplyFunc {
 		defer m.mu.Unlock()
 
 		applied := m.nodeApplied[id]
-		wantIdx := uint64(len(applied)) + 1
-		if entry.Index != wantIdx {
-			m.violations = append(m.violations, fmt.Sprintf(
-				"node %d applied index %d out of order, want %d", id, entry.Index, wantIdx,
-			))
+		if len(applied) > 0 {
+			prevIdx := applied[len(applied)-1].Index
+			if entry.Index <= prevIdx {
+				m.violations = append(m.violations, fmt.Sprintf(
+					"node %d applied index %d out of order after %d", id, entry.Index, prevIdx,
+				))
+			}
 		}
 		if prev, ok := m.globalLog[entry.Index]; ok {
 			if !bytes.Equal(prev, entry.Command) {
@@ -148,14 +150,12 @@ func newTestCluster(t *testing.T, count int, netSeed uint64) *testCluster {
 	runners := make(map[raft.NodeID]*nodeRunner, count)
 	for _, id := range peers {
 		node, err := raft.New(raft.Config{
-			ID:                 id,
-			Peers:              peers,
-			Transport:          net,
-			Apply:              mon.applyFunc(id),
-			ElectionTimeoutMin: testElectionMin,
-			ElectionTimeoutMax: testElectionMax,
-			HeartbeatInterval:  testHeartbeat,
-			RPCTimeout:         testRPCTimeout,
+			ID:           id,
+			Peers:        peers,
+			Transport:    net,
+			Apply:        mon.applyFunc(id),
+			TickInterval: testTickInterval,
+			RPCTimeout:   testRPCTimeout,
 		})
 		if err != nil {
 			t.Fatalf("raft.New(id=%d): %v", id, err)
@@ -233,7 +233,6 @@ func (c *testCluster) waitForLeaderIn(t *testing.T, subset []raft.NodeID, minTer
 			return leaders[0].ID, leaders[0].Term
 		}
 		if len(leaders) > 1 {
-			// Check if multiple leaders share the exact same term.
 			seen := make(map[uint64]raft.NodeID, len(leaders))
 			for _, st := range leaders {
 				if prev, ok := seen[st.Term]; ok && prev != st.ID {
@@ -319,19 +318,21 @@ func TestRaftThreeNodeElectionAndReplication(t *testing.T) {
 
 	const numCommands = 25
 	want := make([]raft.LogEntry, 0, numCommands)
+	var prevIdx uint64
 	for i := 1; i <= numCommands; i++ {
 		cmd := []byte(fmt.Sprintf("cmd-%d", i))
 		entry := cluster.proposeWithRetry(t, cluster.peers, cmd, testWaitTimeout)
-		if entry.Index != uint64(i) {
-			t.Fatalf("Propose(%q) returned Index=%d, want %d", cmd, entry.Index, i)
+		if entry.Index <= prevIdx {
+			t.Fatalf("Propose(%q) returned Index=%d, want > %d", cmd, entry.Index, prevIdx)
 		}
 		if !bytes.Equal(entry.Command, cmd) {
 			t.Fatalf("Propose(%q) returned Command=%q, want %q", cmd, entry.Command, cmd)
 		}
+		prevIdx = entry.Index
 		want = append(want, entry)
 	}
 
-	cluster.waitForApplied(t, cluster.peers, numCommands, testWaitTimeout)
+	cluster.waitForApplied(t, cluster.peers, prevIdx, testWaitTimeout)
 
 	for _, id := range cluster.peers {
 		applied := cluster.monitor.appliedSnapshot(id)
@@ -351,15 +352,17 @@ func TestRaftLeaderCrashAndFailover(t *testing.T) {
 	oldLeaderID, oldTerm := cluster.waitForLeaderIn(t, cluster.peers, 1, testWaitTimeout)
 
 	want := make([]raft.LogEntry, 0, 20)
+	var prevIdx uint64
 	for i := 1; i <= 10; i++ {
 		cmd := []byte(fmt.Sprintf("before-crash-%d", i))
 		entry := cluster.proposeWithRetry(t, cluster.peers, cmd, testWaitTimeout)
-		if entry.Index != uint64(i) {
-			t.Fatalf("Propose(%q) Index=%d, want %d", cmd, entry.Index, i)
+		if entry.Index <= prevIdx {
+			t.Fatalf("Propose(%q) Index=%d, want > %d", cmd, entry.Index, prevIdx)
 		}
+		prevIdx = entry.Index
 		want = append(want, entry)
 	}
-	cluster.waitForApplied(t, cluster.peers, 10, testWaitTimeout)
+	cluster.waitForApplied(t, cluster.peers, prevIdx, testWaitTimeout)
 
 	// Kill the current leader and detach it from the network.
 	cluster.net.Unregister(oldLeaderID)
@@ -383,19 +386,20 @@ func TestRaftLeaderCrashAndFailover(t *testing.T) {
 	for i := 11; i <= 20; i++ {
 		cmd := []byte(fmt.Sprintf("after-failover-%d", i))
 		entry := cluster.proposeWithRetry(t, survivors, cmd, testWaitTimeout)
-		if entry.Index != uint64(i) {
-			t.Fatalf("Propose(%q) Index=%d, want %d", cmd, entry.Index, i)
+		if entry.Index <= prevIdx {
+			t.Fatalf("Propose(%q) Index=%d, want > %d", cmd, entry.Index, prevIdx)
 		}
+		prevIdx = entry.Index
 		want = append(want, entry)
 	}
-	cluster.waitForApplied(t, survivors, 20, testWaitTimeout)
+	cluster.waitForApplied(t, survivors, prevIdx, testWaitTimeout)
 
 	// Restart and rejoin the old leader; it must catch up identically with zero
-	// divergence and without re-applying entries 1..10.
+	// divergence and without re-applying earlier entries.
 	cluster.net.Register(cluster.runners[oldLeaderID].node)
 	cluster.startNode(t, oldLeaderID)
 
-	cluster.waitForApplied(t, cluster.peers, 20, testWaitTimeout)
+	cluster.waitForApplied(t, cluster.peers, prevIdx, testWaitTimeout)
 
 	for _, id := range cluster.peers {
 		applied := cluster.monitor.appliedSnapshot(id)
@@ -416,10 +420,7 @@ func TestRaftNetworkPartitionSafety(t *testing.T) {
 
 	// Commit a baseline entry across all 5 nodes before partitioning.
 	baseEntry := cluster.proposeWithRetry(t, cluster.peers, []byte("baseline-1"), testWaitTimeout)
-	if baseEntry.Index != 1 {
-		t.Fatalf("baseline entry Index = %d, want 1", baseEntry.Index)
-	}
-	cluster.waitForApplied(t, cluster.peers, 1, testWaitTimeout)
+	cluster.waitForApplied(t, cluster.peers, baseEntry.Index, testWaitTimeout)
 
 	// Partition into minority (2 nodes, containing the current leader) and
 	// majority (3 nodes).
@@ -439,7 +440,8 @@ func TestRaftNetworkPartitionSafety(t *testing.T) {
 
 	cluster.net.Partition(minority, majority)
 
-	// Proposing to the minority leader MUST NOT commit.
+	// Proposing to the minority leader MUST NOT commit. With CheckQuorum=true,
+	// the minority leader also automatically steps down to follower.
 	minorityCommitBefore := cluster.runners[initialLeaderID].node.Status().CommitIndex
 	propCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	_, err := cluster.runners[initialLeaderID].node.Propose(propCtx, []byte("minority-uncommitted"))
@@ -463,28 +465,30 @@ func TestRaftNetworkPartitionSafety(t *testing.T) {
 	}
 
 	want := []raft.LogEntry{baseEntry}
+	prevIdx := baseEntry.Index
 	for i := 2; i <= 6; i++ {
 		cmd := []byte(fmt.Sprintf("majority-cmd-%d", i))
 		entry := cluster.proposeWithRetry(t, majority, cmd, testWaitTimeout)
-		if entry.Index != uint64(i) {
-			t.Fatalf("majority Propose(%q) Index = %d, want %d", cmd, entry.Index, i)
+		if entry.Index <= prevIdx {
+			t.Fatalf("majority Propose(%q) Index = %d, want > %d", cmd, entry.Index, prevIdx)
 		}
+		prevIdx = entry.Index
 		want = append(want, entry)
 	}
-	cluster.waitForApplied(t, majority, 6, testWaitTimeout)
+	cluster.waitForApplied(t, majority, prevIdx, testWaitTimeout)
 
 	// Heal partition and verify all 5 nodes converge to identical committed logs
-	// and applied sequences (the uncommitted minority entry is truncated).
+	// and applied sequences (any uncommitted minority entry is truncated).
 	cluster.net.HealAll()
 
 	// Commit one post-heal entry to verify the healed 5-node cluster is healthy.
 	postHeal := cluster.proposeWithRetry(t, cluster.peers, []byte("post-heal-7"), testWaitTimeout)
-	if postHeal.Index != 7 {
-		t.Fatalf("post-heal entry Index = %d, want 7", postHeal.Index)
+	if postHeal.Index <= prevIdx {
+		t.Fatalf("post-heal entry Index = %d, want > %d", postHeal.Index, prevIdx)
 	}
 	want = append(want, postHeal)
 
-	cluster.waitForApplied(t, cluster.peers, 7, testWaitTimeout)
+	cluster.waitForApplied(t, cluster.peers, postHeal.Index, testWaitTimeout)
 
 	for _, id := range cluster.peers {
 		applied := cluster.monitor.appliedSnapshot(id)
@@ -574,7 +578,7 @@ func TestGenerativeRaftClusterSafety(t *testing.T) {
 			cluster.net.Isolate(victim)
 			isolatedID = victim
 			// Allow time for failover election among remaining 2 peers.
-			time.Sleep(110 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		default:
 			// Heal everything and briefly test mild packet loss recovery.
 			cluster.net.HealAll()
@@ -605,8 +609,8 @@ func TestGenerativeRaftClusterSafety(t *testing.T) {
 
 	refApplied := cluster.monitor.appliedSnapshot(cluster.peers[0])
 	refLog := cluster.runners[cluster.peers[0]].node.LogSnapshot()
-	if uint64(len(refApplied)) != barrier.Index {
-		t.Fatalf("node 1 applied len = %d, want %d", len(refApplied), barrier.Index)
+	if len(refApplied) == 0 || refApplied[len(refApplied)-1].Index != barrier.Index {
+		t.Fatalf("node 1 last applied = %+v, want barrier index %d", refApplied, barrier.Index)
 	}
 	for _, id := range cluster.peers[1:] {
 		assertEntriesEqual(t, fmt.Sprintf("node %d applied", id), cluster.monitor.appliedSnapshot(id), refApplied)
@@ -617,7 +621,8 @@ func TestGenerativeRaftClusterSafety(t *testing.T) {
 	if v := cluster.monitor.checkViolations(); len(v) > 0 {
 		t.Fatalf("final safety violations: %v", v)
 	}
-	t.Logf("generative run completed: steps=%d directCommits=%d finalIndex=%d", totalSteps, committedCount, barrier.Index)
+	t.Logf("generative run completed: steps=%d directCommits=%d finalIndex=%d applied=%d",
+		totalSteps, committedCount, barrier.Index, len(refApplied))
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -680,33 +685,43 @@ func TestConfigValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "negative_election_timeout",
+			name: "negative_tick_interval",
 			cfg: raft.Config{
-				ID:                 1,
-				Peers:              []raft.NodeID{1},
-				Transport:          net,
-				ElectionTimeoutMin: -time.Millisecond,
+				ID:           1,
+				Peers:        []raft.NodeID{1},
+				Transport:    net,
+				TickInterval: -time.Millisecond,
 			},
 			wantErr: true,
 		},
 		{
-			name: "max_less_than_min",
+			name: "negative_election_tick",
 			cfg: raft.Config{
-				ID:                 1,
-				Peers:              []raft.NodeID{1},
-				Transport:          net,
-				ElectionTimeoutMin: 200 * time.Millisecond,
-				ElectionTimeoutMax: 100 * time.Millisecond,
+				ID:           1,
+				Peers:        []raft.NodeID{1},
+				Transport:    net,
+				ElectionTick: -1,
 			},
 			wantErr: true,
 		},
 		{
-			name: "negative_heartbeat",
+			name: "election_tick_not_greater_than_heartbeat",
 			cfg: raft.Config{
-				ID:                1,
-				Peers:             []raft.NodeID{1},
-				Transport:         net,
-				HeartbeatInterval: -time.Millisecond,
+				ID:            1,
+				Peers:         []raft.NodeID{1},
+				Transport:     net,
+				ElectionTick:  2,
+				HeartbeatTick: 2,
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative_heartbeat_tick",
+			cfg: raft.Config{
+				ID:            1,
+				Peers:         []raft.NodeID{1},
+				Transport:     net,
+				HeartbeatTick: -1,
 			},
 			wantErr: true,
 		},
@@ -730,12 +745,14 @@ func TestConfigValidation(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "valid_custom_min_derives_max",
+			name: "valid_custom_ticks",
 			cfg: raft.Config{
-				ID:                 1,
-				Peers:              []raft.NodeID{1, 2, 3},
-				Transport:          net,
-				ElectionTimeoutMin: 80 * time.Millisecond,
+				ID:            1,
+				Peers:         []raft.NodeID{1, 2, 3},
+				Transport:     net,
+				TickInterval:  20 * time.Millisecond,
+				ElectionTick:  10,
+				HeartbeatTick: 1,
 			},
 			wantErr: false,
 		},
@@ -754,228 +771,21 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-func TestRequestVoteRules(t *testing.T) {
-	net := raft.NewNetwork()
-	node, err := raft.New(raft.Config{
-		ID:        1,
-		Peers:     []raft.NodeID{1, 2, 3},
-		Transport: net,
-	})
-	if err != nil {
-		t.Fatalf("raft.New(): %v", err)
-	}
-
-	// Seed node log with two entries in term 2 via AppendEntries.
-	ae := node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term:         2,
-		LeaderID:     2,
-		PrevLogIndex: 0,
-		PrevLogTerm:  0,
-		Entries: []raft.LogEntry{
-			{Index: 1, Term: 2, Command: []byte("a")},
-			{Index: 2, Term: 2, Command: []byte("b")},
-		},
-	})
-	if !ae.Success {
-		t.Fatalf("seed HandleAppendEntries failed: %+v", ae)
-	}
-
-	// 1. Lower term is rejected.
-	r := node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 1, CandidateID: 3, LastLogIndex: 10, LastLogTerm: 10,
-	})
-	if r.VoteGranted || r.Term != 2 {
-		t.Errorf("lower term RequestVote = %+v, want {Term:2 VoteGranted:false}", r)
-	}
-
-	// 2. Stale log (lower lastLogTerm) is rejected even on higher term,
-	//    while term advances to 3.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 3, CandidateID: 3, LastLogIndex: 5, LastLogTerm: 1,
-	})
-	if r.VoteGranted || r.Term != 3 {
-		t.Errorf("stale lastLogTerm RequestVote = %+v, want {Term:3 VoteGranted:false}", r)
-	}
-
-	// 3. Stale log (equal lastLogTerm, shorter lastLogIndex) is rejected.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 3, CandidateID: 3, LastLogIndex: 1, LastLogTerm: 2,
-	})
-	if r.VoteGranted {
-		t.Errorf("shorter log RequestVote = %+v, want VoteGranted:false", r)
-	}
-
-	// 4. Up-to-date log grants vote in term 3.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 3, CandidateID: 2, LastLogIndex: 2, LastLogTerm: 2,
-	})
-	if !r.VoteGranted || r.Term != 3 {
-		t.Errorf("up-to-date RequestVote = %+v, want {Term:3 VoteGranted:true}", r)
-	}
-
-	// 5. Idempotent retry from same candidate in same term succeeds.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 3, CandidateID: 2, LastLogIndex: 2, LastLogTerm: 2,
-	})
-	if !r.VoteGranted {
-		t.Errorf("idempotent RequestVote = %+v, want VoteGranted:true", r)
-	}
-
-	// 6. SingleVotePerTerm: second candidate in same term is rejected even with
-	//    a newer log.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 3, CandidateID: 3, LastLogIndex: 5, LastLogTerm: 3,
-	})
-	if r.VoteGranted {
-		t.Errorf("second candidate same term RequestVote = %+v, want VoteGranted:false", r)
-	}
-
-	// 7. Higher term resets votedFor and grants vote to candidate with higher
-	//    lastLogTerm even if shorter log.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 4, CandidateID: 3, LastLogIndex: 1, LastLogTerm: 3,
-	})
-	if !r.VoteGranted || r.Term != 4 {
-		t.Errorf("higher term + higher lastLogTerm RequestVote = %+v, want {Term:4 VoteGranted:true}", r)
-	}
-
-	// 8. Zero CandidateID is rejected.
-	r = node.HandleRequestVote(raft.RequestVoteArgs{
-		Term: 5, CandidateID: 0, LastLogIndex: 10, LastLogTerm: 5,
-	})
-	if r.VoteGranted {
-		t.Errorf("zero CandidateID RequestVote = %+v, want VoteGranted:false", r)
-	}
-}
-
-func TestAppendEntriesRules(t *testing.T) {
-	net := raft.NewNetwork()
-	var applied []raft.LogEntry
-	node, err := raft.New(raft.Config{
-		ID:        1,
-		Peers:     []raft.NodeID{1, 2, 3},
-		Transport: net,
-		Apply: func(e raft.LogEntry) error {
-			applied = append(applied, e)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("raft.New(): %v", err)
-	}
-
-	// Initial append of 3 entries in term 2, commit index 1.
-	r := node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term:         2,
-		LeaderID:     2,
-		PrevLogIndex: 0,
-		PrevLogTerm:  0,
-		Entries: []raft.LogEntry{
-			{Index: 1, Term: 2, Command: []byte("c1")},
-			{Index: 2, Term: 2, Command: []byte("c2")},
-			{Index: 3, Term: 2, Command: []byte("c3")},
-		},
-		LeaderCommit: 1,
-	})
-	if !r.Success || r.Term != 2 {
-		t.Fatalf("initial AppendEntries = %+v, want Success:true Term:2", r)
-	}
-	if len(applied) != 1 || string(applied[0].Command) != "c1" {
-		t.Fatalf("applied = %+v, want [c1]", applied)
-	}
-
-	// Lower term is rejected.
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{Term: 1, LeaderID: 3})
-	if r.Success || r.Term != 2 {
-		t.Errorf("lower term AppendEntries = %+v, want {Term:2 Success:false}", r)
-	}
-
-	// PrevLogIndex past end returns fast ConflictIndex = lastIdx + 1.
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term: 2, LeaderID: 2, PrevLogIndex: 5, PrevLogTerm: 2,
-	})
-	if r.Success || r.ConflictIndex != 4 || r.ConflictTerm != 0 {
-		t.Errorf("missing PrevLogIndex reply = %+v, want ConflictIndex:4 ConflictTerm:0", r)
-	}
-
-	// Mismatched PrevLogTerm returns ConflictTerm and first index of that term.
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term: 3, LeaderID: 3, PrevLogIndex: 3, PrevLogTerm: 1,
-	})
-	if r.Success || r.ConflictTerm != 2 || r.ConflictIndex != 1 {
-		t.Errorf("mismatched PrevLogTerm reply = %+v, want ConflictTerm:2 ConflictIndex:1", r)
-	}
-
-	// Shorter duplicate RPC must NOT truncate already-appended matching suffix.
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term:         3,
-		LeaderID:     3,
-		PrevLogIndex: 0,
-		PrevLogTerm:  0,
-		Entries: []raft.LogEntry{
-			{Index: 1, Term: 2, Command: []byte("c1")},
-		},
-		LeaderCommit: 1,
-	})
-	if !r.Success {
-		t.Fatalf("duplicate prefix AppendEntries failed: %+v", r)
-	}
-	if got := node.Status().LogLen; got != 3 {
-		t.Fatalf("LogLen after duplicate prefix = %d, want 3", got)
-	}
-
-	// Conflicting uncommitted entry at index 2 truncates [2, 3] and commits up
-	// to min(LeaderCommit, lastNewEntryIndex).
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term:         3,
-		LeaderID:     3,
-		PrevLogIndex: 1,
-		PrevLogTerm:  2,
-		Entries: []raft.LogEntry{
-			{Index: 2, Term: 3, Command: []byte("c2-new")},
-		},
-		LeaderCommit: 5,
-	})
-	if !r.Success {
-		t.Fatalf("conflict overwrite AppendEntries failed: %+v", r)
-	}
-	st := node.Status()
-	if st.LogLen != 2 || st.CommitIndex != 2 || st.LastApplied != 2 {
-		t.Fatalf("status after conflict overwrite = %+v, want LogLen=2 CommitIndex=2 LastApplied=2", st)
-	}
-	if len(applied) != 2 || string(applied[1].Command) != "c2-new" {
-		t.Fatalf("applied = %+v, want [c1, c2-new]", applied)
-	}
-
-	// Attempting to overwrite a committed entry is rejected safely.
-	r = node.HandleAppendEntries(raft.AppendEntriesArgs{
-		Term:         4,
-		LeaderID:     2,
-		PrevLogIndex: 0,
-		PrevLogTerm:  0,
-		Entries: []raft.LogEntry{
-			{Index: 1, Term: 4, Command: []byte("corrupt")},
-		},
-	})
-	if r.Success {
-		t.Fatalf("overwrite of committed entry unexpectedly succeeded: %+v", r)
-	}
-	if snap := node.LogSnapshot(); string(snap[0].Command) != "c1" {
-		t.Fatalf("committed entry 1 was corrupted: %+v", snap[0])
-	}
-}
-
 func TestSingleNodeCluster(t *testing.T) {
 	net := raft.NewNetwork()
+	var appliedMu sync.Mutex
 	var applied []string
 	node, err := raft.New(raft.Config{
-		ID:                 1,
-		Peers:              []raft.NodeID{1},
-		Transport:          net,
-		Apply:              func(e raft.LogEntry) error { applied = append(applied, string(e.Command)); return nil },
-		ElectionTimeoutMin: 20 * time.Millisecond,
-		ElectionTimeoutMax: 40 * time.Millisecond,
-		HeartbeatInterval:  10 * time.Millisecond,
+		ID:           1,
+		Peers:        []raft.NodeID{1},
+		Transport:    net,
+		TickInterval: 10 * time.Millisecond,
+		Apply: func(e raft.LogEntry) error {
+			appliedMu.Lock()
+			applied = append(applied, string(e.Command))
+			appliedMu.Unlock()
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("raft.New(): %v", err)
@@ -1006,9 +816,11 @@ func TestSingleNodeCluster(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Propose(solo): %v", err)
 	}
-	if entry.Index != 1 || string(entry.Command) != "solo" {
-		t.Errorf("Propose(solo) = %+v, want Index=1 Command=solo", entry)
+	if entry.Index == 0 || string(entry.Command) != "solo" {
+		t.Errorf("Propose(solo) = %+v, want Index>0 Command=solo", entry)
 	}
+	appliedMu.Lock()
+	defer appliedMu.Unlock()
 	if len(applied) != 1 || applied[0] != "solo" {
 		t.Errorf("applied = %v, want [solo]", applied)
 	}
@@ -1020,8 +832,8 @@ func TestProposeNonLeaderAndApplyError(t *testing.T) {
 		leaderID, _ := cluster.waitForLeaderIn(t, cluster.peers, 1, testWaitTimeout)
 
 		// Commit an entry so all followers definitely learn leaderID.
-		cluster.proposeWithRetry(t, cluster.peers, []byte("ping"), testWaitTimeout)
-		cluster.waitForApplied(t, cluster.peers, 1, testWaitTimeout)
+		entry := cluster.proposeWithRetry(t, cluster.peers, []byte("ping"), testWaitTimeout)
+		cluster.waitForApplied(t, cluster.peers, entry.Index, testWaitTimeout)
 
 		var followerID raft.NodeID
 		for _, id := range cluster.peers {
@@ -1051,13 +863,11 @@ func TestProposeNonLeaderAndApplyError(t *testing.T) {
 		wantErr := errors.New("state machine rejected command")
 		net := raft.NewNetwork()
 		node, err := raft.New(raft.Config{
-			ID:                 1,
-			Peers:              []raft.NodeID{1},
-			Transport:          net,
-			Apply:              func(raft.LogEntry) error { return wantErr },
-			ElectionTimeoutMin: 20 * time.Millisecond,
-			ElectionTimeoutMax: 30 * time.Millisecond,
-			HeartbeatInterval:  10 * time.Millisecond,
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net,
+			Apply:        func(raft.LogEntry) error { return wantErr },
+			TickInterval: 10 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("raft.New(): %v", err)
@@ -1099,7 +909,6 @@ func TestProposeNonLeaderAndApplyError(t *testing.T) {
 		}
 
 		cluster := newTestCluster(t, 1, 0)
-		// Wait for the background Run goroutine to be active and elect itself.
 		cluster.waitForLeaderIn(t, cluster.peers, 1, testWaitTimeout)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -1113,55 +922,84 @@ func TestProposeNonLeaderAndApplyError(t *testing.T) {
 func TestNetworkPartitionAndDropRate(t *testing.T) {
 	net := raft.NewNetworkWithSeed(42)
 	peers := []raft.NodeID{1, 2}
-	n1, err := raft.New(raft.Config{ID: 1, Peers: peers, Transport: net})
+	n1, err := raft.New(raft.Config{ID: 1, Peers: peers, Transport: net, TickInterval: 10 * time.Second})
 	if err != nil {
 		t.Fatalf("raft.New(1): %v", err)
 	}
-	n2, err := raft.New(raft.Config{ID: 2, Peers: peers, Transport: net})
+	n2, err := raft.New(raft.Config{ID: 2, Peers: peers, Transport: net, TickInterval: 10 * time.Second})
 	if err != nil {
 		t.Fatalf("raft.New(2): %v", err)
 	}
 	net.Register(n1)
 	net.Register(n2)
 
-	// Cancelled context fails before delivery.
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := net.SendRequestVote(cancelledCtx, 2, raft.RequestVoteArgs{Term: 1, CandidateID: 1}); !errors.Is(err, context.Canceled) {
-		t.Errorf("SendRequestVote(cancelled) err = %v, want context.Canceled", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = n1.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = n2.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	heartbeat := &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(1)),
+		To:   new(uint64(2)),
+		Term: new(uint64(1)),
 	}
-	if _, err := net.SendAppendEntries(cancelledCtx, 2, raft.AppendEntriesArgs{Term: 1, LeaderID: 1}); !errors.Is(err, context.Canceled) {
-		t.Errorf("SendAppendEntries(cancelled) err = %v, want context.Canceled", err)
+
+	// Wait until n2 is accepting Step calls.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrNodeStopped) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Cancelled context fails before delivery.
+	cancelledCtx, cancelReq := context.WithCancel(context.Background())
+	cancelReq()
+	if err := net.Send(cancelledCtx, heartbeat); !errors.Is(err, context.Canceled) {
+		t.Errorf("Send(cancelled) err = %v, want context.Canceled", err)
 	}
 
 	// DropRate(1.0) drops all packets; clamping handles out-of-range values.
 	net.DropRate(2.0)
-	if _, err := net.SendRequestVote(context.Background(), 2, raft.RequestVoteArgs{Term: 1, CandidateID: 1}); !errors.Is(err, raft.ErrPacketDropped) {
-		t.Errorf("SendRequestVote(drop=1) err = %v, want ErrPacketDropped", err)
+	if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrPacketDropped) {
+		t.Errorf("Send(drop=1) err = %v, want ErrPacketDropped", err)
 	}
 	net.DropRate(-1.0)
-	if _, err := net.SendRequestVote(context.Background(), 2, raft.RequestVoteArgs{Term: 1, CandidateID: 1}); err != nil {
-		t.Errorf("SendRequestVote(drop=0) err = %v, want nil", err)
+	if err := net.Send(context.Background(), heartbeat); err != nil {
+		t.Errorf("Send(drop=0) err = %v, want nil", err)
 	}
 
 	// Partition blocks bidirectional traffic; Heal restores it.
 	net.Partition([]raft.NodeID{1}, []raft.NodeID{2})
-	if _, err := net.SendAppendEntries(context.Background(), 2, raft.AppendEntriesArgs{Term: 1, LeaderID: 1}); !errors.Is(err, raft.ErrPeerUnreachable) {
-		t.Errorf("SendAppendEntries(partitioned) err = %v, want ErrPeerUnreachable", err)
+	if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrPeerUnreachable) {
+		t.Errorf("Send(partitioned) err = %v, want ErrPeerUnreachable", err)
 	}
 	net.Heal(1)
-	if _, err := net.SendAppendEntries(context.Background(), 2, raft.AppendEntriesArgs{Term: 1, LeaderID: 1}); err != nil {
-		t.Errorf("SendAppendEntries(healed) err = %v, want nil", err)
+	if err := net.Send(context.Background(), heartbeat); err != nil {
+		t.Errorf("Send(healed) err = %v, want nil", err)
 	}
 
 	// Isolate and Unregister block delivery.
 	net.Isolate(2)
-	if _, err := net.SendRequestVote(context.Background(), 2, raft.RequestVoteArgs{Term: 2, CandidateID: 1}); !errors.Is(err, raft.ErrPeerUnreachable) {
-		t.Errorf("SendRequestVote(isolated) err = %v, want ErrPeerUnreachable", err)
+	if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrPeerUnreachable) {
+		t.Errorf("Send(isolated) err = %v, want ErrPeerUnreachable", err)
 	}
 	net.HealAll()
 	net.Unregister(2)
-	if _, err := net.SendRequestVote(context.Background(), 2, raft.RequestVoteArgs{Term: 2, CandidateID: 1}); !errors.Is(err, raft.ErrPeerUnreachable) {
-		t.Errorf("SendRequestVote(unregistered) err = %v, want ErrPeerUnreachable", err)
+	if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrPeerUnreachable) {
+		t.Errorf("Send(unregistered) err = %v, want ErrPeerUnreachable", err)
 	}
 }

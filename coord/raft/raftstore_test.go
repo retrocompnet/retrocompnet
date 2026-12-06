@@ -73,14 +73,12 @@ func startRaftCoordReplica(
 	}
 	rs, err := raft.NewRaftStore(raft.RaftStoreConfig{
 		NodeConfig: raft.Config{
-			ID:                 id,
-			Peers:              peerIDs,
-			Transport:          tr,
-			Storage:            wal,
-			ElectionTimeoutMin: 90 * time.Millisecond,
-			ElectionTimeoutMax: 180 * time.Millisecond,
-			HeartbeatInterval:  25 * time.Millisecond,
-			RPCTimeout:         500 * time.Millisecond,
+			ID:           id,
+			Peers:        peerIDs,
+			Transport:    tr,
+			Storage:      wal,
+			TickInterval: 15 * time.Millisecond,
+			RPCTimeout:   500 * time.Millisecond,
 		},
 		Backing:        sqlStore,
 		ApplyClock:     applyClock,
@@ -485,5 +483,25 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	allocs103, err := recovered.raftStore.ListAllocations(103)
 	if err != nil || len(allocs103) != 1 || allocs103[0].Address != keytable.IPv4(10, 128, 0, 2) {
 		t.Errorf("recovered ListAllocations(103) = (%+v, %v), want [10.128.0.2]", allocs103, err)
+	}
+
+	// Verify emergency BumpEpoch replicates across all 3 nodes cleanly.
+	if _, err := newLeader.raftStore.BumpEpoch(9); !errors.Is(err, store.ErrInvalidInput) {
+		t.Errorf("BumpEpoch(9) at epoch 9 error = %v, want %v", err, store.ErrInvalidInput)
+	}
+	if _, err := newLeader.raftStore.BumpEpoch(250); err != nil {
+		t.Fatalf("BumpEpoch(250) error = %v", err)
+	}
+	bumpCommit := newLeader.raftStore.Node().Status().CommitIndex
+	waitReplicasApplied(t, replicas, bumpCommit, 5*time.Second)
+	assertReplicasConverged(t, replicas, verifier)
+	for id, rep := range replicas {
+		kt, vErr := verifier.VerifySignedKeyTable(rep.raftStore.Latest(), time.Now(), 9)
+		if vErr != nil {
+			t.Fatalf("replica %d VerifySignedKeyTable(250) error = %v", id, vErr)
+		}
+		if kt.Epoch != 250 {
+			t.Errorf("replica %d epoch after BumpEpoch(250) = %d, want 250", id, kt.Epoch)
+		}
 	}
 }

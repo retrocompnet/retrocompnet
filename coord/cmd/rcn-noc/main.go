@@ -43,7 +43,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, list-peers, list-revoked)")
+		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, bump-epoch, list-peers, list-revoked)")
 	}
 
 	subcmd := args[0]
@@ -64,6 +64,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runAllocate(subArgs, stdout, stderr)
 	case "release":
 		return runRelease(subArgs, stdout, stderr)
+	case "bump-epoch":
+		return runBumpEpoch(subArgs, stdout, stderr)
 	case "list-peers":
 		return runListPeers(subArgs, stdout, stderr)
 	case "list-revoked":
@@ -395,6 +397,41 @@ func runRelease(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "released %s from node %d (epoch=%d)\n", keytable.FormatIPv4(clientIP), *nodeID, epoch)
+	return err
+}
+
+func runBumpEpoch(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bump-epoch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db", "", "path to the coordination SQLite database")
+	keyFile := fs.String("key-file", "", "path to the signing key file")
+	leaseTTL := fs.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
+	targetEpoch := fs.Uint64("to", 0, "target epoch strictly greater than the database's current epoch")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *targetEpoch == 0 {
+		return errors.New("--to must be greater than zero")
+	}
+
+	st, err := openStore(*dbPath, *keyFile, *leaseTTL)
+	if err != nil {
+		return err
+	}
+	signed, opErr := st.BumpEpoch(*targetEpoch)
+	closeErr := st.Close()
+	if opErr != nil {
+		return opErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close store: %w", closeErr)
+	}
+
+	epoch, err := extractSignedEpoch(signed)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "bumped epoch to %d\n", epoch)
 	return err
 }
 

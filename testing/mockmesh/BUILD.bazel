@@ -21,13 +21,17 @@ go_library(
 go_test(
     name = "mockmesh_test",
     srcs = [
+        "coord_failure_test.go",
+        "endpoint_failure_test.go",
         "generative_test.go",
         "mesh_test.go",
         "thundering_herd_test.go",
     ],
     deps = [
         ":mockmesh",
+        "//coord/auth",
         "//coord/dnsync",
+        "//coord/raft",
         "//coord/reaper",
         "//coord/server",
         "//coord/store",

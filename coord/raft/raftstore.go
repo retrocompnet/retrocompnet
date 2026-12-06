@@ -111,6 +111,7 @@ const (
 	cmdRevokeNode            raftCommandKind = "revoke_node"
 	cmdRotateKey             raftCommandKind = "rotate_key"
 	cmdRefreshLease          raftCommandKind = "refresh_lease"
+	cmdBumpEpoch             raftCommandKind = "bump_epoch"
 )
 
 type raftUnderlay struct {
@@ -137,6 +138,7 @@ type raftCommand struct {
 	Commitment  []byte         `json:"commitment,omitempty"`
 	MLKEMPubKey []byte         `json:"mlkem_pub_key,omitempty"`
 	Username    string         `json:"username,omitempty"`
+	MinEpoch    uint64         `json:"min_epoch,omitempty"`
 }
 
 type applyResult struct {
@@ -385,6 +387,10 @@ func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {
 		signed, err := rs.backing.RefreshLease()
 		return applyResult{signed: signed, err: err}
 
+	case cmdBumpEpoch:
+		signed, err := rs.backing.BumpEpoch(cmd.MinEpoch)
+		return applyResult{signed: signed, err: err}
+
 	default:
 		return applyResult{err: fmt.Errorf("raft: unknown store command kind %q", cmd.Kind)}
 	}
@@ -575,6 +581,18 @@ func (rs *RaftStore) RotateKey(nodeID uint64, newWGPubKey [32]byte) (*rcnpb.Sign
 func (rs *RaftStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	res, err := rs.propose(raftCommand{
 		Kind: cmdRefreshLease,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.signed, nil
+}
+
+// BumpEpoch replicates an emergency KeyTable epoch jump to minEpoch through Raft.
+func (rs *RaftStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) {
+	res, err := rs.propose(raftCommand{
+		Kind:     cmdBumpEpoch,
+		MinEpoch: minEpoch,
 	})
 	if err != nil {
 		return nil, err
