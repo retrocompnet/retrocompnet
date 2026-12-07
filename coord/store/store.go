@@ -728,9 +728,8 @@ func (s *MemoryStore) Latest() *rcnpb.SignedKeyTable {
 	return cloneSignedKeyTable(s.latest)
 }
 
-// DeltaSince returns a defensive copy of the signed incremental delta from
-// baseEpoch to baseEpoch+1 if it is still present in the bounded delta ring
-// buffer.
+// DeltaSince returns a defensive copy of the signed incremental delta starting
+// at baseEpoch if it is still present in the bounded delta ring buffer.
 func (s *MemoryStore) DeltaSince(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

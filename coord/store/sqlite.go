@@ -224,17 +224,10 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 		return fmt.Errorf("load meta row: %w", err)
 	}
 
-	signed := &rcnpb.SignedKeyTable{}
-	if err := proto.Unmarshal(latestRaw, signed); err != nil {
-		return fmt.Errorf("unmarshal persisted signed key table: %w", err)
-	}
-	kt := &rcnpb.KeyTable{}
-	if err := proto.Unmarshal(signed.CanonicalPayload, kt); err != nil {
-		return fmt.Errorf("unmarshal persisted key table payload: %w", err)
-	}
 	persistedEpoch := uint64(epochInt)
-	if kt.Epoch != persistedEpoch {
-		return fmt.Errorf("persisted meta epoch %d does not match key table epoch %d", persistedEpoch, kt.Epoch)
+	signed, kt, err := decodePersistedKeyTable(persistedEpoch, latestRaw)
+	if err != nil {
+		return err
 	}
 	if err := s.loadRevocationCertsTx(tx); err != nil {
 		return err
@@ -247,6 +240,108 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	s.latest = signed
 	s.latestKT = kt
 	return nil
+}
+
+func decodePersistedKeyTable(persistedEpoch uint64, latestRaw []byte) (*rcnpb.SignedKeyTable, *rcnpb.KeyTable, error) {
+	signed := &rcnpb.SignedKeyTable{}
+	if err := proto.Unmarshal(latestRaw, signed); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal persisted signed key table: %w", err)
+	}
+	kt := &rcnpb.KeyTable{}
+	if err := proto.Unmarshal(signed.CanonicalPayload, kt); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal persisted key table payload: %w", err)
+	}
+	if kt.Epoch != persistedEpoch {
+		return nil, nil, fmt.Errorf("persisted meta epoch %d does not match key table epoch %d", persistedEpoch, kt.Epoch)
+	}
+	return signed, kt, nil
+}
+
+// ReloadIfStale checks the persisted epoch in SQLite and, if an external writer
+// (such as rcn-noc) has advanced the database past this store's in-memory
+// epoch, reloads the signed KeyTable and revocation certificates, records a
+// signed KeyTableDelta from the previous in-memory table, and broadcasts the
+// updated SignedKeyTable to all active Subscribe listeners.
+//
+// When the on-disk epoch is less than or equal to the in-memory epoch,
+// ReloadIfStale is a fast, read-only no-op returning (false, currentEpoch, nil).
+func (s *SQLiteStore) ReloadIfStale() (reloaded bool, epoch uint64, err error) {
+	s.mu.RLock()
+	memEpoch := s.epoch
+	var diskEpochInt int64
+	queryErr := s.db.QueryRow("SELECT epoch FROM meta WHERE id = 1").Scan(&diskEpochInt)
+	s.mu.RUnlock()
+	if queryErr != nil {
+		return false, memEpoch, fmt.Errorf("check persisted epoch: %w", queryErr)
+	}
+	if diskEpochInt < 0 {
+		return false, memEpoch, fmt.Errorf("corrupt negative persisted meta epoch %d", diskEpochInt)
+	}
+	if uint64(diskEpochInt) <= memEpoch {
+		return false, memEpoch, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.reloadIfStaleLocked()
+}
+
+func (s *SQLiteStore) reloadIfStaleLocked() (bool, uint64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, s.epoch, fmt.Errorf("begin reload tx: %w", err)
+	}
+	committed := false
+	defer rollbackOnError(tx, &committed)
+
+	var epochInt int64
+	var latestRaw []byte
+	if err := tx.QueryRow("SELECT epoch, latest_signed_pb FROM meta WHERE id = 1").Scan(&epochInt, &latestRaw); err != nil {
+		return false, s.epoch, fmt.Errorf("load persisted meta row: %w", err)
+	}
+	if epochInt < 0 {
+		return false, s.epoch, fmt.Errorf("corrupt negative persisted meta epoch %d", epochInt)
+	}
+	persistedEpoch := uint64(epochInt)
+	if persistedEpoch <= s.epoch {
+		return false, s.epoch, nil
+	}
+
+	signed, kt, err := decodePersistedKeyTable(persistedEpoch, latestRaw)
+	if err != nil {
+		return false, s.epoch, err
+	}
+
+	var signedDelta *rcnpb.SignedKeyTableDelta
+	if s.latestKT != nil {
+		delta, err := keytable.ComputeDelta(s.latestKT, kt)
+		if err != nil {
+			return false, s.epoch, fmt.Errorf("compute reloaded key table delta: %w", err)
+		}
+		signedDelta, err = s.signer.SignKeyTableDelta(delta)
+		if err != nil {
+			return false, s.epoch, fmt.Errorf("sign reloaded key table delta: %w", err)
+		}
+	}
+
+	if err := s.loadRevocationCertsTx(tx); err != nil {
+		return false, s.epoch, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, s.epoch, fmt.Errorf("commit reload tx: %w", err)
+	}
+	committed = true
+
+	baseEpoch := s.epoch
+	s.epoch = persistedEpoch
+	s.latest = signed
+	s.latestKT = kt
+	if signedDelta != nil {
+		s.deltas.put(baseEpoch, signedDelta)
+	}
+	broadcastSubscribers(s.subs, signed)
+	return true, persistedEpoch, nil
 }
 
 func (s *SQLiteStore) loadRevocationCertsTx(tx *sql.Tx) error {
@@ -286,6 +381,10 @@ func (s *SQLiteStore) loadRevocationCertsTx(tx *sql.Tx) error {
 
 	haveKey := make(map[[keytable.WGKeySize]byte]bool, len(loaded))
 	for _, cert := range loaded {
+		if s.revocations.IsRevoked(cert.WGPublicKey) {
+			haveKey[cert.WGPublicKey] = true
+			continue
+		}
 		if _, err := s.revocations.AddVerified(s.verifier, cert); err != nil {
 			// If the store was reopened with a rotated signer key, re-sign the
 			// revocation record with the current authority key below.
@@ -314,7 +413,7 @@ func (s *SQLiteStore) loadRevocationCertsTx(tx *sql.Tx) error {
 		}
 		var pub [keytable.WGKeySize]byte
 		copy(pub[:], keyBytes)
-		if haveKey[pub] {
+		if haveKey[pub] || s.revocations.IsRevoked(pub) {
 			continue
 		}
 		cert, err := crdt.SignRevocationCert(s.signer, pub, uint64(epInt), time.Unix(revUnix, 0).UTC())
@@ -402,7 +501,10 @@ func (s *SQLiteStore) EnrollNode(
 		return nil, fmt.Errorf("insert ever_keys: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -448,7 +550,10 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 		return nil, fmt.Errorf("%w: %s", ErrIPInUse, keytable.FormatIPv4(clientIP))
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	if _, err := tx.Exec(
 		"INSERT INTO allocations (client_ip, node_id, allocated_at_unix, bucket_idx, last_evaluated_unix) VALUES (?, ?, ?, 0, ?)",
@@ -506,7 +611,10 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 		return AllocationInfo{}, nil, err
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return AllocationInfo{}, nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	if _, err := tx.Exec(
 		"INSERT INTO allocations (client_ip, node_id, allocated_at_unix, bucket_idx, last_evaluated_unix) VALUES (?, ?, ?, 0, ?)",
@@ -567,7 +675,10 @@ func (s *SQLiteStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.Si
 		return nil, fmt.Errorf("%w: node %d does not own %s", ErrIPNotOwned, nodeID, keytable.FormatIPv4(clientIP))
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -676,7 +787,10 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 	if _, err := tx.Exec("DELETE FROM allocations WHERE client_ip = ?", int64(clientIP)); err != nil {
 		return false, 0, nil, fmt.Errorf("delete expired allocation: %w", err)
 	}
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return false, 0, nil, err
+	}
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return false, 0, nil, err
@@ -722,7 +836,10 @@ func (s *SQLiteStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -791,7 +908,10 @@ func (s *SQLiteStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 		return nil, fmt.Errorf("update peer mlkem commitment: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -861,7 +981,10 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 		return nil, fmt.Errorf("update peer mlkem_public_key: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -923,7 +1046,10 @@ func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 		return nil, fmt.Errorf("update peer username: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -963,7 +1089,10 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("delete revoked peer: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	var oldKeyArr [keytable.WGKeySize]byte
 	if len(oldKey) != keytable.WGKeySize {
@@ -1040,7 +1169,10 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, fmt.Errorf("insert rotated key into ever_keys: %w", err)
 	}
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	var oldKeyArr [keytable.WGKeySize]byte
 	if len(oldKey) != keytable.WGKeySize {
@@ -1092,7 +1224,10 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	committed := false
 	defer rollbackOnError(tx, &committed)
 
-	newEpoch := s.epoch + 1
+	newEpoch, err := s.nextEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
@@ -1115,16 +1250,20 @@ func (s *SQLiteStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if minEpoch <= s.epoch {
-		return nil, fmt.Errorf("%w: target epoch %d must exceed current epoch %d", ErrInvalidInput, minEpoch, s.epoch)
-	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("begin bump-epoch tx: %w", err)
 	}
 	committed := false
 	defer rollbackOnError(tx, &committed)
+
+	curEpoch, err := s.currentEpochAndSyncTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	if minEpoch <= curEpoch {
+		return nil, fmt.Errorf("%w: target epoch %d must exceed current epoch %d", ErrInvalidInput, minEpoch, curEpoch)
+	}
 
 	ts := s.now().UTC().Truncate(time.Second)
 	cand, err := s.signAndPersistMetaTx(tx, minEpoch, ts)
@@ -1146,9 +1285,8 @@ func (s *SQLiteStore) Latest() *rcnpb.SignedKeyTable {
 	return cloneSignedKeyTable(s.latest)
 }
 
-// DeltaSince returns a defensive copy of the signed incremental delta from
-// baseEpoch to baseEpoch+1 if it is still present in the bounded delta ring
-// buffer.
+// DeltaSince returns a defensive copy of the signed incremental delta starting
+// at baseEpoch if it is still present in the bounded delta ring buffer.
 func (s *SQLiteStore) DeltaSince(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1319,6 +1457,35 @@ func (s *SQLiteStore) Close() error {
 		close(ch)
 	}
 	return s.db.Close()
+}
+
+// currentEpochAndSyncTx returns max(s.epoch, meta.epoch) inside tx and loads
+// any externally committed revocation certificates when another process (such
+// as rcn-noc) has advanced SQLite since this store last synchronized.
+func (s *SQLiteStore) currentEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
+	var epochInt int64
+	if err := tx.QueryRow("SELECT epoch FROM meta WHERE id = 1").Scan(&epochInt); err != nil {
+		return 0, fmt.Errorf("load persisted meta epoch: %w", err)
+	}
+	if epochInt < 0 {
+		return 0, fmt.Errorf("corrupt negative persisted meta epoch %d", epochInt)
+	}
+	diskEpoch := uint64(epochInt)
+	if diskEpoch > s.epoch {
+		if err := s.loadRevocationCertsTx(tx); err != nil {
+			return 0, err
+		}
+		return diskEpoch, nil
+	}
+	return s.epoch, nil
+}
+
+func (s *SQLiteStore) nextEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
+	cur, err := s.currentEpochAndSyncTx(tx)
+	if err != nil {
+		return 0, err
+	}
+	return cur + 1, nil
 }
 
 func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.Time) (signedCandidate, error) {

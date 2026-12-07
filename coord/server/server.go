@@ -349,14 +349,14 @@ func (s *Server) deliverKeyTableUpdate(
 
 	if clientEpoch > 0 {
 		if chain, ok := s.collectDeltaChain(clientEpoch, targetEpoch); ok {
-			for _, d := range chain {
+			for _, step := range chain {
 				if err := stream.Send(&rcnpb.KeyTableUpdate{
-					Update: &rcnpb.KeyTableUpdate_Delta{Delta: d},
+					Update: &rcnpb.KeyTableUpdate_Delta{Delta: step.delta},
 				}); err != nil {
 					return clientEpoch, err
 				}
 				s.deltasServed.Add(1)
-				clientEpoch++
+				clientEpoch = step.newEpoch
 			}
 			return clientEpoch, nil
 		}
@@ -385,23 +385,44 @@ func (s *Server) deliverKeyTableUpdate(
 	return snapEpoch, nil
 }
 
-func (s *Server) collectDeltaChain(fromEpoch, toEpoch uint64) ([]*rcnpb.SignedKeyTableDelta, bool) {
+type deltaStep struct {
+	delta    *rcnpb.SignedKeyTableDelta
+	newEpoch uint64
+}
+
+func (s *Server) collectDeltaChain(fromEpoch, toEpoch uint64) ([]deltaStep, bool) {
 	if fromEpoch == 0 || toEpoch <= fromEpoch {
 		return nil, false
 	}
-	deltaCount := toEpoch - fromEpoch
-	if deltaCount > store.DefaultDeltaHistorySize {
-		return nil, false
-	}
-	chain := make([]*rcnpb.SignedKeyTableDelta, 0, deltaCount)
-	for e := fromEpoch; e < toEpoch; e++ {
+	var chain []deltaStep
+	e := fromEpoch
+	for len(chain) < store.DefaultDeltaHistorySize && e < toEpoch {
 		d, ok := s.store.DeltaSince(e)
 		if !ok {
 			return nil, false
 		}
-		chain = append(chain, d)
+		baseEp, newEp, err := extractDeltaEpochs(d)
+		if err != nil || baseEp != e || newEp <= e || newEp > toEpoch {
+			return nil, false
+		}
+		chain = append(chain, deltaStep{delta: d, newEpoch: newEp})
+		e = newEp
+	}
+	if e != toEpoch {
+		return nil, false
 	}
 	return chain, true
+}
+
+func extractDeltaEpochs(sd *rcnpb.SignedKeyTableDelta) (baseEpoch, newEpoch uint64, err error) {
+	if sd == nil {
+		return 0, 0, errors.New("signed key table delta is nil")
+	}
+	kd := &rcnpb.KeyTableDelta{}
+	if err := proto.Unmarshal(sd.CanonicalPayload, kd); err != nil {
+		return 0, 0, fmt.Errorf("unmarshal canonical delta payload: %w", err)
+	}
+	return kd.BaseEpoch, kd.NewEpoch, nil
 }
 
 // UpdateUnderlay updates the authenticated calling node's advertised underlay

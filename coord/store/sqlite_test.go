@@ -7,9 +7,11 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 
 	"retrocomp.network/coord/store"
@@ -1351,5 +1353,266 @@ func TestSQLiteStoreBumpEpochAndReopenPersistence(t *testing.T) {
 	}
 	if refKT.Epoch != 101 {
 		t.Errorf("reopened.RefreshLease() epoch = %d, want 101", refKT.Epoch)
+	}
+}
+
+func TestSQLiteStoreReloadIfStaleExternalWriter(t *testing.T) {
+	t.Parallel()
+
+	coordStore, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+
+	// Open a second independent SQLiteStore handle to the same DB file,
+	// simulating an external rcn-noc CLI invocation while coord is live.
+	nocStore, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(noc) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := nocStore.Close(); closeErr != nil {
+			t.Errorf("nocStore.Close() error: %v", closeErr)
+		}
+	})
+
+	subCh, unsub := coordStore.Subscribe()
+	defer unsub()
+
+	// No external write yet -> ReloadIfStale must be a cheap no-op and broadcast nothing.
+	reloaded, ep, err := coordStore.ReloadIfStale()
+	if err != nil || reloaded || ep != 0 {
+		t.Fatalf("ReloadIfStale(clean) = (%v, %d, %v), want (false, 0, nil)", reloaded, ep, err)
+	}
+	select {
+	case unexpected := <-subCh:
+		t.Fatalf("unexpected broadcast on no-op ReloadIfStale: %+v", unexpected)
+	default:
+	}
+
+	kt0 := &rcnpb.KeyTable{}
+	if err := proto.Unmarshal(coordStore.Latest().CanonicalPayload, kt0); err != nil {
+		t.Fatalf("proto.Unmarshal(epoch 0) error: %v", err)
+	}
+	if kt0.Epoch != 0 {
+		t.Fatalf("initial Latest() epoch = %d, want 0", kt0.Epoch)
+	}
+
+	// External writer enrolls peers 1 and 2 (disk moves epoch 0 -> 1 -> 2).
+	key1 := testWGKey(141)
+	key2 := testWGKey(142)
+	if _, err := nocStore.EnrollNode(1, key1, keytable.IPv4(10, 253, 9, 1), nil, "us-east"); err != nil {
+		t.Fatalf("nocStore.EnrollNode(1) error: %v", err)
+	}
+	if _, err := nocStore.EnrollNode(2, key2, keytable.IPv4(10, 253, 9, 2), nil, "us-west"); err != nil {
+		t.Fatalf("nocStore.EnrollNode(2) error: %v", err)
+	}
+
+	// Before reload, coordStore still serves stale epoch 0.
+	staleKT := &rcnpb.KeyTable{}
+	if err := proto.Unmarshal(coordStore.Latest().CanonicalPayload, staleKT); err != nil || staleKT.Epoch != 0 {
+		t.Fatalf("stale Latest() = (epoch=%d, err=%v), want (0, nil)", staleKT.Epoch, err)
+	}
+
+	// ReloadIfStale picks up epoch 2, stores signed delta 0->2, and broadcasts to subscribers.
+	reloaded, ep, err = coordStore.ReloadIfStale()
+	if err != nil || !reloaded || ep != 2 {
+		t.Fatalf("ReloadIfStale(after enrolls) = (%v, %d, %v), want (true, 2, nil)", reloaded, ep, err)
+	}
+	kt2, err := verifier.VerifySignedKeyTable(coordStore.Latest(), clk.Now(), 1)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 2) error: %v", err)
+	}
+	if kt2.Epoch != 2 || len(kt2.Peers) != 2 {
+		t.Fatalf("reloaded Latest() = (epoch=%d, peers=%d), want (2, 2)", kt2.Epoch, len(kt2.Peers))
+	}
+	select {
+	case subSKT := <-subCh:
+		subKT, vErr := verifier.VerifySignedKeyTable(subSKT, clk.Now(), 1)
+		if vErr != nil || subKT.Epoch != 2 || len(subKT.Peers) != 2 {
+			t.Fatalf("subscriber received (%+v, %v), want epoch 2 with 2 peers", subKT, vErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber broadcast after enroll reload")
+	}
+	delta0to2, ok := coordStore.DeltaSince(0)
+	if !ok {
+		t.Fatal("DeltaSince(0) = false after reload to epoch 2, want true")
+	}
+	applied2, err := verifier.VerifyAndApplyDelta(kt0, delta0to2, clk.Now())
+	if err != nil || applied2.Epoch != 2 || len(applied2.Peers) != 2 {
+		t.Fatalf("VerifyAndApplyDelta(0->2) = (%+v, %v), want epoch 2 with 2 peers", applied2, err)
+	}
+
+	// Immediate second ReloadIfStale is a no-op with no duplicate broadcast.
+	reloaded, ep, err = coordStore.ReloadIfStale()
+	if err != nil || reloaded || ep != 2 {
+		t.Fatalf("ReloadIfStale(second call) = (%v, %d, %v), want (false, 2, nil)", reloaded, ep, err)
+	}
+	select {
+	case unexpected := <-subCh:
+		t.Fatalf("unexpected duplicate broadcast on no-op ReloadIfStale: %+v", unexpected)
+	default:
+	}
+
+	// External writer revokes peer 2 (disk moves epoch 2 -> 3).
+	if _, err := nocStore.RevokeNode(2); err != nil {
+		t.Fatalf("nocStore.RevokeNode(2) error: %v", err)
+	}
+
+	reloaded, ep, err = coordStore.ReloadIfStale()
+	if err != nil || !reloaded || ep != 3 {
+		t.Fatalf("ReloadIfStale(after revoke) = (%v, %d, %v), want (true, 3, nil)", reloaded, ep, err)
+	}
+	kt3, err := verifier.VerifySignedKeyTable(coordStore.Latest(), clk.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 3) error: %v", err)
+	}
+	if kt3.Epoch != 3 || len(kt3.Peers) != 1 || kt3.Peers[0].NodeId != 1 {
+		t.Fatalf("reloaded Latest() after revoke = (epoch=%d, peers=%+v), want epoch 3 with only node 1", kt3.Epoch, kt3.Peers)
+	}
+	select {
+	case subSKT := <-subCh:
+		subKT, vErr := verifier.VerifySignedKeyTable(subSKT, clk.Now(), 2)
+		if vErr != nil || subKT.Epoch != 3 || len(subKT.Peers) != 1 {
+			t.Fatalf("subscriber after revoke = (%+v, %v), want epoch 3 with 1 peer", subKT, vErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber broadcast after revoke reload")
+	}
+
+	delta2to3, ok := coordStore.DeltaSince(2)
+	if !ok {
+		t.Fatal("DeltaSince(2) = false after revoke reload, want true")
+	}
+	applied3, err := verifier.VerifyAndApplyDelta(kt2, delta2to3, clk.Now())
+	if err != nil || applied3.Epoch != 3 || len(applied3.Peers) != 1 || applied3.Peers[0].NodeId != 1 {
+		t.Fatalf("VerifyAndApplyDelta(2->3) = (%+v, %v), want epoch 3 with only node 1", applied3, err)
+	}
+
+	// Revocation certificate written by nocStore must be loaded into coordStore's CRDT.
+	certs := coordStore.RevocationCerts()
+	if len(certs) != 1 || certs[0].WGPublicKey != key2 {
+		t.Fatalf("coordStore.RevocationCerts() = %+v, want 1 cert for key2", certs)
+	}
+	if err := crdt.VerifyRevocationCert(verifier, certs[0]); err != nil {
+		t.Fatalf("VerifyRevocationCert(reloaded) error: %v", err)
+	}
+
+	// In-process mutation on coordStore before ReloadIfStale must NOT collide with
+	// or roll back an external writer's epoch.
+	if _, err := nocStore.EnrollNode(3, testWGKey(143), keytable.IPv4(10, 253, 9, 3), nil, "eu-central"); err != nil {
+		t.Fatalf("nocStore.EnrollNode(3) error: %v", err)
+	}
+	if _, err := coordStore.BumpEpoch(4); !errors.Is(err, store.ErrInvalidInput) {
+		t.Errorf("coordStore.BumpEpoch(4) while disk is at 4 error = %v, want %v", err, store.ErrInvalidInput)
+	}
+	refreshed, err := coordStore.RefreshLease()
+	if err != nil {
+		t.Fatalf("coordStore.RefreshLease() after external write error: %v", err)
+	}
+	kt5, err := verifier.VerifySignedKeyTable(refreshed, clk.Now(), 4)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 5) error: %v", err)
+	}
+	if kt5.Epoch != 5 || len(kt5.Peers) != 2 {
+		t.Fatalf("RefreshLease() after external enroll = (epoch=%d, peers=%d), want (5, 2)", kt5.Epoch, len(kt5.Peers))
+	}
+	delta3to5, ok := coordStore.DeltaSince(3)
+	if !ok {
+		t.Fatal("DeltaSince(3) = false after RefreshLease across external write, want true")
+	}
+	applied5, err := verifier.VerifyAndApplyDelta(kt3, delta3to5, clk.Now())
+	if err != nil || applied5.Epoch != 5 || len(applied5.Peers) != 2 {
+		t.Fatalf("VerifyAndApplyDelta(3->5) = (%+v, %v), want epoch 5 with 2 peers", applied5, err)
+	}
+
+	// Closing coordStore causes subsequent ReloadIfStale to return an error cleanly.
+	if err := coordStore.Close(); err != nil {
+		t.Fatalf("coordStore.Close() error: %v", err)
+	}
+	if reloaded, _, err := coordStore.ReloadIfStale(); err == nil || reloaded {
+		t.Errorf("ReloadIfStale(after Close) = (%v, err=%v), want (false, non-nil err)", reloaded, err)
+	}
+}
+
+func TestSQLiteStoreReloadIfStaleConcurrent(t *testing.T) {
+	t.Parallel()
+
+	coordStore, dbPath, signer, verifier, clk := newTestSQLiteStore(t)
+	nocStore, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(noc) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := nocStore.Close(); closeErr != nil {
+			t.Errorf("nocStore.Close() error: %v", closeErr)
+		}
+	})
+
+	subCh, unsub := coordStore.Subscribe()
+	defer unsub()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Concurrent readers exercising Latest, DeltaSince, and ReloadIfStale under -race.
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, _, reloadErr := coordStore.ReloadIfStale(); reloadErr != nil {
+						t.Errorf("concurrent ReloadIfStale() error: %v", reloadErr)
+						return
+					}
+					_ = coordStore.Latest()
+					_, _ = coordStore.DeltaSince(0)
+				}
+			}
+		}()
+	}
+
+	// Drain subscriber channel concurrently.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-subCh:
+			}
+		}
+	}()
+
+	for i := uint64(1); i <= 6; i++ {
+		if _, err := nocStore.EnrollNode(i, testWGKey(byte(160+i)), keytable.IPv4(10, 253, 10, byte(i)), nil, "us-east"); err != nil {
+			t.Fatalf("nocStore.EnrollNode(%d) error: %v", i, err)
+		}
+		if i%2 == 0 {
+			if _, err := nocStore.RevokeNode(i); err != nil {
+				t.Fatalf("nocStore.RevokeNode(%d) error: %v", i, err)
+			}
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+
+	// Final reload converges coordStore to the latest disk epoch (6 enrolls + 3 revokes = 9).
+	if _, _, err := coordStore.ReloadIfStale(); err != nil {
+		t.Fatalf("final ReloadIfStale() error: %v", err)
+	}
+	kt, err := verifier.VerifySignedKeyTable(coordStore.Latest(), clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(final) error: %v", err)
+	}
+	if kt.Epoch != 9 || len(kt.Peers) != 3 {
+		t.Fatalf("final Latest() = (epoch=%d, peers=%d), want (9, 3)", kt.Epoch, len(kt.Peers))
+	}
+	if got := len(coordStore.RevocationCerts()); got != 3 {
+		t.Errorf("len(RevocationCerts()) = %d, want 3", got)
 	}
 }

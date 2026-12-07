@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -792,5 +793,161 @@ func TestFullSyncBackpressureSemaphore(t *testing.T) {
 	}
 	if served := srv.Stats().FullSyncsServed; served != 3 {
 		t.Errorf("FullSyncsServed = %d, want 3", served)
+	}
+}
+
+func TestWatchKeyTableUpdatesExternalSQLiteReload(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-sqlite-watch-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	clk := &testClock{now: time.Unix(1_700_000_000, 0).UTC()}
+	dbPath := filepath.Join(t.TempDir(), "coord.db")
+
+	coordStore, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(coord) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := coordStore.Close(); closeErr != nil {
+			t.Errorf("coordStore.Close() error: %v", closeErr)
+		}
+	})
+
+	// Seed peer 1 and peer 2 before the client connects.
+	if _, err := coordStore.EnrollNode(1, testWGKey(181), keytable.IPv4(10, 253, 12, 1), nil, "us-east"); err != nil {
+		t.Fatalf("coordStore.EnrollNode(1) error: %v", err)
+	}
+	if _, err := coordStore.EnrollNode(2, testWGKey(182), keytable.IPv4(10, 253, 12, 2), nil, "us-west"); err != nil {
+		t.Fatalf("coordStore.EnrollNode(2) error: %v", err)
+	}
+
+	nocStore, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(noc) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := nocStore.Close(); closeErr != nil {
+			t.Errorf("nocStore.Close() error: %v", closeErr)
+		}
+	})
+
+	srv, err := server.New(coordStore, metadataNodeAuth{})
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+	lis := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	rcnpb.RegisterCoordinationServer(grpcServer, srv)
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		if serveErr := grpcServer.Serve(lis); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			t.Errorf("grpcServer.Serve() error: %v", serveErr)
+		}
+	}()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("conn.Close() error: %v", closeErr)
+		}
+		grpcServer.GracefulStop()
+		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("lis.Close() error: %v", closeErr)
+		}
+		<-serveDone
+	})
+
+	client := rcnpb.NewCoordinationClient(conn)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	stream, err := client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates() error: %v", err)
+	}
+
+	// Initial full snapshot at epoch 2 with peers 1 and 2.
+	upd1, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(initial) error: %v", err)
+	}
+	if upd1.GetFullTable() == nil {
+		t.Fatalf("initial update = %T, want FullTable", upd1.Update)
+	}
+	curKT, err := verifier.VerifySignedKeyTable(upd1.GetFullTable(), clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(initial) error: %v", err)
+	}
+	if curKT.Epoch != 2 || len(curKT.Peers) != 2 {
+		t.Fatalf("initial table = (epoch=%d, peers=%d), want (2, 2)", curKT.Epoch, len(curKT.Peers))
+	}
+
+	// External rcn-noc handle revokes peer 2 -> ReloadIfStale pushes a Delta to the live stream.
+	if _, err := nocStore.RevokeNode(2); err != nil {
+		t.Fatalf("nocStore.RevokeNode(2) error: %v", err)
+	}
+	reloaded, ep, err := coordStore.ReloadIfStale()
+	if err != nil || !reloaded || ep != 3 {
+		t.Fatalf("ReloadIfStale(revoke) = (%v, %d, %v), want (true, 3, nil)", reloaded, ep, err)
+	}
+
+	upd2, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(after external revoke) error: %v", err)
+	}
+	if upd2.GetDelta() == nil {
+		t.Fatalf("external revoke update = %T, want Delta", upd2.Update)
+	}
+	curKT, err = verifier.VerifyAndApplyDelta(curKT, upd2.GetDelta(), clk.Now())
+	if err != nil {
+		t.Fatalf("VerifyAndApplyDelta(external revoke) error: %v", err)
+	}
+	if curKT.Epoch != 3 || len(curKT.Peers) != 1 || curKT.Peers[0].NodeId != 1 {
+		t.Fatalf("after external revoke: epoch=%d peers=%+v, want epoch 3 with only node 1", curKT.Epoch, curKT.Peers)
+	}
+
+	// External rcn-noc handle performs a multi-epoch batch (enroll + set-username -> epoch 3 -> 5).
+	if _, err := nocStore.EnrollNode(3, testWGKey(183), keytable.IPv4(10, 253, 12, 3), nil, "eu-central"); err != nil {
+		t.Fatalf("nocStore.EnrollNode(3) error: %v", err)
+	}
+	if _, err := nocStore.SetUsername(3, "alice"); err != nil {
+		t.Fatalf("nocStore.SetUsername(3, alice) error: %v", err)
+	}
+	reloaded, ep, err = coordStore.ReloadIfStale()
+	if err != nil || !reloaded || ep != 5 {
+		t.Fatalf("ReloadIfStale(multi-epoch) = (%v, %d, %v), want (true, 5, nil)", reloaded, ep, err)
+	}
+
+	upd3, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv(after multi-epoch external write) error: %v", err)
+	}
+	if upd3.GetDelta() == nil {
+		t.Fatalf("multi-epoch external update = %T, want Delta", upd3.Update)
+	}
+	curKT, err = verifier.VerifyAndApplyDelta(curKT, upd3.GetDelta(), clk.Now())
+	if err != nil {
+		t.Fatalf("VerifyAndApplyDelta(multi-epoch 3->5) error: %v", err)
+	}
+	if curKT.Epoch != 5 || len(curKT.Peers) != 2 || curKT.Peers[1].NodeId != 3 || curKT.Peers[1].Username != "alice" {
+		t.Fatalf("after multi-epoch reload: epoch=%d peers=%+v, want epoch 5 with node 3 (alice)", curKT.Epoch, curKT.Peers)
 	}
 }

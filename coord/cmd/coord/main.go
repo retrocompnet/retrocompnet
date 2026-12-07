@@ -53,6 +53,7 @@ var (
 	dnsListenAddr          = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
 	endpointDNSPort        = flag.Uint("endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
 	dbPath                 = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
+	sqlitePollInterval     = flag.Duration("sqlite-poll-interval", time.Second, "interval to poll SQLite for external writes such as rcn-noc (<= 0 disables polling; SIGHUP always triggers reload)")
 	keyFile                = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
 	autoGenKey             = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
 	pubOut                 = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
@@ -87,6 +88,8 @@ type config struct {
 	dnsSyncerReady         chan<- *dnsync.Syncer
 	storeReady             chan<- store.Store
 	dbPath                 string
+	sqlitePollInterval     time.Duration
+	sighupCh               <-chan os.Signal
 	keyFile                string
 	autoGenKey             bool
 	pubOut                 string
@@ -126,6 +129,7 @@ func main() {
 		dnsListenAddr:          *dnsListenAddr,
 		endpointDNSPort:        *endpointDNSPort,
 		dbPath:                 *dbPath,
+		sqlitePollInterval:     *sqlitePollInterval,
 		keyFile:                *keyFile,
 		autoGenKey:             *autoGenKey,
 		pubOut:                 *pubOut,
@@ -314,6 +318,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 
 	var st store.Store
+	var sqlStore *store.SQLiteStore
 	if cfg.dbPath == "" {
 		memStore, memErr := store.NewMemoryStore(signer, cfg.leaseTTL, storeNow)
 		if memErr != nil {
@@ -323,7 +328,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		st = memStore
 		logger.Info("using ephemeral in-memory coordination store", "compact_broadcast", cfg.compactBroadcast)
 	} else {
-		sqlStore, sqlErr := store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, storeNow)
+		var sqlErr error
+		sqlStore, sqlErr = store.NewSQLiteStore(cfg.dbPath, signer, cfg.leaseTTL, storeNow)
 		if sqlErr != nil {
 			return fmt.Errorf("initialize sqlite store %q: %w", cfg.dbPath, sqlErr)
 		}
@@ -593,6 +599,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		runLeaseRefresher(runCtx, logger, st, refreshInterval)
 	}()
 
+	// Watch for external SQLite writes (e.g. rcn-noc CLI) via SIGHUP and optional
+	// background polling when running in standalone SQLite mode. Raft mode owns
+	// all mutations through its replicated state machine and skips external DB polling.
+	if sqlStore != nil && raftStore == nil {
+		sighupCh := cfg.sighupCh
+		if sighupCh == nil {
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, syscall.SIGHUP)
+			defer signal.Stop(sigCh)
+			sighupCh = sigCh
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runSQLiteReloader(runCtx, logger, sqlStore, cfg.sqlitePollInterval, sighupCh)
+		}()
+		logger.Info("sqlite external-write reloader started", "poll_interval", cfg.sqlitePollInterval)
+	}
+
 	stunErrCh := make(chan error, 1)
 	if stunSrv != nil {
 		wg.Add(1)
@@ -854,6 +879,47 @@ func runLeaseRefresher(ctx context.Context, logger *slog.Logger, st store.Store,
 				continue
 			}
 			logger.Info("refreshed key table lease")
+		}
+	}
+}
+
+func runSQLiteReloader(
+	ctx context.Context,
+	logger *slog.Logger,
+	st *store.SQLiteStore,
+	pollInterval time.Duration,
+	sighupCh <-chan os.Signal,
+) {
+	var tickC <-chan time.Time
+	if pollInterval > 0 {
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		tickC = ticker.C
+	}
+
+	reload := func(trigger string) {
+		reloaded, epoch, err := st.ReloadIfStale()
+		if err != nil {
+			logger.Error("reload sqlite store", "trigger", trigger, "err", err)
+			return
+		}
+		if reloaded {
+			logger.Info("reloaded sqlite store from external writer", "trigger", trigger, "epoch", epoch)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-sighupCh:
+			if !ok {
+				sighupCh = nil
+				continue
+			}
+			reload("sighup")
+		case <-tickC:
+			reload("poll")
 		}
 	}
 }

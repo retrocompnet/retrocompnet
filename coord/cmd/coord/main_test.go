@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -673,4 +674,235 @@ func TestRunWithRaftEnabledAndGracefulShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run() did not shut down within 5s")
 	}
+}
+
+func TestRunSQLiteExternalWritePollingAndSIGHUP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("periodic_polling", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "coord.db")
+		keyPath := filepath.Join(dir, "coord.key")
+
+		signer, err := keytable.GenerateSignerV1("coord-poll-test")
+		if err != nil {
+			t.Fatalf("GenerateSignerV1() error: %v", err)
+		}
+		if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+			t.Fatalf("SaveSignerV1() error: %v", err)
+		}
+		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+		if err != nil {
+			t.Fatalf("NewVerifier() error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		storeReady := make(chan store.Store, 1)
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		cfg := config{
+			listenAddr:         "127.0.0.1:0",
+			stunListenAddr:     "",
+			dbPath:             dbPath,
+			sqlitePollInterval: 20 * time.Millisecond,
+			sighupCh:           make(chan os.Signal, 1),
+			keyFile:            keyPath,
+			leaseTTL:           time.Hour,
+			keyID:              "coord-poll-test",
+			maxIPsPerNode:      server.DefaultMaxAllocationsPerNode,
+			authMode:           authModeWGIP,
+			storeReady:         storeReady,
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- run(ctx, logger, cfg)
+		}()
+
+		var st store.Store
+		select {
+		case st = <-storeReady:
+		case err := <-errCh:
+			t.Fatalf("run() exited before store ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for SQLite store startup")
+		}
+
+		subCh, unsub := st.Subscribe()
+		defer unsub()
+
+		nocStore, err := store.NewSQLiteStore(dbPath, signer, time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore(noc) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := nocStore.Close(); closeErr != nil {
+				t.Errorf("nocStore.Close() error: %v", closeErr)
+			}
+		})
+
+		var wgKey [keytable.WGKeySize]byte
+		for i := range wgKey {
+			wgKey[i] = byte(i + 31)
+		}
+		if _, err := nocStore.EnrollNode(1, wgKey, keytable.IPv4(10, 253, 20, 1), nil, "us-east"); err != nil {
+			t.Fatalf("nocStore.EnrollNode(1) error: %v", err)
+		}
+
+		waitForEpoch := func(wantEpoch uint64, wantPeers int) {
+			t.Helper()
+			deadline := time.After(3 * time.Second)
+			for {
+				select {
+				case skt, ok := <-subCh:
+					if !ok {
+						t.Fatal("subscriber channel closed unexpectedly")
+					}
+					kt, vErr := verifier.VerifySignedKeyTable(skt, time.Now(), 0)
+					if vErr != nil {
+						t.Fatalf("VerifySignedKeyTable() error: %v", vErr)
+					}
+					if kt.Epoch >= wantEpoch {
+						if kt.Epoch != wantEpoch || len(kt.Peers) != wantPeers {
+							t.Fatalf("reloaded KeyTable = (epoch=%d, peers=%d), want (%d, %d)", kt.Epoch, len(kt.Peers), wantEpoch, wantPeers)
+						}
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for polled reload to epoch %d", wantEpoch)
+				}
+			}
+		}
+
+		waitForEpoch(1, 1)
+
+		// External revoke must also propagate via periodic polling.
+		if _, err := nocStore.RevokeNode(1); err != nil {
+			t.Fatalf("nocStore.RevokeNode(1) error: %v", err)
+		}
+		waitForEpoch(2, 0)
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("run() returned error on graceful shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run() did not shut down within 5s")
+		}
+	})
+
+	t.Run("sighup_with_polling_disabled", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "coord.db")
+		keyPath := filepath.Join(dir, "coord.key")
+
+		signer, err := keytable.GenerateSignerV1("coord-sighup-test")
+		if err != nil {
+			t.Fatalf("GenerateSignerV1() error: %v", err)
+		}
+		if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+			t.Fatalf("SaveSignerV1() error: %v", err)
+		}
+		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+		if err != nil {
+			t.Fatalf("NewVerifier() error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		sighupCh := make(chan os.Signal, 1)
+		storeReady := make(chan store.Store, 1)
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		cfg := config{
+			listenAddr:         "127.0.0.1:0",
+			stunListenAddr:     "",
+			dbPath:             dbPath,
+			sqlitePollInterval: 0, // Polling disabled; only SIGHUP triggers reload.
+			sighupCh:           sighupCh,
+			keyFile:            keyPath,
+			leaseTTL:           time.Hour,
+			keyID:              "coord-sighup-test",
+			maxIPsPerNode:      server.DefaultMaxAllocationsPerNode,
+			authMode:           authModeWGIP,
+			storeReady:         storeReady,
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- run(ctx, logger, cfg)
+		}()
+
+		var st store.Store
+		select {
+		case st = <-storeReady:
+		case err := <-errCh:
+			t.Fatalf("run() exited before store ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for SQLite store startup")
+		}
+
+		subCh, unsub := st.Subscribe()
+		defer unsub()
+
+		nocStore, err := store.NewSQLiteStore(dbPath, signer, time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore(noc) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := nocStore.Close(); closeErr != nil {
+				t.Errorf("nocStore.Close() error: %v", closeErr)
+			}
+		})
+
+		var wgKey [keytable.WGKeySize]byte
+		for i := range wgKey {
+			wgKey[i] = byte(i + 61)
+		}
+		if _, err := nocStore.EnrollNode(5, wgKey, keytable.IPv4(10, 253, 21, 5), nil, "eu-central"); err != nil {
+			t.Fatalf("nocStore.EnrollNode(5) error: %v", err)
+		}
+
+		// With polling disabled, no automatic reload occurs before SIGHUP.
+		select {
+		case unexpected := <-subCh:
+			t.Fatalf("unexpected broadcast while polling disabled: %+v", unexpected)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Sending SIGHUP triggers immediate reload and broadcast.
+		sighupCh <- syscall.SIGHUP
+		select {
+		case skt, ok := <-subCh:
+			if !ok {
+				t.Fatal("subscriber channel closed unexpectedly")
+			}
+			kt, vErr := verifier.VerifySignedKeyTable(skt, time.Now(), 0)
+			if vErr != nil {
+				t.Fatalf("VerifySignedKeyTable(sighup) error: %v", vErr)
+			}
+			if kt.Epoch != 1 || len(kt.Peers) != 1 || kt.Peers[0].NodeId != 5 {
+				t.Fatalf("after SIGHUP: epoch=%d peers=%+v, want epoch 1 with node 5", kt.Epoch, kt.Peers)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SIGHUP-triggered reload")
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("run() returned error on graceful shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run() did not shut down within 5s")
+		}
+	})
 }
