@@ -553,36 +553,38 @@ RCN rejects ad-hoc runtime negotiation in favor of strict, WireGuard-style versi
 
 ### 8.5 Cutting, Signing, and Publishing an `rcn-os` Release
 
-Every `rcn-os` image release follows a strict **offline-signed, draft-first** pipeline so the `CRYPTO_SUITE_VERSION_V1` authority private key (`coord-v1.key`) never touches GitHub Actions or any CI runner, and Endpoints polling `/releases/latest` never observe an unsigned release.
+Every production `rcn-os` image release follows a single canonical **GitHub Actions Tag-Driven Release** pipeline with **offline signing and draft-first publication**. The `CRYPTO_SUITE_VERSION_V1` authority private key (`coord-v1.key`) never touches GitHub Actions or any CI runner, and Endpoints polling `/releases/latest` never observe an unsigned release.
 
-> **Pre-Flight Requirement:** Before cutting a release tag (`vX.Y.Z`), confirm all five verification gates in **Section 8.1** pass cleanly on the exact release commit.
+> **Pre-Flight Requirement:** Before cutting a release tag (`vX.Y.Z`), ensure `retrocompnet` root `main` pins the exact target `endpoint`, `librcn-api`, and `rcn-os` submodule commits and confirm all five verification gates in **Section 8.1** pass cleanly on that commit.
 
-#### 1. Build the 4 Release Artifacts (CI Draft Release or Local Build)
+#### 1. Canonical Tag-Driven Release Pipeline (GitHub Actions Draft Release)
 
-Both build paths produce the same four files via `ghcr.io/raspi-alpine/builder` (`rcn_os.env`):
-- `rcn_os.img.gz` + `rcn_os.img.gz.sha256` — full SD card image for initial Pi provisioning.
-- `rcn_os_update.img.gz` + `rcn_os_update.img.gz.sha256` — compressed ext4 A/B rootfs update image (must stay within `MaxArtifactBytes = 256 MiB` compressed and `DefaultMaxRootfsBytes = 512 MiB` decompressed).
-
-**Path A — GitHub Actions Draft Release (`rcn-os/.github/workflows/build.yaml`):**
-- Triggered automatically on pushing a semver tag (`vX.Y.Z`) or manually via `workflow_dispatch`.
-- Configures QEMU user-mode emulation via `docker/setup-qemu-action@v4` (`platforms: arm64`), resolves `RCN_OS_VERSION` to the pushed tag (or `os_version` input / `git describe`), downloads `ENDPOINT_AARCH64_URL` (verifying optional `ENDPOINT_AARCH64_SHA256`) and optional `COORD_PUB_URL` (`coord-v1.pub.json`), and runs `./build_image.sh`.
-- Verifies both `.sha256` checksums, logs the byte size and `sha384sum rcn_os_update.img.gz` in the workflow output, uploads workflow artifacts, and creates a **draft** GitHub Release (`draft: true`) containing the 4 build files. Because the release is a draft, `/releases/latest` does not expose it until signed and published in Step 2.
-
-**Path B — Local Build (`rcn-os/build_image.sh`):**
-```bash
-# Optionally stage the pinned authority public key so it is baked into
-# /etc/rcn/coord-v1.pub.json and wired to COORD_PUB_FILE in /etc/conf.d/endpoint:
-cp /path/to/coord-v1.pub.json rcn-os/coord-v1.pub.json
-
-cd rcn-os
-RCN_OS_VERSION=v0.1.0 ./build_image.sh
-```
-- `build_image.sh` cross-compiles `//endpoint:endpoint` (`linux/arm64`) via Bazel (`bazelisk` / `bazel`), resolves `RCN_OS_VERSION` (`RCN_OS_VERSION` env override → `git describe --tags --always --dirty` → `dev`), bakes `/etc/rcn/version` (`0644`) and optional `/etc/rcn/coord-v1.pub.json` into the immutable rootfs, and runs `ghcr.io/raspi-alpine/builder` (Podman or Docker) to emit the 4 release files in `rcn-os/`.
+1. **Pin Target Submodules & Verify Section 8.1 Gates:** Confirm `retrocompnet` root `main` pins the exact target commits of `endpoint`, `librcn-api`, and `rcn-os`, and that all five verification gates in Section 8.1 pass cleanly.
+2. **Tag and Push `retrocompnet` Root First:** Create and push the annotated semver tag on the root monorepo *before* tagging `rcn-os` (CI verifies this matching tag exists in `retrocompnet/retrocompnet`):
+   ```bash
+   git tag -a v0.1.0 -m "Release v0.1.0"
+   git push origin v0.1.0
+   ```
+3. **Tag and Push `rcn-os` with the Identical Tag:** Push the identical `vX.Y.Z` tag to `retrocompnet/rcn-os` to trigger the release workflow:
+   ```bash
+   git -C rcn-os tag -a v0.1.0 -m "rcn-os v0.1.0"
+   git -C rcn-os push origin v0.1.0
+   ```
+4. **Automated CI Build & Draft Release (`rcn-os/.github/workflows/build.yaml`):**
+   - Verifies the matching `vX.Y.Z` tag exists in `retrocompnet/retrocompnet`.
+   - Checks out `retrocompnet@vX.Y.Z` with all submodules over HTTPS (`.gitmodules`) and overlays the tagged `rcn-os` tree.
+   - Sets up Go `1.27.4`, Bazelisk (pinned via root `.bazelversion` = `9.3.3`), and QEMU `arm64` user-mode emulation.
+   - Invokes `./build_image.sh` as the single build entrypoint—automatically cross-compiling `//endpoint:endpoint` for `linux/arm64` via Bazel (no manual `ENDPOINT_AARCH64_URL` required) and building the Alpine 3.24 images via `ghcr.io/raspi-alpine/builder` (`rcn_os.env`) to emit all 4 release artifacts:
+     - `rcn_os.img.gz` + `rcn_os.img.gz.sha256` — full SD card image for initial Pi provisioning.
+     - `rcn_os_update.img.gz` + `rcn_os_update.img.gz.sha256` — compressed ext4 A/B rootfs update image (must stay within `MaxArtifactBytes = 256 MiB` compressed and `DefaultMaxRootfsBytes = 512 MiB` decompressed).
+   - Verifies both `.sha256` checksums and enforces the `256 MiB` `MaxArtifactBytes` guard on `rcn_os_update.img.gz`.
+   - Records exact provenance SHAs (`retrocompnet`, `endpoint`, `librcn-api`, `rcn-os`) and `sha384sum rcn_os_update.img.gz` in the draft release notes, and publishes a **draft** GitHub Release (`draft: true`) on `retrocompnet/rcn-os`. Because the release is a draft, `/releases/latest` does not expose it until signed and published in Step 2.
 
 #### 2. Offline `CRYPTO_SUITE_VERSION_V1` Signing, Local Verification & Atomic Publication
 
-1. **Download & Integrity-Check Update Artifact:** On the offline NOC signing workstation, obtain `rcn_os_update.img.gz` and `rcn_os_update.img.gz.sha256` from the draft release (or local build) and verify checksums (cross-checking `sha384sum` against the GitHub Actions log):
+1. **Download Draft Assets & Cross-Check Digests:** On the offline NOC signing workstation, download `rcn_os_update.img.gz` and `rcn_os_update.img.gz.sha256` from the draft release, verify `sha256sum -c`, and cross-check `sha384sum` against the draft release notes:
    ```bash
+   gh release download v0.1.0 --repo retrocompnet/rcn-os --pattern 'rcn_os_update.img.gz*'
    sha256sum -c rcn_os_update.img.gz.sha256
    sha384sum rcn_os_update.img.gz
    ```
@@ -603,15 +605,21 @@ RCN_OS_VERSION=v0.1.0 ./build_image.sh
    ```
 4. **Attach Manifest & Publish Atomically (`gh release`):** Upload `release-manifest.json` to the draft release first, then flip `--draft=false` so `/releases/latest` goes live atomically with the signed manifest already attached:
    ```bash
-   # (If publishing a local build without a CI draft, create the draft first:)
-   # gh release create v0.1.0 --draft --repo retrocompnet/rcn-os \
-   #   rcn_os.img.gz rcn_os.img.gz.sha256 rcn_os_update.img.gz rcn_os_update.img.gz.sha256
-
    gh release upload v0.1.0 release-manifest.json --repo retrocompnet/rcn-os
    gh release edit v0.1.0 --draft=false --repo retrocompnet/rcn-os
    ```
 
-#### 3. Endpoint Signed A/B OTA Consumption, Canary Verification & Automatic Rollback
+#### 3. Local Development & Hardware Testing Only (`./rcn-os/build_image.sh`)
+
+Running `./rcn-os/build_image.sh` locally is for **local development and Raspberry Pi hardware testing only**—never for cutting production releases. It invokes the exact same entrypoint script that GitHub Actions executes (cross-compiling `//endpoint:endpoint` for `linux/arm64` via Bazelisk pinned to `.bazelversion` = `9.3.3` and running `ghcr.io/raspi-alpine/builder` via Podman or Docker):
+
+```bash
+# Local development & hardware testing only (not for production releases):
+# Optionally stage a test authority public key at rcn-os/coord-v1.pub.json first.
+RCN_OS_VERSION=v0.1.0-dev ./rcn-os/build_image.sh
+```
+
+#### 4. Endpoint Signed A/B OTA Consumption, Canary Verification & Automatic Rollback
 
 - **Polling & Pre-Download Cryptographic Verification:** `endpoint` polls `--update-url` (default `https://api.github.com/repos/retrocompnet/rcn-os/releases/latest`) every `--ota-check-interval` (`1h`) **only** when a V1 public key is configured via `--ota-pub-file` (falling back to `--coord-pub-file`). On each check, the updater:
   1. Downloads and strictly parses `release-manifest.json` (`<= 64 KiB`).
@@ -625,9 +633,9 @@ RCN_OS_VERSION=v0.1.0 ./build_image.sh
 - **Canary & Rollback Checks:** Watch a NOC canary Raspberry Pi before broad rollout:
   - Inspect `/var/log/endpoint.log` for `"OTA A/B update applied"` and boot-confirmation success.
   - After reboot, confirm `cat /etc/rcn/version` matches `vX.Y.Z` and `curl -sS http://10.253.x.y/metrics` reports `rcn_up 1`, `rcn_coord_connected 1`, and `rcn_lease_expired 0`.
-  - If a release regresses, immediately mark the GitHub Release back to draft or publish a fixed higher semver patch tag (`vX.Y.(Z+1)`) signed with the same offline workflow so Endpoints advance forward cleanly.
+  - If a release regresses, immediately mark the GitHub Release back to draft or cut a fixed higher semver patch tag (`vX.Y.(Z+1)`) through the same tag-driven CI + offline signing workflow so Endpoints advance forward cleanly.
 
-#### 4. `key_id` Overlap Rotation Note During OTA
+#### 5. `key_id` Overlap Rotation Note During OTA
 
 During a planned authority key rollover (Section 6.3B / Section 8.4 Axis 2 / [Playbook 8](NOC_PLAYBOOKS.md#playbook-8-signing-key-rotation-key_id-overlap--safe-deposit-box-recovery-key)), the **overlap `rcn-os` release** that bakes the new `coord-v2027` public key alongside `coord-v1` **must** still be signed (`rcn-noc sign-ota`) using the **currently pinned** `coord-v1.key` so live Endpoints can verify and install it. Only after 100% of active Endpoints have upgraded to an `rcn-os` image pinning `coord-v2027` (or a dedicated `--ota-pub-file` trust bundle) may subsequent OTA releases be signed with `coord-v2027.key`. For emergency compromise recovery, sign the replacement `rcn-os` release with the pre-pinned offline safe-deposit-box recovery key (`coord-recovery-v1.key`).
 
