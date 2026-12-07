@@ -1616,3 +1616,81 @@ func TestSQLiteStoreReloadIfStaleConcurrent(t *testing.T) {
 		t.Errorf("len(RevocationCerts()) = %d, want 3", got)
 	}
 }
+
+func TestUnderlayHostValidationBothBackends(t *testing.T) {
+	t.Parallel()
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) store.Store
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) store.Store {
+				st, _, _ := newTestStore(t)
+				t.Cleanup(func() { _ = st.Close() })
+				return st
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) store.Store {
+				st, _, _, _, _ := newTestSQLiteStore(t)
+				return st
+			},
+		},
+	}
+
+	validHosts := []string{
+		"198.51.100.1",
+		"2001:db8::1",
+		"relay1.example.com",
+		"a-1.b-2.retrocomp.network",
+		"localhost",
+	}
+
+	invalidEndpoints := []*rcnpb.UnderlayEndpoint{
+		nil,
+		{Host: "", Port: 51820},
+		{Host: "198.51.100.1", Port: 0},
+		{Host: "198.51.100.1", Port: 65536},
+		{Host: "198.51.100.1\n[Peer]\nPublicKey=evil", Port: 51820},
+		{Host: "198.51.100.1\r\nPostUp=id", Port: 51820},
+		{Host: "198.51.100.1\x00", Port: 51820},
+		{Host: "[2001:db8::1]", Port: 51820},
+		{Host: "fe80::1%eth0", Port: 51820},
+		{Host: "relay 1.example.com", Port: 51820},
+		{Host: "relay\t1.example.com", Port: 51820},
+		{Host: "999.999.999.999", Port: 51820},
+		{Host: "-bad.example.com", Port: 51820},
+		{Host: "bad-.example.com", Port: 51820},
+		{Host: "bad..example.com", Port: 51820},
+		{Host: ".example.com", Port: 51820},
+		{Host: "example.com.", Port: 51820},
+		{Host: "198.51.100.1:51820", Port: 51820},
+		{Host: "host=injected", Port: 51820},
+		{Host: "host#comment", Port: 51820},
+		{Host: "exämple.com", Port: 51820},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			st := b.make(t)
+			if _, err := st.EnrollNode(1, testWGKey(77), keytable.IPv4(10, 253, 7, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+
+			for _, host := range validHosts {
+				if _, err := st.UpdateUnderlay(1, []*rcnpb.UnderlayEndpoint{{Host: host, Port: 51820}}); err != nil {
+					t.Errorf("UpdateUnderlay(valid host %q) error = %v, want nil", host, err)
+				}
+			}
+			for _, ep := range invalidEndpoints {
+				if _, err := st.UpdateUnderlay(1, []*rcnpb.UnderlayEndpoint{ep}); !errors.Is(err, store.ErrInvalidUnderlay) {
+					t.Errorf("UpdateUnderlay(invalid %+v) error = %v, want %v", ep, err, store.ErrInvalidUnderlay)
+				}
+			}
+		})
+	}
+}

@@ -110,8 +110,9 @@ func (c *Client) Forward(dstWGPub [keytable.WGKeySize]byte, opaquePayload []byte
 }
 
 // ReadPacket waits for the next valid MsgTypeForward frame addressed to this
-// client and returns the sender's WireGuard public key and opaque payload.
-// Malformed datagrams or frames not addressed to this client are ignored.
+// client from the configured relay server and returns the sender's WireGuard
+// public key and opaque payload. Datagrams from unexpected source addresses,
+// malformed datagrams, or frames not addressed to this client are ignored.
 func (c *Client) ReadPacket(ctx context.Context) (senderWGPub [keytable.WGKeySize]byte, opaquePayload []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return senderWGPub, nil, err
@@ -134,7 +135,7 @@ func (c *Client) ReadPacket(ctx context.Context) (senderWGPub [keytable.WGKeySiz
 			return senderWGPub, nil, fmt.Errorf("relay: set client read deadline: %w", err)
 		}
 
-		n, _, readErr := c.conn.ReadFrom(buf)
+		n, from, readErr := c.conn.ReadFrom(buf)
 		if readErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return senderWGPub, nil, ctxErr
@@ -146,6 +147,10 @@ func (c *Client) ReadPacket(ctx context.Context) (senderWGPub [keytable.WGKeySiz
 			return senderWGPub, nil, fmt.Errorf("relay: read forwarded frame: %w", readErr)
 		}
 
+		if !udpAddrEqual(from, c.relayAddr) {
+			continue
+		}
+
 		frame, parseErr := ParseFrame(buf[:n])
 		if parseErr != nil {
 			continue
@@ -155,6 +160,25 @@ func (c *Client) ReadPacket(ctx context.Context) (senderWGPub [keytable.WGKeySiz
 		}
 		return frame.SenderWGPub, frame.Payload, nil
 	}
+}
+
+func udpAddrEqual(src net.Addr, expected *net.UDPAddr) bool {
+	if expected == nil {
+		return false
+	}
+	srcUDP, ok := src.(*net.UDPAddr)
+	if !ok || srcUDP == nil {
+		return false
+	}
+	if srcUDP.Port != expected.Port {
+		return false
+	}
+	srcAP := srcUDP.AddrPort()
+	expAP := expected.AddrPort()
+	if !srcAP.IsValid() || !expAP.IsValid() {
+		return false
+	}
+	return srcAP.Addr().Unmap() == expAP.Addr().Unmap() && srcAP.Port() == expAP.Port()
 }
 
 // Close closes the underlying UDP socket.

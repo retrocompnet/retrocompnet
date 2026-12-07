@@ -13,7 +13,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -1086,12 +1088,56 @@ func cloneUnderlays(in []*rcnpb.UnderlayEndpoint) ([]*rcnpb.UnderlayEndpoint, er
 	}
 	out := make([]*rcnpb.UnderlayEndpoint, len(in))
 	for i, u := range in {
-		if u == nil || u.Host == "" || u.Port == 0 || u.Port > 65535 {
+		if u == nil || !isValidUnderlayHost(u.Host) || u.Port == 0 || u.Port > 65535 {
 			return nil, fmt.Errorf("%w: entry %d", ErrInvalidUnderlay, i)
 		}
 		out[i] = proto.Clone(u).(*rcnpb.UnderlayEndpoint)
 	}
 	return out, nil
+}
+
+func isValidUnderlayHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for i := range len(host) {
+		b := host[i]
+		if b <= 0x20 || b >= 0x7f || b == '[' || b == ']' {
+			return false
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	if host[0] == '.' || host[len(host)-1] == '.' {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit && c != '-' {
+				return false
+			}
+		}
+	}
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := range len(lastLabel) {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
 }
 
 func cloneSignedKeyTable(skt *rcnpb.SignedKeyTable) *rcnpb.SignedKeyTable {

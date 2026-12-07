@@ -136,7 +136,7 @@ func ValidateKeyTableDelta(delta *rcnpb.KeyTableDelta) error {
 	if delta.NewEpoch <= delta.BaseEpoch {
 		return fmt.Errorf("%w: new=%d base=%d", ErrDeltaEpochOrder, delta.NewEpoch, delta.BaseEpoch)
 	}
-	if delta.ExpiresAtUnix < delta.IssuedAtUnix {
+	if delta.ExpiresAtUnix <= delta.IssuedAtUnix {
 		return fmt.Errorf("%w: issued=%d expires=%d", ErrInvalidLease, delta.IssuedAtUnix, delta.ExpiresAtUnix)
 	}
 	if len(delta.FullTableSha384) != sha512.Size384 {

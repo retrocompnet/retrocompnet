@@ -438,8 +438,8 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 		clientCount         = 128
 		maxConcurrentFull   = 16
 		fullSyncWaitTimeout = 500 * time.Millisecond
-		clientBackoffBase   = 15 * time.Millisecond
-		clientBackoffMax    = 250 * time.Millisecond
+		clientBackoffBase   = 120 * time.Millisecond
+		clientBackoffMax    = 500 * time.Millisecond
 		bufconnBufferBytes  = 4 * 1024 * 1024
 	)
 
@@ -579,9 +579,13 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 
 	// Simulate sudden coord crash/restart:
 	// Point dialer to lis2 (which buffers dials cleanly until Serve starts),
-	// hard-stop grpcServer1 so all 128 streams break at the same instant,
-	// bump the store epoch, then start grpcServer2.
+	// record the crash instant, hard-stop grpcServer1 so all 128 streams break
+	// at the same instant, bump the store epoch, then start grpcServer2.
 	dialer.Set(lis2)
+	restartTimeMu.Lock()
+	restartTime = time.Now()
+	restartTimeMu.Unlock()
+
 	grpcServer1.Stop()
 	if err := lis1.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("lis1.Close() error: %v", err)
@@ -592,10 +596,6 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 		t.Fatalf("st.RefreshLease() error: %v", err)
 	}
 	postRestartEpoch := initialEpoch + 1
-
-	restartTimeMu.Lock()
-	restartTime = time.Now()
-	restartTimeMu.Unlock()
 
 	serveDone2 := make(chan struct{})
 	go func() {
@@ -657,11 +657,51 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 	}
 	slices.Sort(samples)
 	minDelay := samples[0]
+	p10Delay := samples[len(samples)/10]
 	medianDelay := samples[len(samples)/2]
+	p90Delay := samples[(len(samples)*9)/10]
 	maxDelay := samples[len(samples)-1]
 	spread := maxDelay - minDelay
-	if spread <= 0 {
-		t.Errorf("reconnect timestamp spread = %v (min=%v max=%v), want > 0", spread, minDelay, maxDelay)
+	interdecile := p90Delay - p10Delay
+
+	// Verify genuine full-jitter desynchronization proportional to clientBackoffBase
+	// rather than zero-jitter or constant-delay clumping.
+	if spread < clientBackoffBase/2 {
+		t.Errorf("reconnect timestamp spread = %v (min=%v max=%v), want >= %v (clientBackoffBase/2)",
+			spread, minDelay, maxDelay, clientBackoffBase/2)
+	}
+	if interdecile < clientBackoffBase/3 {
+		t.Errorf("reconnect p90-p10 spread = %v (p10=%v p90=%v), want >= %v (clientBackoffBase/3)",
+			interdecile, p10Delay, p90Delay, clientBackoffBase/3)
+	}
+	if medianDelay < clientBackoffBase/4 {
+		t.Errorf("reconnect median delay = %v, want >= %v (clientBackoffBase/4)",
+			medianDelay, clientBackoffBase/4)
+	}
+	if p90Delay < clientBackoffBase/2 {
+		t.Errorf("reconnect p90 delay = %v, want >= %v (clientBackoffBase/2)",
+			p90Delay, clientBackoffBase/2)
+	}
+
+	const (
+		numBuckets          = 6
+		minSamplesPerBucket = 4
+		minPopulatedBuckets = 4
+	)
+	bucketWidth := clientBackoffBase / numBuckets
+	bucketCounts := make(map[int]int)
+	for _, d := range samples {
+		bucketCounts[int(d/bucketWidth)]++
+	}
+	populatedBuckets := 0
+	for _, count := range bucketCounts {
+		if count >= minSamplesPerBucket {
+			populatedBuckets++
+		}
+	}
+	if populatedBuckets < minPopulatedBuckets {
+		t.Errorf("reconnect timestamps populated %d distinct %v-wide buckets (>=%d samples each), want >= %d (bucketCounts=%v)",
+			populatedBuckets, bucketWidth, minSamplesPerBucket, minPopulatedBuckets, bucketCounts)
 	}
 
 	// Cleanly shut down all 128 clients, connections, and replacement server,
@@ -699,11 +739,16 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 		t.Errorf("goroutine leak suspected: baseline=%d final=%d (delta=%d)", baselineGoroutines, finalGoroutines, finalGoroutines-baselineGoroutines)
 	}
 
-	t.Logf("128-client reconnect storm: min=%v median=%v max=%v spread=%v srv1_peak_full_sync=%d/%d srv1_stats=%+v srv2_peak_full_sync=%d srv2_peak_streams=%d srv2_stats=%+v goroutines=%d->%d",
+	t.Logf("128-client reconnect storm: min=%v p10=%v median=%v p90=%v max=%v spread=%v p90-p10=%v populated_buckets=%d/%d srv1_peak_full_sync=%d/%d srv1_stats=%+v srv2_peak_full_sync=%d srv2_peak_streams=%d srv2_stats=%+v goroutines=%d->%d",
 		minDelay.Round(time.Microsecond),
+		p10Delay.Round(time.Microsecond),
 		medianDelay.Round(time.Microsecond),
+		p90Delay.Round(time.Microsecond),
 		maxDelay.Round(time.Microsecond),
 		spread.Round(time.Microsecond),
+		interdecile.Round(time.Microsecond),
+		populatedBuckets,
+		numBuckets,
 		meter1.Peak(),
 		maxConcurrentFull,
 		stats1,

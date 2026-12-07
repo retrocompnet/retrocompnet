@@ -1047,6 +1047,60 @@ func TestReaperBoundedConcurrencyAndJitter(t *testing.T) {
 	if gotPeak < 2 || gotPeak > maxConcurrency {
 		t.Errorf("peak concurrent scrapes = %d, want in [2, %d]", gotPeak, maxConcurrency)
 	}
+
+	// Verify ScrapeJitter > 0 introduces real non-zero scrape delay and
+	// start-time variation across peers compared to a zero-jitter baseline.
+	measureSweep := func(jitter time.Duration) (elapsed, spread time.Duration) {
+		t.Helper()
+		var tsMu sync.Mutex
+		starts := make([]time.Duration, 0, peerCount)
+		sweepStart := time.Now()
+
+		mr, mrErr := reaper.New(reaper.Config{
+			Store:          st,
+			MaxConcurrency: maxConcurrency,
+			ScrapeJitter:   jitter,
+			Now:            clock.Now,
+			Scrape: func(_ context.Context, _ *rcnpb.PeerRecord) (*reaper.EndpointMetrics, error) {
+				offset := time.Since(sweepStart)
+				tsMu.Lock()
+				starts = append(starts, offset)
+				tsMu.Unlock()
+				return &reaper.EndpointMetrics{Up: true}, nil
+			},
+		})
+		if mrErr != nil {
+			t.Fatalf("reaper.New(jitter=%v) error: %v", jitter, mrErr)
+		}
+		mRes, sweepErr := mr.SweepOnce(t.Context())
+		if sweepErr != nil {
+			t.Fatalf("SweepOnce(jitter=%v) error: %v", jitter, sweepErr)
+		}
+		elapsed = time.Since(sweepStart)
+		if mRes.PeersScraped != peerCount || len(starts) != peerCount {
+			t.Fatalf("SweepOnce(jitter=%v) scraped %d (timestamps %d), want %d", jitter, mRes.PeersScraped, len(starts), peerCount)
+		}
+		slices.Sort(starts)
+		spread = starts[len(starts)-1] - starts[0]
+		return elapsed, spread
+	}
+
+	// Take the faster of two zero-jitter sweeps to filter out one-off scheduler jitter.
+	base1, _ := measureSweep(0)
+	base2, _ := measureSweep(0)
+	baselineElapsed := min(base1, base2)
+
+	const testJitter = 15 * time.Millisecond
+	jitterElapsed, jitterSpread := measureSweep(testJitter)
+	if jitterElapsed < testJitter {
+		t.Errorf("jittered sweep elapsed = %v, want >= %v (ScrapeJitter=%v)", jitterElapsed, testJitter, testJitter)
+	}
+	if jitterSpread < 10*time.Millisecond {
+		t.Errorf("jittered per-peer start spread = %v, want >= 10ms (ScrapeJitter=%v)", jitterSpread, testJitter)
+	}
+	if jitterElapsed <= baselineElapsed+10*time.Millisecond {
+		t.Errorf("jittered sweep (%v) did not exceed zero-jitter baseline (%v) by > 10ms", jitterElapsed, baselineElapsed)
+	}
 }
 
 func TestReaperMergeLivenessNoFalseNeglect(t *testing.T) {

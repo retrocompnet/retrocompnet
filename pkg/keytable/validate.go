@@ -6,6 +6,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 
 	rcnpb "retrocomp.network/librcn-api"
 )
@@ -39,7 +41,8 @@ var (
 	ErrMLKEMCommitmentMissing   = errors.New("keytable: mlkem_public_key requires a 32-byte mlkem_pubkey_sha256 commitment")
 	ErrMLKEMCommitmentMismatch  = errors.New("keytable: mlkem_public_key does not match mlkem_pubkey_sha256 commitment")
 	ErrInvalidUsername          = errors.New("keytable: username must be a 1-63 char lowercase RFC 1035 label")
-	ErrInvalidLease             = errors.New("keytable: expires_at_unix must be >= issued_at_unix")
+	ErrInvalidUnderlay          = errors.New("keytable: invalid underlay endpoint")
+	ErrInvalidLease             = errors.New("keytable: expires_at_unix must be > issued_at_unix")
 	ErrDuplicateNodeID          = errors.New("keytable: duplicate node_id in key table")
 	ErrDuplicateWGKey           = errors.New("keytable: duplicate wg_public_key in key table")
 	ErrDuplicateMLKEMKey        = errors.New("keytable: duplicate mlkem_public_key in key table")
@@ -65,6 +68,55 @@ func ValidateUsername(u string) error {
 		if !isLower && !isDigit && c != '-' {
 			return fmt.Errorf("%w: invalid character %q in %q", ErrInvalidUsername, c, u)
 		}
+	}
+	return nil
+}
+
+// ValidateUnderlayHost verifies that host is either a valid IP literal without
+// a zone ID or a strict RFC-1123 DNS hostname (1..253 ASCII bytes of
+// [a-zA-Z0-9.-], 1..63 byte labels with no leading or trailing hyphen, and a
+// non-all-numeric final label). It rejects empty strings, brackets, ports,
+// whitespace, newlines, and control characters.
+func ValidateUnderlayHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("%w: empty host", ErrInvalidUnderlay)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return fmt.Errorf("%w: IP address %q must not include zone ID", ErrInvalidUnderlay, host)
+		}
+		return nil
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("%w: hostname length %d exceeds 253", ErrInvalidUnderlay, len(host))
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("%w: invalid hostname label length %d in %q", ErrInvalidUnderlay, len(label), host)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("%w: hostname label %q must not start or end with '-'", ErrInvalidUnderlay, label)
+		}
+		for i := range len(label) {
+			c := label[i]
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit && c != '-' {
+				return fmt.Errorf("%w: invalid character %q in hostname %q", ErrInvalidUnderlay, c, host)
+			}
+		}
+	}
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := range len(lastLabel) {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return fmt.Errorf("%w: final hostname label %q must not be all-numeric", ErrInvalidUnderlay, lastLabel)
 	}
 	return nil
 }
@@ -126,6 +178,17 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 			return err
 		}
 	}
+	for i, ep := range p.UnderlayEndpoints {
+		if ep == nil {
+			return fmt.Errorf("%w: entry %d is nil", ErrInvalidUnderlay, i)
+		}
+		if err := ValidateUnderlayHost(ep.Host); err != nil {
+			return fmt.Errorf("underlay entry %d: %w", i, err)
+		}
+		if ep.Port == 0 || ep.Port > 65535 {
+			return fmt.Errorf("%w: entry %d port %d out of range [1, 65535]", ErrInvalidUnderlay, i, ep.Port)
+		}
+	}
 	return nil
 }
 
@@ -135,7 +198,7 @@ func ValidateKeyTable(kt *rcnpb.KeyTable) error {
 	if kt == nil {
 		return ErrNilKeyTable
 	}
-	if kt.ExpiresAtUnix < kt.IssuedAtUnix {
+	if kt.ExpiresAtUnix <= kt.IssuedAtUnix {
 		return fmt.Errorf("%w: issued=%d expires=%d", ErrInvalidLease, kt.IssuedAtUnix, kt.ExpiresAtUnix)
 	}
 

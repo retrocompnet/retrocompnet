@@ -3,18 +3,38 @@ package raft_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 
+	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/raft"
+	"retrocomp.network/coord/store"
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
 )
 
 const (
@@ -1001,5 +1021,970 @@ func TestNetworkPartitionAndDropRate(t *testing.T) {
 	net.Unregister(2)
 	if err := net.Send(context.Background(), heartbeat); !errors.Is(err, raft.ErrPeerUnreachable) {
 		t.Errorf("Send(unregistered) err = %v, want ErrPeerUnreachable", err)
+	}
+}
+
+type failingAppliedStorage struct {
+	raft.AppliedIndexStorage
+	failOnIndex uint64
+	err         error
+}
+
+func (f *failingAppliedStorage) SaveLastApplied(index uint64) error {
+	if index >= f.failOnIndex {
+		return f.err
+	}
+	return f.AppliedIndexStorage.SaveLastApplied(index)
+}
+
+func TestRaftStoreCrashRecoveryNoDoubleApply(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coord.db")
+	walPath := filepath.Join(dir, "raft.db")
+
+	signer, err := keytable.GenerateSignerV1("crash-recovery-test")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1(): %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier(): %v", err)
+	}
+
+	baseNow := time.Unix(1_750_000_000, 0).UTC()
+	applyClock := raft.NewApplyClock(func() time.Time { return baseNow })
+
+	wal1, err := raft.NewSQLiteWAL(walPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL(1): %v", err)
+	}
+	sqlStore1, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, applyClock.Now)
+	if err != nil {
+		_ = wal1.Close()
+		t.Fatalf("NewSQLiteStore(1): %v", err)
+	}
+	net1 := raft.NewNetwork()
+	rs1, err := raft.NewRaftStore(raft.RaftStoreConfig{
+		NodeConfig: raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net1,
+			Storage:      wal1,
+			TickInterval: testTickInterval,
+		},
+		Backing:    sqlStore1,
+		ApplyClock: applyClock,
+	})
+	if err != nil {
+		_ = sqlStore1.Close()
+		_ = wal1.Close()
+		t.Fatalf("NewRaftStore(1): %v", err)
+	}
+	net1.Register(rs1.Node())
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- rs1.Run(ctx1) }()
+
+	deadline := time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) && rs1.Node().Status().Role != raft.RoleLeader {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rs1.Node().Status().Role != raft.RoleLeader {
+		cancel1()
+		<-done1
+		t.Fatal("initial single-node RaftStore did not become leader")
+	}
+
+	var key1 [32]byte
+	key1[0] = 0x41
+	if _, err := rs1.EnrollNode(1, key1, keytable.IPv4(10, 253, 1, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1): %v", err)
+	}
+	alloc1, _, err := rs1.AllocateNextClientIP(1, 16)
+	if err != nil {
+		t.Fatalf("AllocateNextClientIP(1): %v", err)
+	}
+	if alloc1.Address != keytable.IPv4(10, 128, 0, 1) {
+		t.Fatalf("first alloc = %s, want 10.128.0.1", keytable.FormatIPv4(alloc1.Address))
+	}
+	committedIdx := rs1.Node().Status().CommitIndex
+
+	cancel1()
+	<-done1
+	if err := rs1.Close(); err != nil {
+		t.Fatalf("rs1.Close(): %v", err)
+	}
+
+	// Simulate a crash between SQLiteStore commit (coord.db) and
+	// SQLiteWAL.SaveLastApplied (raft.db) by rewinding raft.db last_applied to 0.
+	if err := wal1.SaveLastApplied(0); err != nil {
+		t.Fatalf("wal1.SaveLastApplied(0): %v", err)
+	}
+	if err := wal1.Close(); err != nil {
+		t.Fatalf("wal1.Close(): %v", err)
+	}
+
+	// Restart from the same coord.db and rewound raft.db.
+	wal2, err := raft.NewSQLiteWAL(walPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL(2): %v", err)
+	}
+	t.Cleanup(func() { _ = wal2.Close() })
+	sqlStore2, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, applyClock.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(2): %v", err)
+	}
+	net2 := raft.NewNetwork()
+	rs2, err := raft.NewRaftStore(raft.RaftStoreConfig{
+		NodeConfig: raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net2,
+			Storage:      wal2,
+			TickInterval: testTickInterval,
+		},
+		Backing:    sqlStore2,
+		ApplyClock: applyClock,
+	})
+	if err != nil {
+		_ = sqlStore2.Close()
+		t.Fatalf("NewRaftStore(2): %v", err)
+	}
+	t.Cleanup(func() { _ = rs2.Close() })
+	net2.Register(rs2.Node())
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- rs2.Run(ctx2) }()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	deadline = time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) {
+		st := rs2.Node().Status()
+		if st.Role == raft.RoleLeader && st.LastApplied >= committedIdx {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := rs2.Node().Status(); st.Role != raft.RoleLeader || st.LastApplied < committedIdx {
+		t.Fatalf("restarted RaftStore status = %+v, want leader with LastApplied >= %d", st, committedIdx)
+	}
+
+	// Must NOT have double-applied AllocateNextClientIP or double-bumped epoch.
+	allocs, err := rs2.ListAllocations(1)
+	if err != nil {
+		t.Fatalf("ListAllocations(1): %v", err)
+	}
+	if len(allocs) != 1 || allocs[0].Address != keytable.IPv4(10, 128, 0, 1) {
+		t.Fatalf("allocations after crash replay = %+v, want single allocation [10.128.0.1]", allocs)
+	}
+	kt, err := verifier.VerifySignedKeyTable(rs2.Latest(), baseNow, 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(after restart): %v", err)
+	}
+	if kt.Epoch != 2 {
+		t.Fatalf("epoch after crash replay = %d, want 2 (no double-bump)", kt.Epoch)
+	}
+
+	// Next allocation after restart advances cleanly to 10.128.0.2 and epoch 3.
+	alloc2, _, err := rs2.AllocateNextClientIP(1, 16)
+	if err != nil {
+		t.Fatalf("post-restart AllocateNextClientIP(1): %v", err)
+	}
+	if alloc2.Address != keytable.IPv4(10, 128, 0, 2) {
+		t.Fatalf("post-restart alloc = %s, want 10.128.0.2", keytable.FormatIPv4(alloc2.Address))
+	}
+	kt3, err := verifier.VerifySignedKeyTable(rs2.Latest(), baseNow, 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 3): %v", err)
+	}
+	if kt3.Epoch != 3 {
+		t.Fatalf("epoch after post-restart alloc = %d, want 3", kt3.Epoch)
+	}
+
+	// Also confirm SaveLastApplied failure halts RaftStore without advancing Node.LastApplied.
+	failDir := t.TempDir()
+	failWAL, err := raft.NewSQLiteWAL(filepath.Join(failDir, "fail-wal.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL(fail): %v", err)
+	}
+	t.Cleanup(func() { _ = failWAL.Close() })
+	failSQL, err := store.NewSQLiteStore(filepath.Join(failDir, "fail-coord.db"), signer, 24*time.Hour, applyClock.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(fail): %v", err)
+	}
+	t.Cleanup(func() { _ = failSQL.Close() })
+
+	saveErr := errors.New("injected WAL last_applied write failure")
+	failNet := raft.NewNetwork()
+	failRS, err := raft.NewRaftStore(raft.RaftStoreConfig{
+		NodeConfig: raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    failNet,
+			Storage:      failWAL,
+			TickInterval: testTickInterval,
+		},
+		Backing:        failSQL,
+		AppliedStorage: &failingAppliedStorage{AppliedIndexStorage: failWAL, failOnIndex: 1, err: saveErr},
+		ApplyClock:     applyClock,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftStore(fail): %v", err)
+	}
+	failNet.Register(failRS.Node())
+
+	fCtx, fCancel := context.WithCancel(context.Background())
+	defer fCancel()
+	fDone := make(chan error, 1)
+	go func() { fDone <- failRS.Run(fCtx) }()
+
+	deadline = time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) {
+		st := failRS.Node().Status()
+		if st.Role == raft.RoleLeader && st.LastApplied >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	beforeApplied := failRS.Node().Status().LastApplied
+	if beforeApplied < 1 {
+		t.Fatalf("failRS did not apply initial leader no-op entry, status = %+v", failRS.Node().Status())
+	}
+	if _, err := failRS.RefreshLease(); !errors.Is(err, saveErr) {
+		t.Fatalf("RefreshLease() with failing SaveLastApplied err = %v, want %v", err, saveErr)
+	}
+	select {
+	case runErr := <-fDone:
+		if !errors.Is(runErr, saveErr) {
+			t.Fatalf("failRS.Run() err = %v, want %v", runErr, saveErr)
+		}
+	case <-time.After(testWaitTimeout):
+		t.Fatal("failRS.Run() did not halt after SaveLastApplied failure")
+	}
+	if st := failRS.Node().Status(); st.LastApplied != beforeApplied || st.LastApplied >= st.CommitIndex {
+		t.Errorf("failRS status after SaveLastApplied error = %+v, want LastApplied=%d < CommitIndex", st, beforeApplied)
+	}
+}
+
+func TestHandleReadyFatalApplyErrorHaltsWithoutAdvancing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("follower_halts_without_advancing", func(t *testing.T) {
+		t.Parallel()
+
+		peers := []raft.NodeID{1, 2, 3}
+		net := raft.NewNetwork()
+		fatalErr := errors.New("fatal follower state machine persistence error")
+
+		var failNode atomic.Uint64
+		nodes := make(map[raft.NodeID]*raft.Node, len(peers))
+		cancels := make(map[raft.NodeID]context.CancelFunc, len(peers))
+		dones := make(map[raft.NodeID]chan error, len(peers))
+
+		for _, id := range peers {
+			nodeID := id
+			n, err := raft.New(raft.Config{
+				ID:           nodeID,
+				Peers:        peers,
+				Transport:    net,
+				TickInterval: testTickInterval,
+				RPCTimeout:   testRPCTimeout,
+				Apply: func(e raft.LogEntry) error {
+					if failNode.Load() == uint64(nodeID) && string(e.Command) == "poison" {
+						return fatalErr
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("raft.New(%d): %v", nodeID, err)
+			}
+			net.Register(n)
+			nodes[nodeID] = n
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			cancels[nodeID] = cancel
+			dones[nodeID] = done
+			go func() { done <- n.Run(ctx) }()
+		}
+		t.Cleanup(func() {
+			for _, id := range peers {
+				cancels[id]()
+				<-dones[id]
+			}
+		})
+
+		// Elect leader and commit a baseline entry across all 3 nodes.
+		var leaderID raft.NodeID
+		deadline := time.Now().Add(testWaitTimeout)
+		for time.Now().Before(deadline) && leaderID == 0 {
+			for _, id := range peers {
+				if nodes[id].Status().Role == raft.RoleLeader {
+					leaderID = id
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if leaderID == 0 {
+			t.Fatal("no leader elected")
+		}
+
+		ctx1, cancel1 := context.WithTimeout(context.Background(), testWaitTimeout)
+		baseEntry, err := nodes[leaderID].Propose(ctx1, []byte("ok-1"))
+		cancel1()
+		if err != nil {
+			t.Fatalf("Propose(ok-1): %v", err)
+		}
+
+		var followerID raft.NodeID
+		for _, id := range peers {
+			if id != leaderID {
+				followerID = id
+				break
+			}
+		}
+
+		deadline = time.Now().Add(testWaitTimeout)
+		for time.Now().Before(deadline) && nodes[followerID].Status().LastApplied < baseEntry.Index {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := nodes[followerID].Status().LastApplied; got != baseEntry.Index {
+			t.Fatalf("follower %d LastApplied = %d, want %d", followerID, got, baseEntry.Index)
+		}
+
+		// Arm fatal Apply error on the follower and commit "poison" on the leader.
+		failNode.Store(uint64(followerID))
+		ctx2, cancel2 := context.WithTimeout(context.Background(), testWaitTimeout)
+		poisonEntry, err := nodes[leaderID].Propose(ctx2, []byte("poison"))
+		cancel2()
+		if err != nil {
+			t.Fatalf("Propose(poison): %v", err)
+		}
+		if poisonEntry.Index <= baseEntry.Index {
+			t.Fatalf("poisonEntry.Index = %d, want > %d", poisonEntry.Index, baseEntry.Index)
+		}
+
+		// Follower's Run loop MUST halt with fatalErr and NOT advance LastApplied.
+		select {
+		case runErr := <-dones[followerID]:
+			if !errors.Is(runErr, fatalErr) {
+				t.Fatalf("follower %d Run() err = %v, want %v", followerID, runErr, fatalErr)
+			}
+			// Replace done channel with already-closed channel so Cleanup doesn't block.
+			closed := make(chan error, 1)
+			closed <- runErr
+			dones[followerID] = closed
+		case <-time.After(testWaitTimeout):
+			t.Fatalf("follower %d Run() did not halt on fatal Apply error", followerID)
+		}
+
+		if got := nodes[followerID].Status().LastApplied; got != baseEntry.Index {
+			t.Errorf("follower %d LastApplied = %d after fatal Apply error at index %d, want unchanged %d",
+				followerID, got, poisonEntry.Index, baseEntry.Index)
+		}
+	})
+
+	t.Run("leader_halts_without_advancing", func(t *testing.T) {
+		t.Parallel()
+
+		fatalErr := errors.New("fatal leader apply error")
+		net := raft.NewNetwork()
+		node, err := raft.New(raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net,
+			TickInterval: testTickInterval,
+			Apply: func(e raft.LogEntry) error {
+				if string(e.Command) == "fatal" {
+					return fatalErr
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("raft.New(): %v", err)
+		}
+		net.Register(node)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- node.Run(ctx) }()
+
+		deadline := time.Now().Add(testWaitTimeout)
+		for time.Now().Before(deadline) && node.Status().Role != raft.RoleLeader {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if node.Status().Role != raft.RoleLeader {
+			t.Fatal("single node did not become leader")
+		}
+
+		okEntry, err := node.Propose(context.Background(), []byte("ok"))
+		if err != nil {
+			t.Fatalf("Propose(ok): %v", err)
+		}
+		if _, err := node.Propose(context.Background(), []byte("fatal")); !errors.Is(err, fatalErr) {
+			t.Fatalf("Propose(fatal) err = %v, want %v", err, fatalErr)
+		}
+
+		select {
+		case runErr := <-done:
+			if !errors.Is(runErr, fatalErr) {
+				t.Fatalf("leader Run() err = %v, want %v", runErr, fatalErr)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("leader Run() did not halt on fatal Apply error")
+		}
+
+		if got := node.Status().LastApplied; got != okEntry.Index {
+			t.Errorf("leader LastApplied = %d after fatal Apply error, want unchanged %d", got, okEntry.Index)
+		}
+	})
+}
+
+func makeLegacyV1Frame(originID raft.NodeID, proposalID uint64, cmd []byte) []byte {
+	buf := make([]byte, 19+len(cmd))
+	buf[0] = 0x52 // 'R'
+	buf[1] = 0x43 // 'C'
+	buf[2] = 0x01 // v1
+	binary.BigEndian.PutUint64(buf[3:11], uint64(originID))
+	binary.BigEndian.PutUint64(buf[11:19], proposalID)
+	copy(buf[19:], cmd)
+	return buf
+}
+
+type gatingStore struct {
+	store.Store
+	gateEntered chan struct{}
+	releaseGate chan struct{}
+	gateOnce    sync.Once
+}
+
+func (g *gatingStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
+	g.gateOnce.Do(func() {
+		close(g.gateEntered)
+		<-g.releaseGate
+	})
+	return g.Store.RefreshLease()
+}
+
+func TestPostRestartWaiterDoesNotCollideWithPreCrashWALSeq1(t *testing.T) {
+	t.Parallel()
+
+	t.Run("raft_node_proposal_id_1", func(t *testing.T) {
+		t.Parallel()
+
+		walPath := filepath.Join(t.TempDir(), "node-wal.db")
+		wal, err := raft.NewSQLiteWAL(walPath)
+		if err != nil {
+			t.Fatalf("NewSQLiteWAL(): %v", err)
+		}
+		t.Cleanup(func() { _ = wal.Close() })
+
+		// Pre-populate WAL with term-1 entries (Commit=0 so they commit right after
+		// leader election in term 2): index 1 is a gate, index 2 is a pre-crash
+		// proposal from originID=1 with legacy proposalID=1.
+		hs := &raftpb.HardState{
+			Term:   new(uint64(1)),
+			Vote:   new(uint64(1)),
+			Commit: new(uint64(0)),
+		}
+		entries := []*raftpb.Entry{
+			{Term: new(uint64(1)), Index: new(uint64(1)), Type: raftpb.EntryNormal.Enum(), Data: []byte("gate")},
+			{Term: new(uint64(1)), Index: new(uint64(2)), Type: raftpb.EntryNormal.Enum(), Data: makeLegacyV1Frame(1, 1, []byte("pre-crash-seq-1"))},
+		}
+		if err := wal.Save(hs, entries, nil); err != nil {
+			t.Fatalf("wal.Save(): %v", err)
+		}
+
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+		var gateOnce sync.Once
+
+		net := raft.NewNetwork()
+		node, err := raft.New(raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net,
+			Storage:      wal,
+			TickInterval: testTickInterval,
+			Apply: func(e raft.LogEntry) error {
+				if string(e.Command) == "gate" {
+					gateOnce.Do(func() {
+						close(gateEntered)
+						<-releaseGate
+					})
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("raft.New(): %v", err)
+		}
+		net.Register(node)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- node.Run(ctx) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		select {
+		case <-gateEntered:
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for gate entry apply")
+		}
+
+		// Submit post-restart proposal #1 while pre-crash proposal #1 (index 2)
+		// is queued next in the same Ready batch.
+		type res struct {
+			entry raft.LogEntry
+			err   error
+		}
+		propCh := make(chan res, 1)
+		go func() {
+			e, pErr := node.Propose(context.Background(), []byte("post-restart-seq-1"))
+			propCh <- res{entry: e, err: pErr}
+		}()
+
+		// Give Propose a brief window to register waiters[1] before releasing the gate.
+		time.Sleep(25 * time.Millisecond)
+		close(releaseGate)
+
+		select {
+		case r := <-propCh:
+			if r.err != nil {
+				t.Fatalf("post-restart Propose() err = %v", r.err)
+			}
+			if string(r.entry.Command) != "post-restart-seq-1" {
+				t.Fatalf("post-restart Propose() resolved by %q (index %d), want %q",
+					r.entry.Command, r.entry.Index, "post-restart-seq-1")
+			}
+			if r.entry.Index <= 2 {
+				t.Fatalf("post-restart Propose() index = %d, want > 2", r.entry.Index)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for post-restart Propose()")
+		}
+	})
+
+	t.Run("raft_store_command_seq_1", func(t *testing.T) {
+		t.Parallel()
+
+		walPath := filepath.Join(t.TempDir(), "store-wal.db")
+		wal, err := raft.NewSQLiteWAL(walPath)
+		if err != nil {
+			t.Fatalf("NewSQLiteWAL(): %v", err)
+		}
+		t.Cleanup(func() { _ = wal.Close() })
+
+		signer, err := keytable.GenerateSignerV1("seq-collision-test")
+		if err != nil {
+			t.Fatalf("GenerateSignerV1(): %v", err)
+		}
+		memStore, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewMemoryStore(): %v", err)
+		}
+		t.Cleanup(func() { _ = memStore.Close() })
+
+		var key101, key202 [32]byte
+		key101[0] = 0x11
+		key202[0] = 0x22
+
+		gateCmd, err := json.Marshal(map[string]any{
+			"kind":            "refresh_lease",
+			"origin_node_id":  1,
+			"command_seq":     99,
+			"applied_at_unix": time.Now().Unix(),
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(gate): %v", err)
+		}
+		preCrashCmd, err := json.Marshal(map[string]any{
+			"kind":            "enroll_node",
+			"origin_node_id":  1,
+			"command_seq":     1,
+			"applied_at_unix": time.Now().Unix(),
+			"node_id":         101,
+			"wg_pub_key":      key101[:],
+			"mgmt_ip":         keytable.IPv4(10, 253, 8, 1),
+			"relay_region":    "us-east",
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(preCrash): %v", err)
+		}
+
+		hs := &raftpb.HardState{
+			Term:   new(uint64(1)),
+			Vote:   new(uint64(1)),
+			Commit: new(uint64(0)),
+		}
+		entries := []*raftpb.Entry{
+			{Term: new(uint64(1)), Index: new(uint64(1)), Type: raftpb.EntryNormal.Enum(), Data: gateCmd},
+			{Term: new(uint64(1)), Index: new(uint64(2)), Type: raftpb.EntryNormal.Enum(), Data: makeLegacyV1Frame(1, 1, preCrashCmd)},
+		}
+		if err := wal.Save(hs, entries, nil); err != nil {
+			t.Fatalf("wal.Save(): %v", err)
+		}
+
+		gs := &gatingStore{
+			Store:       memStore,
+			gateEntered: make(chan struct{}),
+			releaseGate: make(chan struct{}),
+		}
+		net := raft.NewNetwork()
+		rs, err := raft.NewRaftStore(raft.RaftStoreConfig{
+			NodeConfig: raft.Config{
+				ID:           1,
+				Peers:        []raft.NodeID{1},
+				Transport:    net,
+				Storage:      wal,
+				TickInterval: testTickInterval,
+			},
+			Backing:        gs,
+			ProposeTimeout: testWaitTimeout,
+		})
+		if err != nil {
+			t.Fatalf("NewRaftStore(): %v", err)
+		}
+		net.Register(rs.Node())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rs.Run(ctx) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		select {
+		case <-gs.gateEntered:
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for gate RefreshLease apply")
+		}
+
+		type enrollRes struct {
+			skt *rcnpb.SignedKeyTable
+			err error
+		}
+		resCh := make(chan enrollRes, 1)
+		go func() {
+			skt, eErr := rs.EnrollNode(202, key202, keytable.IPv4(10, 253, 8, 2), nil, "us-west")
+			resCh <- enrollRes{skt: skt, err: eErr}
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		close(gs.releaseGate)
+
+		select {
+		case r := <-resCh:
+			if r.err != nil {
+				t.Fatalf("post-restart EnrollNode(202) err = %v", r.err)
+			}
+			kt := &rcnpb.KeyTable{}
+			if err := proto.Unmarshal(r.skt.CanonicalPayload, kt); err != nil {
+				t.Fatalf("proto.Unmarshal(KeyTable): %v", err)
+			}
+			found202 := false
+			for _, p := range kt.Peers {
+				if p.NodeId == 202 {
+					found202 = true
+					break
+				}
+			}
+			if !found202 {
+				t.Fatalf("post-restart EnrollNode(202) resolved prematurely by pre-crash seq=1 entry; returned peers = %+v", kt.Peers)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for post-restart EnrollNode(202)")
+		}
+	})
+}
+
+func issueTestClientCertWithURIs(t *testing.T, ca *auth.CA, cn string, uris []*url.URL) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(): %v", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		URIs:                  uris,
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate(): %v", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate(): %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}, leaf
+}
+
+func TestHTTPTransportPeerCertVerification(t *testing.T) {
+	t.Parallel()
+
+	ca, err := auth.GenerateCA("raft-mtls-peer-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("auth.GenerateCA(): %v", err)
+	}
+	srvCertPEM, srvKeyPEM, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(): %v", err)
+	}
+	srvCert, err := tls.X509KeyPair(srvCertPEM, srvKeyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair(server): %v", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(ca.CertPEM) {
+		t.Fatal("AppendCertsFromPEM returned false")
+	}
+
+	coord2Cert, coord2Leaf := issueTestClientCertWithURIs(t, ca, "coord-2", []*url.URL{
+		{Scheme: "spiffe", Host: "retrocomp.network", Path: "/coord/2"},
+	})
+	coord3Cert, _ := issueTestClientCertWithURIs(t, ca, "coord-3", []*url.URL{
+		{Scheme: "spiffe", Host: "retrocomp.network", Path: "/coord/3"},
+	})
+	node2CertPEM, node2KeyPEM, err := ca.IssueNodeCert(2, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(2): %v", err)
+	}
+	node2Cert, err := tls.X509KeyPair(node2CertPEM, node2KeyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair(node2): %v", err)
+	}
+
+	// Start a real running Raft node 1 to accept valid Step messages.
+	memNet := raft.NewNetwork()
+	node1, err := raft.New(raft.Config{
+		ID:           1,
+		Peers:        []raft.NodeID{1, 2, 3},
+		Transport:    memNet,
+		TickInterval: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("raft.New(1): %v", err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- node1.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancelRun()
+		<-runDone
+	})
+
+	// Wait until node1 accepts Step calls.
+	pingMsg := &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(2)),
+		To:   new(uint64(1)),
+		Term: new(uint64(1)),
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := node1.Step(context.Background(), pingMsg); !errors.Is(err, raft.ErrNodeStopped) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tr, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		RequirePeerCert: true,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(): %v", err)
+	}
+	defer tr.Close()
+
+	ts := httptest.NewUnstartedServer(tr.Handler(node1))
+	ts.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	msgFrom2, err := proto.Marshal(pingMsg)
+	if err != nil {
+		t.Fatalf("proto.Marshal(): %v", err)
+	}
+
+	postWithCert := func(cert tls.Certificate) int {
+		t.Helper()
+		client := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion:   tls.VersionTLS13,
+					RootCAs:      caPool,
+					Certificates: []tls.Certificate{cert},
+				},
+			},
+			Timeout: 2 * time.Second,
+		}
+		defer client.CloseIdleConnections()
+		resp, err := client.Post(ts.URL+raft.StepPath, "application/x-protobuf", bytes.NewReader(msgFrom2))
+		if err != nil {
+			t.Fatalf("POST %s: %v", raft.StepPath, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode
+	}
+
+	// 1. Matching coordinator certificate spiffe://retrocomp.network/coord/2 -> 204.
+	if code := postWithCert(coord2Cert); code != http.StatusNoContent {
+		t.Errorf("valid coord-2 cert status = %d, want %d", code, http.StatusNoContent)
+	}
+
+	// 2. Endpoint certificate spiffe://retrocomp.network/node/2 -> 403 Forbidden.
+	if code := postWithCert(node2Cert); code != http.StatusForbidden {
+		t.Errorf("endpoint node-2 cert status = %d, want %d", code, http.StatusForbidden)
+	}
+
+	// 3. Mismatched coordinator cert spiffe://retrocomp.network/coord/3 claiming From=2 -> 403 Forbidden.
+	if code := postWithCert(coord3Cert); code != http.StatusForbidden {
+		t.Errorf("mismatched coord-3 cert for From=2 status = %d, want %d", code, http.StatusForbidden)
+	}
+
+	// 4. Missing client certificate over TLS when RequirePeerCert=true -> 403 Forbidden.
+	reqNoCert := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqNoCert.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
+	recNoCert := httptest.NewRecorder()
+	tr.Handler(node1).ServeHTTP(recNoCert, reqNoCert)
+	if recNoCert.Code != http.StatusForbidden {
+		t.Errorf("missing peer cert status = %d, want %d", recNoCert.Code, http.StatusForbidden)
+	}
+
+	// 4b. Unverified PeerCertificates-only TLS state (empty VerifiedChains) -> 403 Forbidden.
+	reqUnverified := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqUnverified.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{coord2Leaf},
+	}
+	recUnverified := httptest.NewRecorder()
+	tr.Handler(node1).ServeHTTP(recUnverified, reqUnverified)
+	if recUnverified.Code != http.StatusForbidden {
+		t.Errorf("unverified PeerCertificates-only status = %d, want %d", recUnverified.Code, http.StatusForbidden)
+	}
+
+	// 4c. Empty chain entry in VerifiedChains -> 403 Forbidden.
+	reqEmptyChain := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqEmptyChain.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{coord2Leaf},
+		VerifiedChains:    [][]*x509.Certificate{{}},
+	}
+	recEmptyChain := httptest.NewRecorder()
+	tr.Handler(node1).ServeHTTP(recEmptyChain, reqEmptyChain)
+	if recEmptyChain.Code != http.StatusForbidden {
+		t.Errorf("empty VerifiedChains[0] status = %d, want %d", recEmptyChain.Code, http.StatusForbidden)
+	}
+
+	// 4d. Even when RequirePeerCert=false, unverified PeerCertificates-only TLS state -> 403 Forbidden.
+	optTR, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(optional): %v", err)
+	}
+	defer optTR.Close()
+	reqOptUnverified := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqOptUnverified.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{coord2Leaf},
+	}
+	recOptUnverified := httptest.NewRecorder()
+	optTR.Handler(node1).ServeHTTP(recOptUnverified, reqOptUnverified)
+	if recOptUnverified.Code != http.StatusForbidden {
+		t.Errorf("optional transport unverified PeerCertificates-only status = %d, want %d", recOptUnverified.Code, http.StatusForbidden)
+	}
+
+	// 5. Custom PeerCertVerifier callback overrides default verification.
+	customCert, customLeaf := issueTestClientCertWithURIs(t, ca, "custom-peer", []*url.URL{
+		{Scheme: "spiffe", Host: "custom.example", Path: "/raft/2"},
+	})
+	_ = customCert
+	var allowCustom atomic.Bool
+	allowCustom.Store(true)
+	customTR, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerCertVerifier: func(cert *x509.Certificate, from raft.NodeID) error {
+			if !allowCustom.Load() {
+				return errors.New("custom verifier denied")
+			}
+			if cert.Subject.CommonName != "custom-peer" || from != 2 {
+				return errors.New("unexpected cert or sender")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(custom): %v", err)
+	}
+	defer customTR.Close()
+
+	reqCustomUnverified := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqCustomUnverified.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{customLeaf},
+	}
+	recCustomUnverified := httptest.NewRecorder()
+	customTR.Handler(node1).ServeHTTP(recCustomUnverified, reqCustomUnverified)
+	if recCustomUnverified.Code != http.StatusForbidden {
+		t.Errorf("custom verifier unverified PeerCertificates-only status = %d, want %d", recCustomUnverified.Code, http.StatusForbidden)
+	}
+
+	reqCustom := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqCustom.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{customLeaf},
+		VerifiedChains:    [][]*x509.Certificate{{customLeaf, ca.Cert}},
+	}
+	recAllow := httptest.NewRecorder()
+	customTR.Handler(node1).ServeHTTP(recAllow, reqCustom)
+	if recAllow.Code != http.StatusNoContent {
+		t.Errorf("custom verifier allow status = %d, want %d", recAllow.Code, http.StatusNoContent)
+	}
+
+	allowCustom.Store(false)
+	reqCustomDeny := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqCustomDeny.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{customLeaf},
+		VerifiedChains:    [][]*x509.Certificate{{customLeaf, ca.Cert}},
+	}
+	recDeny := httptest.NewRecorder()
+	customTR.Handler(node1).ServeHTTP(recDeny, reqCustomDeny)
+	if recDeny.Code != http.StatusForbidden {
+		t.Errorf("custom verifier deny status = %d, want %d", recDeny.Code, http.StatusForbidden)
 	}
 }

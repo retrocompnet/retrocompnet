@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS revocation_certs (
 	ecdsa_sig BLOB NOT NULL,
 	mldsa_sig BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS raft_meta (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	last_applied INTEGER NOT NULL
+);
 `
 
 type underlayJSON struct {
@@ -92,6 +96,9 @@ type SQLiteStore struct {
 	latestKT         *rcnpb.KeyTable
 	deltas           *deltaRing
 	compactBroadcast bool
+	raftLastApplied  uint64
+	pendingRaftIndex uint64
+	pendingRaftSaved bool
 	subs             map[uint64]chan *rcnpb.SignedKeyTable
 	nextSubID        uint64
 }
@@ -232,6 +239,19 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	if err := s.loadRevocationCertsTx(tx); err != nil {
 		return err
 	}
+	var raftApplied uint64
+	var raftAppliedInt int64
+	raftErr := tx.QueryRow("SELECT last_applied FROM raft_meta WHERE id = 1").Scan(&raftAppliedInt)
+	if raftErr != nil && !errors.Is(raftErr, sql.ErrNoRows) {
+		return fmt.Errorf("load raft_meta row: %w", raftErr)
+	}
+	if raftErr == nil {
+		if raftAppliedInt < 0 {
+			return fmt.Errorf("corrupt negative raft_meta last_applied %d", raftAppliedInt)
+		}
+		raftApplied = uint64(raftAppliedInt)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema init tx: %w", err)
 	}
@@ -239,6 +259,7 @@ func (s *SQLiteStore) initSchemaAndLoadMeta() error {
 	s.epoch = persistedEpoch
 	s.latest = signed
 	s.latestKT = kt
+	s.raftLastApplied = raftApplied
 	return nil
 }
 
@@ -777,10 +798,14 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 		); err != nil {
 			return false, 0, nil, fmt.Errorf("update allocation ttl: %w", err)
 		}
+		if err := s.recordPendingRaftIndexTx(tx); err != nil {
+			return false, 0, nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return false, 0, nil, fmt.Errorf("commit ttl update tx: %w", err)
 		}
 		committed = true
+		s.markPendingRaftIndexCommittedLocked()
 		return false, nextIdx, nil, nil
 	}
 
@@ -1125,6 +1150,7 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, fmt.Errorf("commit revoke tx: %w", err)
 	}
 	committed = true
+	s.markPendingRaftIndexCommittedLocked()
 	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
 		return nil, err
 	}
@@ -1205,6 +1231,7 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, fmt.Errorf("commit rotate-key tx: %w", err)
 	}
 	committed = true
+	s.markPendingRaftIndexCommittedLocked()
 	if _, err := s.revocations.AddVerified(s.verifier, revCert); err != nil {
 		return nil, err
 	}
@@ -1459,6 +1486,90 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
+// RaftLastApplied returns the highest Raft log index durably committed inside
+// coord.db's raft_meta table (0 if none has been recorded yet).
+func (s *SQLiteStore) RaftLastApplied() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var idx int64
+	err := s.db.QueryRow("SELECT last_applied FROM raft_meta WHERE id = 1").Scan(&idx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("load raft_meta last_applied: %w", err)
+	}
+	if idx < 0 {
+		return 0, fmt.Errorf("corrupt negative raft_meta last_applied %d", idx)
+	}
+	return uint64(idx), nil
+}
+
+// SetPendingRaftIndex arms the next committed SQLiteStore transaction to
+// atomically persist index in raft_meta.last_applied inside the same SQLite
+// transaction as the state mutation.
+func (s *SQLiteStore) SetPendingRaftIndex(index uint64) {
+	s.mu.Lock()
+	s.pendingRaftIndex = index
+	s.pendingRaftSaved = false
+	s.mu.Unlock()
+}
+
+// ClearPendingRaftIndex disarms pending Raft index tracking and reports
+// whether the armed index was atomically persisted by a committed transaction.
+func (s *SQLiteStore) ClearPendingRaftIndex() bool {
+	s.mu.Lock()
+	saved := s.pendingRaftSaved
+	s.pendingRaftIndex = 0
+	s.pendingRaftSaved = false
+	s.mu.Unlock()
+	return saved
+}
+
+// SaveRaftLastApplied durably records index in raft_meta.last_applied for
+// committed Raft entries that did not commit a store mutation transaction
+// (for example, domain-level rejected commands or no-ops).
+func (s *SQLiteStore) SaveRaftLastApplied(index uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.Exec(
+		`INSERT INTO raft_meta (id, last_applied) VALUES (1, ?)
+		 ON CONFLICT(id) DO UPDATE SET last_applied = MAX(last_applied, excluded.last_applied)`,
+		int64(index),
+	); err != nil {
+		return fmt.Errorf("save raft_meta last_applied %d: %w", index, err)
+	}
+	if index > s.raftLastApplied {
+		s.raftLastApplied = index
+	}
+	return nil
+}
+
+func (s *SQLiteStore) recordPendingRaftIndexTx(tx *sql.Tx) error {
+	if s.pendingRaftIndex == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO raft_meta (id, last_applied) VALUES (1, ?)
+		 ON CONFLICT(id) DO UPDATE SET last_applied = MAX(last_applied, excluded.last_applied)`,
+		int64(s.pendingRaftIndex),
+	); err != nil {
+		return fmt.Errorf("persist raft_meta last_applied %d: %w", s.pendingRaftIndex, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) markPendingRaftIndexCommittedLocked() {
+	if s.pendingRaftIndex > 0 {
+		if s.pendingRaftIndex > s.raftLastApplied {
+			s.raftLastApplied = s.pendingRaftIndex
+		}
+		s.pendingRaftSaved = true
+	}
+}
+
 // currentEpochAndSyncTx returns max(s.epoch, meta.epoch) inside tx and loads
 // any externally committed revocation certificates when another process (such
 // as rcn-noc) has advanced SQLite since this store last synchronized.
@@ -1522,6 +1633,9 @@ func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.
 	if _, err := tx.Exec("UPDATE meta SET epoch = ?, latest_signed_pb = ? WHERE id = 1", int64(newEpoch), pbBytes); err != nil {
 		return signedCandidate{}, fmt.Errorf("update meta: %w", err)
 	}
+	if err := s.recordPendingRaftIndexTx(tx); err != nil {
+		return signedCandidate{}, err
+	}
 	return signedCandidate{
 		epoch:       newEpoch,
 		ts:          ts,
@@ -1532,6 +1646,7 @@ func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.
 }
 
 func (s *SQLiteStore) publishCommittedLocked(c signedCandidate) {
+	s.markPendingRaftIndexCommittedLocked()
 	baseEpoch := s.epoch
 	s.epoch = c.epoch
 	s.latest = c.signed

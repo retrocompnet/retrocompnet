@@ -3,6 +3,7 @@ package raft
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -28,12 +29,17 @@ const (
 
 	// Binary framing header prepended to user proposals so committed entries
 	// can be matched back to the originating Node.Propose waiter with zero
-	// reflection overhead: 2-byte magic + 1-byte version + 8-byte originID +
-	// 8-byte proposalID.
-	proposalFrameMagic0  = 0x52 // 'R'
-	proposalFrameMagic1  = 0x43 // 'C'
-	proposalFrameVersion = 0x01
-	proposalHeaderLen    = 19
+	// reflection overhead:
+	//   v1 (legacy): 2-byte magic + 1-byte version + 8-byte originID +
+	//                8-byte proposalID (19 bytes; decoded with sessionID=0).
+	//   v2 (current): 2-byte magic + 1-byte version + 8-byte originID +
+	//                 8-byte boot sessionID + 8-byte proposalID (27 bytes).
+	proposalFrameMagic0    = 0x52 // 'R'
+	proposalFrameMagic1    = 0x43 // 'C'
+	proposalFrameVersionV1 = 0x01
+	proposalHeaderLenV1    = 19
+	proposalFrameVersionV2 = 0x02
+	proposalHeaderLenV2    = 27
 )
 
 // Config configures a Raft Node backed by go.etcd.io/raft/v3.
@@ -82,6 +88,7 @@ type Node struct {
 	cfg        Config
 	peers      []NodeID
 	memStorage *etcdraft.MemoryStorage
+	sessionID  uint64
 
 	nextProposalID atomic.Uint64
 
@@ -224,11 +231,16 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: storage last index: %w", err)
 	}
+	sessionID, err := randomNonZeroUint64()
+	if err != nil {
+		return nil, fmt.Errorf("raft: generate boot session ID: %w", err)
+	}
 
 	return &Node{
 		cfg:         cfg,
 		peers:       peers,
 		memStorage:  memStorage,
+		sessionID:   sessionID,
 		role:        RoleFollower,
 		term:        hs.GetTerm(),
 		commitIndex: hs.GetCommit(),
@@ -274,7 +286,7 @@ func (n *Node) LogSnapshot() []LogEntry {
 		if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
 			continue
 		}
-		_, _, cmd := unframeProposal(e.GetData())
+		_, _, _, cmd := unframeProposal(e.GetData())
 		out = append(out, LogEntry{
 			Index:   e.GetIndex(),
 			Term:    e.GetTerm(),
@@ -315,7 +327,7 @@ func (n *Node) Propose(ctx context.Context, command []byte) (LogEntry, error) {
 	}
 
 	proposalID := n.nextProposalID.Add(1)
-	framed := frameProposal(n.cfg.ID, proposalID, command)
+	framed := frameProposal(n.cfg.ID, n.sessionID, proposalID, command)
 	ch := make(chan proposeResult, 1)
 
 	n.mu.Lock()
@@ -567,7 +579,7 @@ func (n *Node) handleReady(
 			en.ApplyConfChange(&cc)
 		case raftpb.EntryNormal:
 			if len(entry.GetData()) > 0 {
-				originID, proposalID, cmd := unframeProposal(entry.GetData())
+				originID, sessionID, proposalID, cmd := unframeProposal(entry.GetData())
 				logEntry := LogEntry{
 					Index:   entry.GetIndex(),
 					Term:    entry.GetTerm(),
@@ -577,11 +589,14 @@ func (n *Node) handleReady(
 				if n.cfg.Apply != nil {
 					applyErr = n.cfg.Apply(logEntry)
 				}
-				if originID == n.cfg.ID && proposalID != 0 {
+				if originID == n.cfg.ID && sessionID == n.sessionID && proposalID != 0 {
 					n.deliverWaiter(proposalID, proposeResult{
 						entry: logEntry,
 						err:   applyErr,
 					})
+				}
+				if applyErr != nil {
+					return fmt.Errorf("raft: apply entry at index %d: %w", entry.GetIndex(), applyErr)
 				}
 			}
 		}
@@ -661,27 +676,49 @@ func roleFromEtcdState(st etcdraft.StateType) Role {
 	}
 }
 
-func frameProposal(originID NodeID, proposalID uint64, command []byte) []byte {
-	buf := make([]byte, proposalHeaderLen+len(command))
+func frameProposal(originID NodeID, sessionID, proposalID uint64, command []byte) []byte {
+	buf := make([]byte, proposalHeaderLenV2+len(command))
 	buf[0] = proposalFrameMagic0
 	buf[1] = proposalFrameMagic1
-	buf[2] = proposalFrameVersion
+	buf[2] = proposalFrameVersionV2
 	binary.BigEndian.PutUint64(buf[3:11], uint64(originID))
-	binary.BigEndian.PutUint64(buf[11:19], proposalID)
-	copy(buf[proposalHeaderLen:], command)
+	binary.BigEndian.PutUint64(buf[11:19], sessionID)
+	binary.BigEndian.PutUint64(buf[19:27], proposalID)
+	copy(buf[proposalHeaderLenV2:], command)
 	return buf
 }
 
-func unframeProposal(data []byte) (NodeID, uint64, []byte) {
-	if len(data) < proposalHeaderLen ||
-		data[0] != proposalFrameMagic0 ||
-		data[1] != proposalFrameMagic1 ||
-		data[2] != proposalFrameVersion {
-		return 0, 0, data
+func unframeProposal(data []byte) (NodeID, uint64, uint64, []byte) {
+	if len(data) >= proposalHeaderLenV2 &&
+		data[0] == proposalFrameMagic0 &&
+		data[1] == proposalFrameMagic1 &&
+		data[2] == proposalFrameVersionV2 {
+		originID := NodeID(binary.BigEndian.Uint64(data[3:11]))
+		sessionID := binary.BigEndian.Uint64(data[11:19])
+		proposalID := binary.BigEndian.Uint64(data[19:27])
+		return originID, sessionID, proposalID, data[proposalHeaderLenV2:]
 	}
-	originID := NodeID(binary.BigEndian.Uint64(data[3:11]))
-	proposalID := binary.BigEndian.Uint64(data[11:19])
-	return originID, proposalID, data[proposalHeaderLen:]
+	if len(data) >= proposalHeaderLenV1 &&
+		data[0] == proposalFrameMagic0 &&
+		data[1] == proposalFrameMagic1 &&
+		data[2] == proposalFrameVersionV1 {
+		originID := NodeID(binary.BigEndian.Uint64(data[3:11]))
+		proposalID := binary.BigEndian.Uint64(data[11:19])
+		return originID, 0, proposalID, data[proposalHeaderLenV1:]
+	}
+	return 0, 0, 0, data
+}
+
+func randomNonZeroUint64() (uint64, error) {
+	var buf [8]byte
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, err
+		}
+		if v := binary.BigEndian.Uint64(buf[:]); v != 0 {
+			return v, nil
+		}
+	}
 }
 
 type slogRaftLogger struct {

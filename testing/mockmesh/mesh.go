@@ -43,18 +43,20 @@ const (
 
 // Data-plane and mesh sentinel errors.
 var (
-	ErrLeaseExpired          = errors.New("mockmesh: local key table missing or lease expired")
-	ErrUnknownSelf           = errors.New("mockmesh: local node key not present in verified key table")
-	ErrUnknownPeer           = errors.New("mockmesh: peer not present in verified key table")
-	ErrSourceNotAllowed      = errors.New("mockmesh: source IP not in sender AllowedIPs")
-	ErrDestinationNotAllowed = errors.New("mockmesh: destination IP not in receiver AllowedIPs")
-	ErrRecipientMismatch     = errors.New("mockmesh: packet receiver key does not match local node")
-	ErrAEADOpenFailed        = errors.New("mockmesh: AEAD authentication failed")
-	ErrNodeNotRegistered     = errors.New("mockmesh: destination node not registered on transport")
+	ErrLeaseExpired            = errors.New("mockmesh: local key table missing or lease expired")
+	ErrUnknownSelf             = errors.New("mockmesh: local node key not present in verified key table")
+	ErrUnknownPeer             = errors.New("mockmesh: peer not present in verified key table")
+	ErrSourceNotAllowed        = errors.New("mockmesh: source IP not in sender AllowedIPs")
+	ErrDestinationNotAllowed   = errors.New("mockmesh: destination IP not in receiver AllowedIPs")
+	ErrRecipientMismatch       = errors.New("mockmesh: packet receiver key does not match local node")
+	ErrAEADOpenFailed          = errors.New("mockmesh: AEAD authentication failed")
+	ErrNodeNotRegistered       = errors.New("mockmesh: destination node not registered on transport")
+	ErrCentralTransitForbidden = errors.New("mockmesh: data-plane transit via coordination server is forbidden")
 )
 
-// TransitMode identifies whether a data-plane packet travels direct P2P or
-// through the untrusted blind relay.
+// TransitMode identifies whether a data-plane packet travels direct P2P,
+// through the untrusted blind relay, or attempts forbidden central-server
+// transit.
 type TransitMode int
 
 const (
@@ -62,6 +64,9 @@ const (
 	DirectP2P TransitMode = iota
 	// BlindRelay routes encrypted packets through an untrusted blind relay.
 	BlindRelay
+	// CentralCoord represents a forbidden attempt to route data-plane packets
+	// through the central coordination server.
+	CentralCoord
 )
 
 // DataPacket represents an AEAD-encrypted overlay data packet in transit.
@@ -76,11 +81,104 @@ type DataPacket struct {
 }
 
 // TransportStats records data-plane packet delivery counters. CoordDataPackets
-// is always zero, demonstrating strict control-plane / data-plane separation.
+// tracks attempted data-plane transits via the coordination server (both
+// CentralCoord transport attempts and any non-control-plane RPCs observed on
+// the coordination server) and must remain zero during normal mesh operation.
 type TransportStats struct {
 	DirectPackets    uint64
 	RelayPackets     uint64
 	CoordDataPackets uint64
+}
+
+// CoordRPCStats summarizes RPCs observed by a coordination server's gRPC
+// interceptors.
+type CoordRPCStats struct {
+	ControlPlaneRPCs    uint64
+	NonControlPlaneRPCs uint64
+}
+
+var allowedControlPlaneMethods = map[string]struct{}{
+	"/network.retrocomp.coord.Coordination/GetKeyTable":          {},
+	"/network.retrocomp.coord.Coordination/WatchKeyTable":        {},
+	"/network.retrocomp.coord.Coordination/WatchKeyTableUpdates": {},
+	"/network.retrocomp.coord.Coordination/GetPeerMLKEMKey":      {},
+	"/network.retrocomp.coord.Coordination/UpdateUnderlay":       {},
+	"/network.retrocomp.coord.Coordination/RotateKey":            {},
+	"/network.retrocomp.coord.Coordination/RegisterMLKEMKey":     {},
+	"/network.retrocomp.services.IPAllocation/Request":           {},
+	"/network.retrocomp.services.IPAllocation/Release":           {},
+	"/network.retrocomp.services.IPAllocation/GetAll":            {},
+}
+
+// IsControlPlaneMethod reports whether fullMethod is an allowlisted
+// coordination control-plane gRPC method.
+func IsControlPlaneMethod(fullMethod string) bool {
+	_, ok := allowedControlPlaneMethods[fullMethod]
+	return ok
+}
+
+// CoordTrafficMonitor intercepts unary, streaming, and unknown-service gRPC
+// traffic on a coordination server to enforce and measure control-plane /
+// data-plane separation.
+type CoordTrafficMonitor struct {
+	controlPlaneRPCs    atomic.Uint64
+	nonControlPlaneRPCs atomic.Uint64
+	transport           *MockTransport
+}
+
+// NewCoordTrafficMonitor returns a CoordTrafficMonitor. When transport is
+// non-nil, any non-control-plane RPC reaching the coordination server also
+// increments transport's CoordDataPackets counter.
+func NewCoordTrafficMonitor(transport *MockTransport) *CoordTrafficMonitor {
+	return &CoordTrafficMonitor{transport: transport}
+}
+
+func (m *CoordTrafficMonitor) recordMethod(fullMethod string) {
+	if IsControlPlaneMethod(fullMethod) {
+		m.controlPlaneRPCs.Add(1)
+		return
+	}
+	m.nonControlPlaneRPCs.Add(1)
+	if m.transport != nil {
+		m.transport.RecordCoordDataPacket()
+	}
+}
+
+// ServerOptions returns gRPC server options wiring unary, streaming, and
+// unknown-service interception into a coordination gRPC server.
+func (m *CoordTrafficMonitor) ServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(func(
+			ctx context.Context,
+			req any,
+			info *grpc.UnaryServerInfo,
+			handler grpc.UnaryHandler,
+		) (any, error) {
+			m.recordMethod(info.FullMethod)
+			return handler(ctx, req)
+		}),
+		grpc.ChainStreamInterceptor(func(
+			srv any,
+			ss grpc.ServerStream,
+			info *grpc.StreamServerInfo,
+			handler grpc.StreamHandler,
+		) error {
+			m.recordMethod(info.FullMethod)
+			return handler(srv, ss)
+		}),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			method, _ := grpc.MethodFromServerStream(stream)
+			return fmt.Errorf("%w: unexpected coord RPC %q", ErrCentralTransitForbidden, method)
+		}),
+	}
+}
+
+// Stats returns the current coordination server RPC counters.
+func (m *CoordTrafficMonitor) Stats() CoordRPCStats {
+	return CoordRPCStats{
+		ControlPlaneRPCs:    m.controlPlaneRPCs.Load(),
+		NonControlPlaneRPCs: m.nonControlPlaneRPCs.Load(),
+	}
 }
 
 // MetadataAuthenticator implements server.NodeAuthenticator by extracting the
@@ -127,10 +225,12 @@ func (c *mockClock) Advance(d time.Duration) {
 }
 
 // MockTransport delivers encrypted DataPackets between MockNodes via DirectP2P
-// or BlindRelay, never routing data packets through the coordination server.
+// or BlindRelay, rejecting and counting any attempted data-plane transit
+// through the coordination server.
 type MockTransport struct {
-	directPackets atomic.Uint64
-	relayPackets  atomic.Uint64
+	directPackets    atomic.Uint64
+	relayPackets     atomic.Uint64
+	coordDataPackets atomic.Uint64
 
 	mu          sync.RWMutex
 	nodes       map[uint64]*MockNode
@@ -159,12 +259,18 @@ func (tr *MockTransport) SetRelayTamperHook(fn func(*DataPacket)) {
 	tr.relayTamper = fn
 }
 
+// RecordCoordDataPacket records an attempted data-plane transit via the
+// coordination server.
+func (tr *MockTransport) RecordCoordDataPacket() {
+	tr.coordDataPackets.Add(1)
+}
+
 // Stats returns the current transport packet counters.
 func (tr *MockTransport) Stats() TransportStats {
 	return TransportStats{
 		DirectPackets:    tr.directPackets.Load(),
 		RelayPackets:     tr.relayPackets.Load(),
-		CoordDataPackets: 0,
+		CoordDataPackets: tr.coordDataPackets.Load(),
 	}
 }
 
@@ -201,6 +307,9 @@ func (tr *MockTransport) TransmitTo(dst *MockNode, pkt *DataPacket) ([]byte, err
 		if hook != nil {
 			hook(wire)
 		}
+	case CentralCoord:
+		tr.coordDataPackets.Add(1)
+		return nil, ErrCentralTransitForbidden
 	default:
 		return nil, fmt.Errorf("unknown transit mode %d", wire.Mode)
 	}
@@ -210,11 +319,12 @@ func (tr *MockTransport) TransmitTo(dst *MockNode, pkt *DataPacket) ([]byte, err
 // MockMesh hosts a real coordination server over bufconn, an injectable clock,
 // a verifier, and a data-plane MockTransport shared by attached MockNodes.
 type MockMesh struct {
-	clock     *mockClock
-	signer    *keytable.SignerV1
-	verifier  *keytable.Verifier
-	store     *store.MemoryStore
-	transport *MockTransport
+	clock      *mockClock
+	signer     *keytable.SignerV1
+	verifier   *keytable.Verifier
+	store      *store.MemoryStore
+	transport  *MockTransport
+	rpcMonitor *CoordTrafficMonitor
 
 	lis        *bufconn.Listener
 	grpcServer *grpc.Server
@@ -247,8 +357,11 @@ func NewMockMesh(leaseTTL time.Duration) (*MockMesh, error) {
 		return nil, fmt.Errorf("new coord server: %w", err)
 	}
 
+	transport := NewMockTransport()
+	rpcMonitor := NewCoordTrafficMonitor(transport)
+
 	lis := bufconn.Listen(bufconnSize)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(rpcMonitor.ServerOptions()...)
 	rcnpb.RegisterCoordinationServer(grpcServer, srv)
 
 	serveDone := make(chan struct{})
@@ -279,7 +392,8 @@ func NewMockMesh(leaseTTL time.Duration) (*MockMesh, error) {
 		signer:     signer,
 		verifier:   verifier,
 		store:      st,
-		transport:  NewMockTransport(),
+		transport:  transport,
+		rpcMonitor: rpcMonitor,
 		lis:        lis,
 		grpcServer: grpcServer,
 		serveDone:  serveDone,
@@ -296,6 +410,16 @@ func (m *MockMesh) Store() *store.MemoryStore {
 // Client returns a real gRPC CoordinationClient connected over bufconn.
 func (m *MockMesh) Client() rcnpb.CoordinationClient {
 	return m.client
+}
+
+// Conn returns the underlying gRPC client connection to the coordination server.
+func (m *MockMesh) Conn() *grpc.ClientConn {
+	return m.conn
+}
+
+// CoordRPCStats returns the gRPC RPC counters observed on the coordination server.
+func (m *MockMesh) CoordRPCStats() CoordRPCStats {
+	return m.rpcMonitor.Stats()
 }
 
 // Verifier returns the pinned V1 hybrid key table verifier.

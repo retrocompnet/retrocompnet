@@ -196,6 +196,13 @@ func TestTwoNodeDirectP2PCommunication(t *testing.T) {
 	if stats.RelayPackets != 0 {
 		t.Errorf("TransportStats.RelayPackets = %d, want 0", stats.RelayPackets)
 	}
+	rpcStats := mesh.CoordRPCStats()
+	if rpcStats.ControlPlaneRPCs == 0 {
+		t.Error("CoordRPCStats.ControlPlaneRPCs = 0, want > 0")
+	}
+	if rpcStats.NonControlPlaneRPCs != 0 {
+		t.Errorf("CoordRPCStats.NonControlPlaneRPCs = %d, want 0", rpcStats.NonControlPlaneRPCs)
+	}
 }
 
 func TestTwoNodeKeyRotationAndUnderlayUpdate(t *testing.T) {
@@ -495,6 +502,112 @@ func TestTwoNodeBlindRelayFallback(t *testing.T) {
 	if stats.DirectPackets != 0 {
 		t.Errorf("TransportStats.DirectPackets = %d, want 0", stats.DirectPackets)
 	}
+	rpcStats := mesh.CoordRPCStats()
+	if rpcStats.ControlPlaneRPCs == 0 {
+		t.Error("CoordRPCStats.ControlPlaneRPCs = 0, want > 0")
+	}
+	if rpcStats.NonControlPlaneRPCs != 0 {
+		t.Errorf("CoordRPCStats.NonControlPlaneRPCs = %d, want 0", rpcStats.NonControlPlaneRPCs)
+	}
+}
+
+func TestCoordDataTransitRejectedAndCounted(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mesh := startTestMesh(t, time.Hour)
+	mgmtA := keytable.IPv4(10, 253, 9, 1)
+	mgmtB := keytable.IPv4(10, 253, 9, 2)
+
+	nodeA, err := mesh.EnrollNode(1, testWGKey(70), mgmtA, nil, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	nodeB, err := mesh.EnrollNode(2, testWGKey(71), mgmtB, nil, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+	if err := nodeA.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeA.StartWatch() error: %v", err)
+	}
+	if err := nodeB.StartWatch(ctx); err != nil {
+		t.Fatalf("nodeB.StartWatch() error: %v", err)
+	}
+	if err := nodeA.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeA.WaitForEpoch(2) error: %v", err)
+	}
+	if err := nodeB.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("nodeB.WaitForEpoch(2) error: %v", err)
+	}
+
+	if got := mesh.Transport().Stats().CoordDataPackets; got != 0 {
+		t.Fatalf("initial CoordDataPackets = %d, want 0", got)
+	}
+	initRPC := mesh.CoordRPCStats()
+	if initRPC.ControlPlaneRPCs < 2 {
+		t.Fatalf("initial ControlPlaneRPCs = %d, want >= 2", initRPC.ControlPlaneRPCs)
+	}
+	if initRPC.NonControlPlaneRPCs != 0 {
+		t.Fatalf("initial NonControlPlaneRPCs = %d, want 0", initRPC.NonControlPlaneRPCs)
+	}
+
+	// 1. Attempting CentralCoord transit via SendPacket must fail and increment CoordDataPackets.
+	if _, err := nodeA.SendPacket(mgmtA, mgmtB, []byte("forbidden-coord-data"), mockmesh.CentralCoord); !errors.Is(err, mockmesh.ErrCentralTransitForbidden) {
+		t.Fatalf("SendPacket(CentralCoord) error = %v, want %v", err, mockmesh.ErrCentralTransitForbidden)
+	}
+	stats := mesh.Transport().Stats()
+	if stats.CoordDataPackets != 1 {
+		t.Fatalf("CoordDataPackets after SendPacket(CentralCoord) = %d, want 1", stats.CoordDataPackets)
+	}
+	if stats.DirectPackets != 0 || stats.RelayPackets != 0 {
+		t.Errorf("unexpected DirectPackets=%d RelayPackets=%d after CentralCoord attempt, want 0/0", stats.DirectPackets, stats.RelayPackets)
+	}
+	if got := len(nodeB.Received()); got != 0 {
+		t.Errorf("nodeB.Received() count = %d after forbidden CentralCoord send, want 0", got)
+	}
+
+	// 2. Direct TransmitTo with CentralCoord must also fail and increment CoordDataPackets.
+	pkt, err := mockmesh.CraftPacket(nodeA.PubKey(), nodeB.PubKey(), mgmtA, mgmtB, []byte("direct-central-attempt"), mockmesh.CentralCoord)
+	if err != nil {
+		t.Fatalf("CraftPacket() error: %v", err)
+	}
+	if _, err := mesh.Transport().TransmitTo(nodeB, pkt); !errors.Is(err, mockmesh.ErrCentralTransitForbidden) {
+		t.Fatalf("TransmitTo(CentralCoord) error = %v, want %v", err, mockmesh.ErrCentralTransitForbidden)
+	}
+	if got := mesh.Transport().Stats().CoordDataPackets; got != 2 {
+		t.Fatalf("CoordDataPackets after TransmitTo(CentralCoord) = %d, want 2", got)
+	}
+
+	// 3. Invoking a non-control-plane RPC on the coordination gRPC server must be
+	// rejected by the interceptor and increment both NonControlPlaneRPCs and CoordDataPackets.
+	invokeErr := mesh.Conn().Invoke(ctx, "/network.retrocomp.data.DataPlane/ForwardPacket", &rcnpb.Nothing{}, &rcnpb.Nothing{})
+	if invokeErr == nil {
+		t.Fatal("non-control-plane gRPC Invoke unexpectedly succeeded")
+	}
+	afterBadRPC := mesh.CoordRPCStats()
+	if afterBadRPC.NonControlPlaneRPCs != 1 {
+		t.Fatalf("NonControlPlaneRPCs after data-plane RPC = %d, want 1", afterBadRPC.NonControlPlaneRPCs)
+	}
+	if got := mesh.Transport().Stats().CoordDataPackets; got != 3 {
+		t.Fatalf("CoordDataPackets after data-plane RPC = %d, want 3", got)
+	}
+
+	// 4. Legitimate control-plane RPCs increment ControlPlaneRPCs without affecting data-plane counters.
+	if _, err := mesh.Client().GetKeyTable(ctx, &rcnpb.SyncRequest{}); err != nil {
+		t.Fatalf("GetKeyTable() error: %v", err)
+	}
+	afterGoodRPC := mesh.CoordRPCStats()
+	if afterGoodRPC.ControlPlaneRPCs != afterBadRPC.ControlPlaneRPCs+1 {
+		t.Errorf("ControlPlaneRPCs = %d, want %d", afterGoodRPC.ControlPlaneRPCs, afterBadRPC.ControlPlaneRPCs+1)
+	}
+	if afterGoodRPC.NonControlPlaneRPCs != 1 {
+		t.Errorf("NonControlPlaneRPCs = %d, want 1", afterGoodRPC.NonControlPlaneRPCs)
+	}
+	if got := mesh.Transport().Stats().CoordDataPackets; got != 3 {
+		t.Errorf("CoordDataPackets = %d, want 3", got)
+	}
 }
 
 func TestCoordAPIEndpointsFunctional(t *testing.T) {
@@ -691,6 +804,8 @@ type restartableSQLiteCoord struct {
 	store      *store.SQLiteStore
 	grpcServer *grpc.Server
 	serveDone  chan struct{}
+	transport  *mockmesh.MockTransport
+	rpcMonitor *mockmesh.CoordTrafficMonitor
 }
 
 func (c *restartableSQLiteCoord) dial(ctx context.Context, _ string) (net.Conn, error) {
@@ -720,8 +835,18 @@ func (c *restartableSQLiteCoord) start() {
 		c.t.Fatalf("server.New() error: %v", err)
 	}
 
+	c.mu.Lock()
+	if c.transport == nil {
+		c.transport = mockmesh.NewMockTransport()
+	}
+	if c.rpcMonitor == nil {
+		c.rpcMonitor = mockmesh.NewCoordTrafficMonitor(c.transport)
+	}
+	rpcMonitor := c.rpcMonitor
+	c.mu.Unlock()
+
 	lis := bufconn.Listen(1024 * 1024)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(rpcMonitor.ServerOptions()...)
 	srv.Register(grpcServer)
 
 	serveDone := make(chan struct{})
@@ -776,6 +901,22 @@ func (c *restartableSQLiteCoord) Store() *store.SQLiteStore {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.store
+}
+
+func (c *restartableSQLiteCoord) Transport() *mockmesh.MockTransport {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.transport
+}
+
+func (c *restartableSQLiteCoord) RPCStats() mockmesh.CoordRPCStats {
+	c.mu.RLock()
+	mon := c.rpcMonitor
+	c.mu.RUnlock()
+	if mon == nil {
+		return mockmesh.CoordRPCStats{}
+	}
+	return mon.Stats()
 }
 
 func TestTwoNodeFullStackSQLiteCoordAndEndpointSyncers(t *testing.T) {
@@ -2259,10 +2400,19 @@ func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
 	if relayStats.ForwardedPackets < 4 {
 		t.Errorf("relay.Stats().ForwardedPackets = %d, want >= 4", relayStats.ForwardedPackets)
 	}
-	// Coordination server only handles gRPC control plane; zero data packets transit coord.
-	var transportStats mockmesh.TransportStats
+	// Coordination server only handles gRPC control plane; verify via the real
+	// gRPC traffic monitor and transport counters that control-plane RPCs were
+	// served while zero data-plane traffic transited coord.
+	rpcStats := coord.RPCStats()
+	if rpcStats.ControlPlaneRPCs == 0 {
+		t.Error("coord.RPCStats().ControlPlaneRPCs = 0, want > 0")
+	}
+	if rpcStats.NonControlPlaneRPCs != 0 {
+		t.Errorf("coord.RPCStats().NonControlPlaneRPCs = %d, want 0", rpcStats.NonControlPlaneRPCs)
+	}
+	transportStats := coord.Transport().Stats()
 	if transportStats.CoordDataPackets != 0 {
-		t.Errorf("CoordDataPackets = %d, want 0", transportStats.CoordDataPackets)
+		t.Errorf("coord.Transport().Stats().CoordDataPackets = %d, want 0", transportStats.CoordDataPackets)
 	}
 
 	// 3. Revoke Node A on coord -> blind relay's KeyTableFilter syncs and drops

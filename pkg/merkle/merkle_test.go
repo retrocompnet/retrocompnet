@@ -352,6 +352,14 @@ func TestSignedMerkleRootSignAndVerify(t *testing.T) {
 		t.Fatalf("VerifyMerkleRoot(valid) error: %v", err)
 	}
 
+	// Zero-duration and inverted leases must be rejected by both signing and verification.
+	if _, err := merkle.SignMerkleRoot(signer, tree, now.Unix(), now.Unix()); !errors.Is(err, keytable.ErrInvalidLease) {
+		t.Errorf("SignMerkleRoot(zero duration) error = %v, want %v", err, keytable.ErrInvalidLease)
+	}
+	if _, err := merkle.SignMerkleRoot(signer, tree, now.Unix(), now.Unix()-1); !errors.Is(err, keytable.ErrInvalidLease) {
+		t.Errorf("SignMerkleRoot(inverted) error = %v, want %v", err, keytable.ErrInvalidLease)
+	}
+
 	// Expired lease must be rejected.
 	if err := merkle.VerifyMerkleRoot(verifier, smr, now.Add(time.Hour+time.Second)); !errors.Is(err, keytable.ErrLeaseExpired) {
 		t.Errorf("VerifyMerkleRoot(expired) error = %v, want %v", err, keytable.ErrLeaseExpired)
@@ -363,6 +371,17 @@ func TestSignedMerkleRootSignAndVerify(t *testing.T) {
 		c.ECDSASig = bytes.Clone(s.ECDSASig)
 		c.MLDSASig = bytes.Clone(s.MLDSASig)
 		return &c
+	}
+
+	zeroLeaseSMR := cloneSMR(smr)
+	zeroLeaseSMR.ExpiresAtUnix = zeroLeaseSMR.IssuedAtUnix
+	if err := merkle.VerifyMerkleRoot(verifier, zeroLeaseSMR, now); !errors.Is(err, keytable.ErrInvalidLease) {
+		t.Errorf("VerifyMerkleRoot(zero duration) error = %v, want %v", err, keytable.ErrInvalidLease)
+	}
+	invertedLeaseSMR := cloneSMR(smr)
+	invertedLeaseSMR.ExpiresAtUnix = invertedLeaseSMR.IssuedAtUnix - 1
+	if err := merkle.VerifyMerkleRoot(verifier, invertedLeaseSMR, now); !errors.Is(err, keytable.ErrInvalidLease) {
+		t.Errorf("VerifyMerkleRoot(inverted) error = %v, want %v", err, keytable.ErrInvalidLease)
 	}
 
 	tamperedEpoch := cloneSMR(smr)
@@ -511,6 +530,103 @@ func TestReconcileAntiEntropyFetchesOnlyChangedLeaves(t *testing.T) {
 		}
 		if _, _, err := merkle.ReconcileAntiEntropy(verifier, localKT, ihave, tamperedFetch, diffIDs, now); !errors.Is(err, merkle.ErrInvalidProof) {
 			t.Errorf("ReconcileAntiEntropy(tampered) error = %v, want %v", err, merkle.ErrInvalidProof)
+		}
+	})
+}
+
+func TestReconcileAntiEntropyStrictEpochMonotonicity(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := testSignerAndVerifier(t, "coord-epoch-mono-v1")
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	signKT := func(t *testing.T, kt *rcnpb.KeyTable) (*merkle.Tree, *merkle.IHaveMsg) {
+		t.Helper()
+		tree, err := merkle.BuildFromKeyTable(kt)
+		if err != nil {
+			t.Fatalf("BuildFromKeyTable(epoch=%d) error: %v", kt.Epoch, err)
+		}
+		smr, err := merkle.SignMerkleRoot(signer, tree, kt.IssuedAtUnix, kt.ExpiresAtUnix)
+		if err != nil {
+			t.Fatalf("SignMerkleRoot(epoch=%d) error: %v", kt.Epoch, err)
+		}
+		return tree, &merkle.IHaveMsg{Root: *smr}
+	}
+
+	t.Run("rejects_epoch_zero_with_nil_local", func(t *testing.T) {
+		t.Parallel()
+		kt0 := makeKeyTable(0, now.Unix(), now.Add(time.Hour).Unix(), 3)
+		tree0, ihave0 := signKT(t, kt0)
+		fetch, calls := remotePeerFetcher(kt0, tree0)
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, nil, ihave0, fetch, []uint64{1, 2, 3}, now)
+		if !errors.Is(err, keytable.ErrEpochRollback) {
+			t.Fatalf("ReconcileAntiEntropy(nil local, epoch=0) error = %v, want %v", err, keytable.ErrEpochRollback)
+		}
+		if *calls != 0 {
+			t.Errorf("fetch calls = %d, want 0", *calls)
+		}
+	})
+
+	t.Run("rejects_same_epoch_even_with_identical_root_or_mutated_lease", func(t *testing.T) {
+		t.Parallel()
+		localKT := makeKeyTable(5, now.Unix(), now.Add(time.Hour).Unix(), 4)
+		sameKT := proto.Clone(localKT).(*rcnpb.KeyTable)
+		sameKT.ExpiresAtUnix = now.Add(2 * time.Hour).Unix()
+		sameTree, sameIHave := signKT(t, sameKT)
+		fetch, calls := remotePeerFetcher(sameKT, sameTree)
+
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, localKT, sameIHave, fetch, []uint64{1, 2, 3, 4}, now)
+		if !errors.Is(err, keytable.ErrEpochRollback) {
+			t.Fatalf("ReconcileAntiEntropy(same epoch=5) error = %v, want %v", err, keytable.ErrEpochRollback)
+		}
+		if *calls != 0 {
+			t.Errorf("fetch calls = %d, want 0", *calls)
+		}
+	})
+
+	t.Run("rejects_older_epoch_rollback", func(t *testing.T) {
+		t.Parallel()
+		localKT := makeKeyTable(5, now.Unix(), now.Add(time.Hour).Unix(), 4)
+		oldKT := makeKeyTable(4, now.Unix(), now.Add(time.Hour).Unix(), 4)
+		oldTree, oldIHave := signKT(t, oldKT)
+		fetch, calls := remotePeerFetcher(oldKT, oldTree)
+
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, localKT, oldIHave, fetch, []uint64{1, 2, 3, 4}, now)
+		if !errors.Is(err, keytable.ErrEpochRollback) {
+			t.Fatalf("ReconcileAntiEntropy(older epoch 4 < 5) error = %v, want %v", err, keytable.ErrEpochRollback)
+		}
+		if *calls != 0 {
+			t.Errorf("fetch calls = %d, want 0", *calls)
+		}
+	})
+
+	t.Run("accepts_strict_increase_from_nil_and_existing_local", func(t *testing.T) {
+		t.Parallel()
+		kt1 := makeKeyTable(1, now.Unix(), now.Add(time.Hour).Unix(), 4)
+		tree1, ihave1 := signKT(t, kt1)
+		fetch1, _ := remotePeerFetcher(kt1, tree1)
+		got1, _, err := merkle.ReconcileAntiEntropy(verifier, nil, ihave1, fetch1, []uint64{1, 2, 3, 4}, now)
+		if err != nil {
+			t.Fatalf("ReconcileAntiEntropy(nil local, epoch=1) error: %v", err)
+		}
+		if !proto.Equal(got1, kt1) {
+			t.Fatal("reconciled epoch=1 KeyTable mismatch")
+		}
+
+		kt2 := proto.Clone(kt1).(*rcnpb.KeyTable)
+		kt2.Epoch = 2
+		kt2.ExpiresAtUnix = now.Add(2 * time.Hour).Unix()
+		tree2, ihave2 := signKT(t, kt2)
+		fetch2, calls2 := remotePeerFetcher(kt2, tree2)
+		got2, fetched2, err := merkle.ReconcileAntiEntropy(verifier, got1, ihave2, fetch2, []uint64{1, 2, 3, 4}, now)
+		if err != nil {
+			t.Fatalf("ReconcileAntiEntropy(epoch 1 -> 2) error: %v", err)
+		}
+		if fetched2 != 0 || *calls2 != 0 {
+			t.Errorf("fetched=%d calls=%d, want 0 for identical peer set at higher epoch", fetched2, *calls2)
+		}
+		if !proto.Equal(got2, kt2) {
+			t.Fatal("reconciled epoch=2 KeyTable mismatch")
 		}
 	})
 }

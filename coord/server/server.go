@@ -78,6 +78,15 @@ func WithFullSyncWaitTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithShutdownCh configures an optional channel whose closure signals active
+// watch streams (WatchKeyTable and WatchKeyTableUpdates) to terminate cleanly
+// during graceful server shutdown.
+func WithShutdownCh(ch <-chan struct{}) Option {
+	return func(s *Server) {
+		s.shutdownCh = ch
+	}
+}
+
 // Stats holds cumulative atomic sync counters for a Coordination Server.
 type Stats struct {
 	FullSyncsServed           uint64
@@ -96,6 +105,7 @@ type Server struct {
 	maxConcurrentFullSyncs int
 	fullSyncWaitTimeout    time.Duration
 	fullSyncSem            chan struct{}
+	shutdownCh             <-chan struct{}
 	now                    func() time.Time
 	ipAlloc                *IPAllocationServer
 
@@ -174,6 +184,11 @@ func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 		return nil, status.FromContextError(err).Err()
 	}
 	select {
+	case <-s.shutdownCh:
+		return nil, status.Error(codes.Unavailable, "server shutting down")
+	default:
+	}
+	select {
 	case s.fullSyncSem <- struct{}{}:
 		return func() { <-s.fullSyncSem }, nil
 	default:
@@ -189,6 +204,8 @@ func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 	select {
 	case s.fullSyncSem <- struct{}{}:
 		return func() { <-s.fullSyncSem }, nil
+	case <-s.shutdownCh:
+		return nil, status.Error(codes.Unavailable, "server shutting down")
 	case <-ctx.Done():
 		return nil, status.FromContextError(ctx.Err()).Err()
 	case <-timer.C:
@@ -241,6 +258,12 @@ func (s *Server) WatchKeyTable(req *rcnpb.SyncRequest, stream grpc.ServerStreami
 	ctx := stream.Context()
 	sentEpoch := req.GetLastSeenEpoch()
 
+	select {
+	case <-s.shutdownCh:
+		return nil
+	default:
+	}
+
 	latest := s.store.Latest()
 	latestEpoch, err := extractEpoch(latest)
 	if err != nil {
@@ -257,6 +280,8 @@ func (s *Server) WatchKeyTable(req *rcnpb.SyncRequest, stream grpc.ServerStreami
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.shutdownCh:
+			return nil
 		case skt, ok := <-ch:
 			if !ok {
 				return nil
@@ -311,6 +336,12 @@ func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.Server
 	ctx := stream.Context()
 	clientEpoch := req.GetLastSeenEpoch()
 
+	select {
+	case <-s.shutdownCh:
+		return nil
+	default:
+	}
+
 	var err error
 	clientEpoch, err = s.deliverKeyTableUpdate(ctx, stream, clientEpoch, s.store.Latest())
 	if err != nil {
@@ -321,6 +352,8 @@ func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.Server
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.shutdownCh:
+			return nil
 		case skt, ok := <-ch:
 			if !ok {
 				return nil

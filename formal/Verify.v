@@ -19,6 +19,8 @@ Print Assumptions lookup_by_key_complete.
 Print Assumptions lookup_by_ip_complete.
 Print Assumptions cryptokey_routing_unique_owner.
 Print Assumptions mgmt_ip_authenticates_node.
+Print Assumptions apply_delta_preserves_wf.
+Print Assumptions apply_delta_single_enroll_sound.
 
 (** ** AllocationTTL.v *)
 Print Assumptions bucket_days_bounds.
@@ -30,10 +32,13 @@ Print Assumptions ttl_unhealthy_dealloc_bound.
 Print Assumptions ttl_max_reclamation_days.
 
 (** ** Proofs.v *)
+Print Assumptions SysInv_reachable.
 Print Assumptions reachable_server_wf.
 Print Assumptions reachable_nodes_authentic_and_wf.
 Print Assumptions node_epoch_monotone_step.
 Print Assumptions node_epoch_monotone.
+Print Assumptions node_rev_set_monotone_step.
+Print Assumptions node_rev_set_monotone.
 Print Assumptions clock_monotone_step.
 Print Assumptions clock_monotone.
 Print Assumptions no_central_data_transit.
@@ -68,13 +73,16 @@ Print Assumptions maxreg_no_false_neglect.
 
 (** ** MerkleGossip.v *)
 Print Assumptions merkle_root_determines_tree.
+Print Assumptions merkle_stale_root_rejected.
 Print Assumptions merkle_anti_entropy_soundness.
+Print Assumptions merkle_inclusion_proof_sound.
 Print Assumptions merkle_subtree_reconcile_sound.
 
 (** ** RaftCoord.v *)
 Print Assumptions quorum_intersection.
 Print Assumptions raft_election_safety.
 Print Assumptions raft_log_matching_prefix.
+Print Assumptions raft_leader_completeness.
 Print Assumptions raft_committed_entry_unique.
 Print Assumptions raft_state_machine_safety.
 
@@ -86,6 +94,7 @@ Print Assumptions coord_outage_fail_closed_after_lease_expiry.
 Print Assumptions coord_recovery_restores_p2p_connectivity.
 Print Assumptions stale_backup_blocks_sync.
 Print Assumptions epoch_bump_unblocks_sync.
+Print Assumptions backup_restore_bump_revocation_safety.
 Print Assumptions outage_crdt_revocation_still_enforced.
 
 (** ** EndpointFailure.v *)
@@ -101,6 +110,7 @@ Print Assumptions compromised_endpoint_blast_radius_bounded.
 
 (** ** ABUpdateCrashSafety.v *)
 Print Assumptions ab_flash_preserves_active_slot.
+Print Assumptions ab_confirm_boot_guard_sound.
 Print Assumptions ab_at_least_one_good_slot_invariant.
 Print Assumptions ab_bad_ota_rolls_back_in_two_boots.
 Print Assumptions ab_bad_ota_rolls_back_from_a_to_b.
@@ -111,3 +121,4 @@ Print Assumptions power_pull_preserves_committed_db_and_rolls_back_in_flight.
 Print Assumptions committed_tx_durable_across_power_pull.
 Print Assumptions overlay_upgrade_visible_when_unshadowed.
 Print Assumptions overlay_persisted_data_survives_upgrade.
+Print Assumptions overlay_shadow_and_whiteout_semantics.

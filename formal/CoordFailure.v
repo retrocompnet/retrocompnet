@@ -6,7 +6,7 @@ Open Scope bool_scope.
 Open Scope list_scope.
 
 (** * Coordinator Failure, Outage Survival, Fail-Closed Expiry,
-      Stale-Backup Rollback Lockout, and Recovery Proofs for RCN
+      Backup-Restore + Epoch-Bump Safety, and Outage CRDT Revocation Proofs
 
     This module builds on [Types], [KeyTable], [DistributedNetwork], [Proofs],
     and [CRDT] using strictly Rocq 9.3.0's [Corelib] with zero axioms and zero
@@ -25,10 +25,17 @@ Open Scope list_scope.
        [Step_NodeSyncDelta]);
     4. Coordinated recovery via [Step_RefreshLease] + [Step_NodeSync] restoring
        full direct P2P connectivity after arbitrarily long outages;
-    5. Stale-backup rollback lockout ([stale_backup_blocks_sync]) and
-       epoch-bump recovery ([epoch_bump_unblocks_sync]);
-    6. Out-of-band [RevocationGSet] CRDT revocation enforcement during a
-       coordinator outage prior to [LEASE_TTL] expiration. *)
+    5. Stale-backup rollback lockout ([stale_backup_blocks_sync]), honest
+       [BackupRestore] + [BumpEpoch] modeling ([epoch_bump_unblocks_sync]),
+       and the exact revocation safety boundary across backup-restore +
+       epoch-bump ([backup_restore_bump_revocation_safety]) — including BOTH
+       sufficiency (retained revocations in backup OR durable [nd_rev_set] on
+       endpoints) AND a concrete executable counterexample witness when a stale
+       backup drops revocations and the endpoint lacks [nd_rev_set];
+    6. Out-of-band [RevocationGSet] CRDT revocation enforcement proved DIRECTLY
+       on [Reachable] [SysState] transitions via [Step_MergeRevocation] during
+       a coordinator outage even while [nd_local_table] is stale and unexpired
+       ([outage_crdt_revocation_still_enforced]). *)
 
 (** ** 1. Coordinator-Down Execution Relation *)
 
@@ -149,11 +156,6 @@ Qed.
 
 (** ** 2. Theorem 1 — Graceful Survival Window *)
 
-(** While the coordinator is completely dead for [delta] clock ticks, as long as
-    [st.(sys_time) + delta <= st.(server).(srv_table).(kt_expires_at)], active
-    synced peers [u] and [v] retain full authenticated P2P connectivity — both
-    directly ([DirectP2P]) and via the untrusted blind relay ([BlindRelay]) —
-    using strictly [CoordDownSteps] with zero coordinator actions. *)
 Theorem coord_outage_p2p_survives_within_lease :
   forall commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload delta,
     Reachable commit_fn st ->
@@ -165,8 +167,9 @@ Theorem coord_outage_p2p_survives_within_lease :
     In rec_v st.(server).(srv_table).(kt_entries) ->
     rec_v.(pr_node) = v ->
     nd_v.(nd_pubkey) = rec_v.(pr_pubkey) ->
-    nd_u.(nd_local_table) = st.(server).(srv_table) ->
-    nd_v.(nd_local_table) = st.(server).(srv_table) ->
+    nd_u.(nd_local_table) = Some st.(server).(srv_table) ->
+    nd_v.(nd_local_table) = Some st.(server).(srv_table) ->
+    st.(server).(srv_table).(kt_issued_at) < st.(server).(srv_table).(kt_expires_at) ->
     st.(sys_time) + delta <= st.(server).(srv_table).(kt_expires_at) ->
     peer_owns_ip rec_u ip_u ->
     peer_owns_ip rec_v ip_v ->
@@ -197,11 +200,16 @@ Theorem coord_outage_p2p_survives_within_lease :
 Proof.
   intros commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload delta
     Hreach Hnd_u Hnd_v Hru_in Hru_id Hpku Hrv_in Hrv_id Hpkv
-    Htab_u Htab_v Hlease Hown_u Hown_v.
+    Htab_u Htab_v Hwin Hlease Hown_u Hown_v.
+  pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
   destruct (reachable_server_wf commit_fn st Hreach) as [Hwf _].
   pose proof (lookup_by_key_complete commit_fn _ rec_u Hwf Hru_in) as Hlu_u.
   pose proof (lookup_by_key_complete commit_fn _ rec_v Hwf Hrv_in) as Hlu_v.
   pose proof (lookup_by_ip_complete commit_fn _ rec_v ip_v Hwf Hrv_in Hown_v) as Hlu_ipv.
+  pose proof (SysInv_active_peer_not_gset_revoked commit_fn st u nd_u rec_u Hinv Hnd_u Hru_in) as Hnrev_uu.
+  pose proof (SysInv_active_peer_not_gset_revoked commit_fn st u nd_u rec_v Hinv Hnd_u Hrv_in) as Hnrev_uv.
+  pose proof (SysInv_active_peer_not_gset_revoked commit_fn st v nd_v rec_u Hinv Hnd_v Hru_in) as Hnrev_vu.
+  pose proof (SysInv_active_peer_not_gset_revoked commit_fn st v nd_v rec_v Hinv Hnd_v Hrv_in) as Hnrev_vv.
   set (st_t := tick_state delta st).
   assert (Hticks : CoordDownSteps commit_fn st st_t)
     by exact (tick_state_coord_down commit_fn delta st).
@@ -211,8 +219,8 @@ Proof.
     by exact (tick_state_server delta st).
   assert (Hnodes_t : st_t.(nodes) = st.(nodes))
     by exact (tick_state_nodes delta st).
-  assert (Hlease_t : st_t.(sys_time) <= st.(server).(srv_table).(kt_expires_at))
-    by (rewrite Htime_t; exact Hlease).
+  assert (Hlease_t : lease_valid st_t.(sys_time) st.(server).(srv_table)).
+  { split; [exact Hwin | rewrite Htime_t; exact Hlease]. }
   split.
   - (* DirectP2P survival path *)
     set (pkt_d := {|
@@ -237,6 +245,7 @@ Proof.
       nd_pubkey := nd_v.(nd_pubkey);
       nd_local_table := nd_v.(nd_local_table);
       nd_max_epoch := nd_v.(nd_max_epoch);
+      nd_rev_set := nd_v.(nd_rev_set);
       nd_delivered := pkt_d :: nd_v.(nd_delivered);
     |}).
     set (st2 := {|
@@ -251,26 +260,35 @@ Proof.
     assert (Hstep1 : CoordDownStep commit_fn st_t st1).
     {
       split; [| reflexivity].
-      eapply Step_SendDirect with (nid := u) (nd := nd_u) (self_rec := rec_u) (peer_rec := rec_v).
+      eapply Step_SendDirect
+        with (nid := u) (nd := nd_u) (local_kt := st.(server).(srv_table))
+             (self_rec := rec_u) (peer_rec := rec_v).
       - rewrite Hnodes_t. exact Hnd_u.
-      - rewrite Htab_u. exact Hlease_t.
-      - rewrite Htab_u, Hpku. exact Hlu_u.
+      - exact Htab_u.
+      - exact Hlease_t.
+      - rewrite Hpku. exact Hlu_u.
       - exact Hown_u.
-      - rewrite Htab_u. exact Hlu_ipv.
+      - exact Hlu_ipv.
+      - exact Hnrev_uv.
+      - rewrite Hpku. exact Hnrev_uu.
     }
     assert (Hstep2 : CoordDownStep commit_fn st1 st2).
     {
       split; [| reflexivity].
-      eapply Step_ReceiveDirect with (nid := v) (nd := nd_v) (pkt := pkt_d)
-                                     (sender_rec := rec_u) (self_rec := rec_v).
+      eapply Step_ReceiveDirect
+        with (nid := v) (nd := nd_v) (local_kt := st.(server).(srv_table))
+             (pkt := pkt_d) (sender_rec := rec_u) (self_rec := rec_v).
       - simpl. rewrite Hnodes_t. exact Hnd_v.
+      - exact Htab_v.
       - simpl. left; reflexivity.
-      - simpl. rewrite Htab_v. exact Hlease_t.
+      - exact Hlease_t.
+      - simpl. rewrite Hpku. exact Hnrev_vu.
       - simpl. symmetry; exact Hpkv.
-      - simpl. rewrite Htab_v, Hpku. exact Hlu_u.
+      - simpl. rewrite Hpku. exact Hlu_u.
       - simpl. exact Hown_u.
-      - rewrite Htab_v, Hpkv. exact Hlu_v.
+      - rewrite Hpkv. exact Hlu_v.
       - simpl. exact Hown_v.
+      - rewrite Hpkv. exact Hnrev_vv.
     }
     exists st2, pkt_d, nd_v_d.
     repeat split.
@@ -312,6 +330,7 @@ Proof.
       nd_pubkey := nd_v.(nd_pubkey);
       nd_local_table := nd_v.(nd_local_table);
       nd_max_epoch := nd_v.(nd_max_epoch);
+      nd_rev_set := nd_v.(nd_rev_set);
       nd_delivered := pkt_r :: nd_v.(nd_delivered);
     |}).
     set (st3 := {|
@@ -326,12 +345,17 @@ Proof.
     assert (Hstep1 : CoordDownStep commit_fn st_t st1).
     {
       split; [| reflexivity].
-      eapply Step_SendViaBlindRelay with (nid := u) (nd := nd_u) (self_rec := rec_u) (peer_rec := rec_v).
+      eapply Step_SendViaBlindRelay
+        with (nid := u) (nd := nd_u) (local_kt := st.(server).(srv_table))
+             (self_rec := rec_u) (peer_rec := rec_v).
       - rewrite Hnodes_t. exact Hnd_u.
-      - rewrite Htab_u. exact Hlease_t.
-      - rewrite Htab_u, Hpku. exact Hlu_u.
+      - exact Htab_u.
+      - exact Hlease_t.
+      - rewrite Hpku. exact Hlu_u.
       - exact Hown_u.
-      - rewrite Htab_u. exact Hlu_ipv.
+      - exact Hlu_ipv.
+      - exact Hnrev_uv.
+      - rewrite Hpku. exact Hnrev_uu.
     }
     assert (Hstep2 : CoordDownStep commit_fn st1 st2).
     {
@@ -343,16 +367,20 @@ Proof.
     assert (Hstep3 : CoordDownStep commit_fn st2 st3).
     {
       split; [| reflexivity].
-      eapply Step_ReceiveDirect with (nid := v) (nd := nd_v) (pkt := pkt_r)
-                                     (sender_rec := rec_u) (self_rec := rec_v).
+      eapply Step_ReceiveDirect
+        with (nid := v) (nd := nd_v) (local_kt := st.(server).(srv_table))
+             (pkt := pkt_r) (sender_rec := rec_u) (self_rec := rec_v).
       - simpl. rewrite Hnodes_t. exact Hnd_v.
+      - exact Htab_v.
       - simpl. left; reflexivity.
-      - simpl. rewrite Htab_v. exact Hlease_t.
+      - exact Hlease_t.
+      - simpl. rewrite Hpku. exact Hnrev_vu.
       - simpl. symmetry; exact Hpkv.
-      - simpl. rewrite Htab_v, Hpku. exact Hlu_u.
+      - simpl. rewrite Hpku. exact Hlu_u.
       - simpl. exact Hown_u.
-      - rewrite Htab_v, Hpkv. exact Hlu_v.
+      - rewrite Hpkv. exact Hlu_v.
       - simpl. exact Hown_v.
+      - rewrite Hpkv. exact Hnrev_vv.
     }
     exists st3, pkt_r, nd_v_r.
     repeat split.
@@ -371,15 +399,15 @@ Qed.
 (** If the coordinator remains completely dead ([CoordDownSteps commit_fn st st'])
     until global time exceeds [st.(sys_time) + LEASE_TTL]:
     1. Every authentic table in [st'.(server).(srv_history)] has expired;
-    2. Every node [v] in [st'] holds an expired local table, falsifying the
-       lease guards of [Step_SendDirect], [Step_SendViaBlindRelay], and
-       [Step_ReceiveDirect];
-    3. Every signed control snapshot in [st'.(net_ctrl)] has expired,
-       falsifying [Step_NodeSync];
-    4. Every signed incremental delta in [st'.(net_deltas)] has expired,
-       falsifying [Step_NodeSyncDelta];
-    5. Consequently, NO [CoordDownStep] from [st'] can modify ANY node's state
-       ([st''.(nodes) = st'.(nodes)]). *)
+    2. Every node [v] holding a local table [Some kt] holds an expired lease
+       ([~ lease_valid st'.(sys_time) kt]), blocking [Step_SendDirect],
+       [Step_SendViaBlindRelay], and [Step_ReceiveDirect];
+    3. Every signed control snapshot and delta has expired, blocking
+       [Step_NodeSync] and [Step_NodeSyncDelta];
+    4. Consequently, NO [CoordDownStep] from [st'] can deliver any new data
+       packet to ANY node, advance any node's [nd_max_epoch], or install any
+       new table (only local reboots or out-of-band revocation merges may still
+       occur). *)
 Theorem coord_outage_fail_closed_after_lease_expiry :
   forall commit_fn st st',
     Reachable commit_fn st ->
@@ -389,23 +417,28 @@ Theorem coord_outage_fail_closed_after_lease_expiry :
        In kt st'.(server).(srv_history) ->
        kt.(kt_expires_at) <= st.(sys_time) + LEASE_TTL /\
        kt.(kt_expires_at) < st'.(sys_time)) /\
-    (forall v nd,
+    (forall v nd kt,
        st'.(nodes) v = Some nd ->
-       nd.(nd_local_table).(kt_expires_at) < st'.(sys_time) /\
-       ~ (st'.(sys_time) <= nd.(nd_local_table).(kt_expires_at))) /\
+       nd.(nd_local_table) = Some kt ->
+       kt.(kt_expires_at) < st'.(sys_time) /\
+       ~ lease_valid st'.(sys_time) kt) /\
     (forall cm,
        In cm st'.(net_ctrl) ->
        cm.(cm_signed) = true ->
        cm.(cm_table).(kt_expires_at) < st'.(sys_time) /\
-       ~ (st'.(sys_time) <= cm.(cm_table).(kt_expires_at))) /\
+       ~ lease_valid st'.(sys_time) cm.(cm_table)) /\
     (forall dm,
        In dm st'.(net_deltas) ->
        dm.(dm_signed) = true ->
        dm.(dm_delta).(kd_expires_at) < st'.(sys_time) /\
        ~ (st'.(sys_time) <= dm.(dm_delta).(kd_expires_at))) /\
-    (forall st'',
+    (forall st'' v nd nd',
        CoordDownStep commit_fn st' st'' ->
-       st''.(nodes) = st'.(nodes)).
+       st'.(nodes) v = Some nd ->
+       st''.(nodes) v = Some nd' ->
+       nd'.(nd_max_epoch) = nd.(nd_max_epoch) /\
+       (nd'.(nd_local_table) = nd.(nd_local_table) \/ nd'.(nd_local_table) = None) /\
+       (forall pkt, In pkt nd'.(nd_delivered) -> In pkt nd.(nd_delivered))).
 Proof.
   intros commit_fn st st' Hreach Hdown Hpast.
   pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
@@ -430,27 +463,29 @@ Proof.
     split; [exact Hle | exact (nat_le_lt_trans _ _ _ Hle Hpast)].
   }
   assert (Hnodes_exp :
-    forall v nd,
+    forall v nd kt,
       st'.(nodes) v = Some nd ->
-      nd.(nd_local_table).(kt_expires_at) < st'.(sys_time) /\
-      ~ (st'.(sys_time) <= nd.(nd_local_table).(kt_expires_at))).
+      nd.(nd_local_table) = Some kt ->
+      kt.(kt_expires_at) < st'.(sys_time) /\
+      ~ lease_valid st'.(sys_time) kt).
   {
-    intros v nd Hnd.
-    destruct (inv_nodes _ _ Hinv' v nd Hnd) as [Hlt_hist _].
-    destruct (Hhist_exp nd.(nd_local_table) Hlt_hist) as [_ Hlt].
-    split; [exact Hlt | exact (nat_lt_not_le _ _ Hlt)].
+    intros v nd kt Hnd Hkt.
+    destruct (inv_nodes _ _ Hinv' v nd Hnd) as [_ [Htab _]].
+    destruct (Htab kt Hkt) as [Hlt_hist _].
+    destruct (Hhist_exp kt Hlt_hist) as [_ Hlt].
+    split; [exact Hlt | intros [_ Hle]; exact (nat_lt_not_le _ _ Hlt Hle)].
   }
   assert (Hctrl_exp :
     forall cm,
       In cm st'.(net_ctrl) ->
       cm.(cm_signed) = true ->
       cm.(cm_table).(kt_expires_at) < st'.(sys_time) /\
-      ~ (st'.(sys_time) <= cm.(cm_table).(kt_expires_at))).
+      ~ lease_valid st'.(sys_time) cm.(cm_table)).
   {
     intros cm Hcm Hsig.
     pose proof (inv_signed_ctrl_in_history _ _ Hinv' cm Hcm Hsig) as Hhist.
     destruct (Hhist_exp cm.(cm_table) Hhist) as [_ Hlt].
-    split; [exact Hlt | exact (nat_lt_not_le _ _ Hlt)].
+    split; [exact Hlt | intros [_ Hle]; exact (nat_lt_not_le _ _ Hlt Hle)].
   }
   assert (Hdelta_exp :
     forall dm,
@@ -461,7 +496,7 @@ Proof.
   {
     intros dm Hdm Hsig.
     destruct (inv_signed_delta_in_history _ _ Hinv' dm Hdm Hsig)
-      as [base [_ [Htarget [_ [_ [Happly _]]]]]].
+      as [base [_ [Htarget [_ [_ [_ [Happly _]]]]]]].
     assert (Heq_exp : dm.(dm_delta).(kd_expires_at) = dm.(dm_target).(kt_expires_at)).
     {
       pose proof (f_equal kt_expires_at Happly) as Hfeq.
@@ -475,8 +510,10 @@ Proof.
   split; [exact Hnodes_exp |].
   split; [exact Hctrl_exp |].
   split; [exact Hdelta_exp |].
-  intros st'' [Hstep Hsrv''].
-  destruct Hstep; simpl in *; try reflexivity.
+  intros st'' v nd nd' [Hstep Hsrv''] Hnd Hnd'.
+  destruct Hstep; simpl in *;
+    try (rewrite Hnd in Hnd'; inversion Hnd'; subst;
+         split; [reflexivity | split; [left; reflexivity | intros pkt0 Hp; exact Hp]]).
   - (* Step_EnrollNode: impossible because srv_epoch strictly increments *)
     exfalso.
     pose proof (f_equal srv_epoch Hsrv'') as Hep.
@@ -494,21 +531,30 @@ Proof.
     exact (proj2 (Hctrl_exp cm H0 H1) H3).
   - (* Step_NodeSyncDelta: impossible because every signed delta expired *)
     exfalso.
-    exact (proj2 (Hdelta_exp dm H0 H1) H4).
+    exact (proj2 (Hdelta_exp dm H1 H2) H6).
+  - (* Step_NodeReboot *)
+    destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+      rewrite H in Hnd. inversion Hnd; subst.
+      simpl. split; [reflexivity | split; [right; reflexivity | intros pkt Hp; contradiction]].
+    + rewrite update_node_neq in Hnd' by exact Hne.
+      rewrite Hnd in Hnd'. inversion Hnd'; subst.
+      split; [reflexivity | split; [left; reflexivity | intros pkt Hp; exact Hp]].
+  - (* Step_MergeRevocation *)
+    destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+      rewrite H in Hnd. inversion Hnd; subst.
+      simpl. split; [reflexivity | split; [left; reflexivity | intros pkt Hp; exact Hp]].
+    + rewrite update_node_neq in Hnd' by exact Hne.
+      rewrite Hnd in Hnd'. inversion Hnd'; subst.
+      split; [reflexivity | split; [left; reflexivity | intros pkt Hp; exact Hp]].
   - (* Step_ReceiveDirect: impossible because every node's local table expired *)
     exfalso.
-    exact (proj2 (Hnodes_exp nid nd H) H1).
+    exact (proj2 (Hnodes_exp nid nd0 local_kt H H0) H2).
 Qed.
 
 (** ** 4. Theorem 3 — Coordinated Recovery *)
 
-(** From ANY reachable state [st] — even after an arbitrary multi-day
-    coordinator outage where every node's lease has expired — once the
-    coordinator recovers with its durable [srv_epoch] intact and executes
-    [Step_RefreshLease] followed by [Step_NodeSync] on active peers [u] and
-    [v] ([u <> v]), both peers immediately obtain fresh non-expired leases and
-    full 2-step direct P2P connectivity ([Step_SendDirect] ->
-    [Step_ReceiveDirect]) is restored. *)
 Theorem coord_recovery_restores_p2p_connectivity :
   forall commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload,
     Reachable commit_fn st ->
@@ -529,10 +575,9 @@ Theorem coord_recovery_restores_p2p_connectivity :
       Step commit_fn st2 st3 /\
       st3.(nodes) u = Some nd_u' /\
       st3.(nodes) v = Some nd_v' /\
-      nd_u'.(nd_local_table) = st3.(server).(srv_table) /\
-      nd_v'.(nd_local_table) = st3.(server).(srv_table) /\
-      st3.(sys_time) <= nd_u'.(nd_local_table).(kt_expires_at) /\
-      st3.(sys_time) <= nd_v'.(nd_local_table).(kt_expires_at) /\
+      nd_u'.(nd_local_table) = Some st3.(server).(srv_table) /\
+      nd_v'.(nd_local_table) = Some st3.(server).(srv_table) /\
+      lease_valid st3.(sys_time) st3.(server).(srv_table) /\
       Step commit_fn st3 st4 /\
       Step commit_fn st4 st5 /\
       st4.(server) = st3.(server) /\
@@ -549,13 +594,8 @@ Proof.
   intros commit_fn st u v nd_u nd_v rec_u rec_v ip_u ip_v payload
     Hreach Huv Hnd_u Hnd_v Hru_in Hru_id Hpku Hrv_in Hrv_id Hpkv Hown_u Hown_v.
   pose proof (SysInv_reachable commit_fn st Hreach) as Hinv.
-  destruct (inv_nodes _ _ Hinv u nd_u Hnd_u) as [Hlu_hist [Hlu_ep _]].
-  destruct (inv_nodes _ _ Hinv v nd_v Hnd_v) as [Hlv_hist [Hlv_ep _]].
-  pose proof (proj1 (Forall_forall _ _) (inv_history_epochs _ _ Hinv) _ Hlu_hist) as Hu_le.
-  pose proof (proj1 (Forall_forall _ _) (inv_history_epochs _ _ Hinv) _ Hlv_hist) as Hv_le.
-  simpl in Hu_le, Hv_le.
-  rewrite Hlu_ep in Hu_le.
-  rewrite Hlv_ep in Hv_le.
+  destruct (inv_nodes _ _ Hinv u nd_u Hnd_u) as [Hu_le _].
+  destruct (inv_nodes _ _ Hinv v nd_v Hnd_v) as [Hv_le _].
   set (new_epoch := S st.(server).(srv_epoch)).
   set (new_table := {|
     kt_epoch := new_epoch;
@@ -583,8 +623,9 @@ Proof.
   set (nd_u' := {|
     nd_id := nd_u.(nd_id);
     nd_pubkey := nd_u.(nd_pubkey);
-    nd_local_table := new_table;
+    nd_local_table := Some new_table;
     nd_max_epoch := new_epoch;
+    nd_rev_set := nd_u.(nd_rev_set);
     nd_delivered := nd_u.(nd_delivered);
   |}).
   set (st2 := {|
@@ -599,8 +640,9 @@ Proof.
   set (nd_v' := {|
     nd_id := nd_v.(nd_id);
     nd_pubkey := nd_v.(nd_pubkey);
-    nd_local_table := new_table;
+    nd_local_table := Some new_table;
     nd_max_epoch := new_epoch;
+    nd_rev_set := nd_v.(nd_rev_set);
     nd_delivered := nd_v.(nd_delivered);
   |}).
   set (st3 := {|
@@ -619,8 +661,8 @@ Proof.
     - exact Hnd_u.
     - simpl. left; reflexivity.
     - reflexivity.
-    - simpl. unfold new_epoch. apply le_n_S. exact Hu_le.
-    - simpl. apply nat_le_add_r.
+    - left. simpl. unfold new_epoch. apply le_n_S. exact Hu_le.
+    - exact (lease_valid_fresh_window st.(sys_time)).
   }
   assert (Hvu : v <> u) by (intro Heq; apply Huv; symmetry; exact Heq).
   assert (Hstep3 : Step commit_fn st2 st3).
@@ -629,8 +671,8 @@ Proof.
     - simpl. rewrite update_node_neq by exact Hvu. exact Hnd_v.
     - simpl. left; reflexivity.
     - reflexivity.
-    - simpl. unfold new_epoch. apply le_n_S. exact Hv_le.
-    - simpl. apply nat_le_add_r.
+    - left. simpl. unfold new_epoch. apply le_n_S. exact Hv_le.
+    - exact (lease_valid_fresh_window st.(sys_time)).
   }
   assert (Hreach3 : Reachable commit_fn st3).
   {
@@ -644,33 +686,26 @@ Proof.
   {
     simpl. rewrite update_node_eq. reflexivity.
   }
-  assert (Hlease3 : st3.(sys_time) <= st3.(server).(srv_table).(kt_expires_at)).
-  {
-    simpl. apply nat_le_add_r.
-  }
+  assert (Hlease3 : lease_valid st3.(sys_time) st3.(server).(srv_table))
+    by exact (lease_valid_fresh_window st.(sys_time)).
   destruct (direct_p2p_connectivity commit_fn st3 u v nd_u' nd_v' rec_u rec_v ip_u ip_v payload
               Hreach3 Hnd_u3 Hnd_v3 Hru_in Hru_id Hpku Hrv_in Hrv_id Hpkv
               eq_refl eq_refl Hlease3 Hown_u Hown_v)
     as [st4 [st5 [pkt [nd_v''
           [Hstep4 [Hstep5 [Hsrv4 [Hsrv5
           [Hsp [Hrp [Hsip [Hdip [Hpay [Hmode [Hnd_v5 Hdel5]]]]]]]]]]]]]]].
+  destruct Hlease3.
   exists st1, st2, st3, st4, st5, nd_u', nd_v', nd_v'', pkt.
   repeat split; assumption.
 Qed.
 
-(** ** 5. Theorem 4 — Stale-Backup Rollback Lockout & Epoch-Bump Recovery *)
+(** ** 5. Theorem 4 — Stale-Backup Rollback Lockout, Honest [BackupRestore] +
+          [BumpEpoch] Recovery, & Exact Revocation Safety Boundary *)
 
-(** If a coordinator is restored from a stale backup at
-    [backup_epoch <= nd.(nd_max_epoch)], the anti-rollback invariant
-    mathematically locks out stale backups:
-    1. No table [kt] with [kt.(kt_epoch) <= backup_epoch] can satisfy the
-       [Step_NodeSync] epoch guard [nd.(nd_max_epoch) < kt.(kt_epoch)];
-    2. Whenever all signed control snapshots and deltas on the network are at
-       or below [backup_epoch], NO [Step] transition can alter node [u]'s
-       installed [nd_local_table] or [nd_max_epoch]. *)
 Theorem stale_backup_blocks_sync :
-  forall commit_fn st u nd backup_epoch,
+  forall commit_fn st u nd local_kt backup_epoch,
     st.(nodes) u = Some nd ->
+    nd.(nd_local_table) = Some local_kt ->
     backup_epoch <= nd.(nd_max_epoch) ->
     (forall cm,
        In cm st.(net_ctrl) ->
@@ -686,148 +721,529 @@ Theorem stale_backup_blocks_sync :
     (forall st' nd',
        Step commit_fn st st' ->
        st'.(nodes) u = Some nd' ->
-       nd'.(nd_local_table) = nd.(nd_local_table) /\
-       nd'.(nd_max_epoch) = nd.(nd_max_epoch)).
+       nd'.(nd_max_epoch) = nd.(nd_max_epoch) /\
+       (nd'.(nd_local_table) = nd.(nd_local_table) \/ nd'.(nd_local_table) = None)).
 Proof.
-  intros commit_fn st u nd backup_epoch Hnd Hbak Hctrl Hdelta.
+  intros commit_fn st u nd local_kt backup_epoch Hnd Hkt Hbak Hctrl Hdelta.
   split.
   - intros kt Hkt_le Hlt.
     exact (nat_lt_not_le _ _ Hlt (nat_le_trans _ _ _ Hkt_le Hbak)).
   - intros st' nd' Hstep Hnd'.
     destruct Hstep; simpl in *;
-      try (rewrite Hnd in Hnd'; inversion Hnd'; subst; split; reflexivity).
+      try (rewrite Hnd in Hnd'; inversion Hnd'; subst; split; [reflexivity | left; reflexivity]).
     + (* Step_EnrollNode *)
       destruct (nat_eq_dec u nid) as [-> | Hne].
       * rewrite H in Hnd. discriminate.
       * rewrite update_node_neq in Hnd' by exact Hne.
-        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; reflexivity.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
     + (* Step_KeyRotate *)
       destruct (nat_eq_dec u nid) as [-> | Hne].
       * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
         rewrite H0 in Hnd. inversion Hnd; subst.
-        simpl. split; reflexivity.
+        simpl. split; [reflexivity | left; reflexivity].
       * rewrite update_node_neq in Hnd' by exact Hne.
-        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; reflexivity.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
     + (* Step_NodeSync *)
       destruct (nat_eq_dec u nid) as [-> | Hne].
       * rewrite H in Hnd. inversion Hnd; subst.
         exfalso.
-        pose proof (Hctrl cm H0 H1) as Hcm_le.
-        exact (nat_lt_not_le _ _ H2 (nat_le_trans _ _ _ Hcm_le Hbak)).
+        destruct H2 as [Hlt | [Hnone _]].
+        -- pose proof (Hctrl cm H0 H1) as Hcm_le.
+           exact (nat_lt_not_le _ _ Hlt (nat_le_trans _ _ _ Hcm_le Hbak)).
+        -- rewrite Hkt in Hnone. discriminate.
       * rewrite update_node_neq in Hnd' by exact Hne.
-        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; reflexivity.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
     + (* Step_NodeSyncDelta *)
       destruct (nat_eq_dec u nid) as [-> | Hne].
       * rewrite H in Hnd. inversion Hnd; subst.
         exfalso.
-        pose proof (Hdelta dm H0 H1) as Hdm_le.
-        exact (nat_lt_not_le _ _ H3 (nat_le_trans _ _ _ Hdm_le Hbak)).
+        pose proof (Hdelta dm H1 H2) as Hdm_le.
+        exact (nat_lt_not_le _ _ H4 (nat_le_trans _ _ _ Hdm_le Hbak)).
       * rewrite update_node_neq in Hnd' by exact Hne.
-        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; reflexivity.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
+    + (* Step_NodeReboot *)
+      destruct (nat_eq_dec u nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst.
+        simpl. split; [reflexivity | right; reflexivity].
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
+    + (* Step_MergeRevocation *)
+      destruct (nat_eq_dec u nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
+        rewrite H in Hnd. inversion Hnd; subst.
+        simpl. split; [reflexivity | left; reflexivity].
+      * rewrite update_node_neq in Hnd' by exact Hne.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
     + (* Step_ReceiveDirect *)
       destruct (nat_eq_dec u nid) as [-> | Hne].
       * rewrite update_node_eq in Hnd'. inversion Hnd'; subst.
         rewrite H in Hnd. inversion Hnd; subst.
-        simpl. split; reflexivity.
+        simpl. split; [reflexivity | left; reflexivity].
       * rewrite update_node_neq in Hnd' by exact Hne.
-        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; reflexivity.
+        rewrite Hnd in Hnd'. inversion Hnd'; subst. split; [reflexivity | left; reflexivity].
 Qed.
 
-(** Conversely, if the recovered coordinator bumps [srv_epoch] strictly above
-    [nd.(nd_max_epoch)] and issues a fresh signed table with
-    [st.(sys_time) <= recovered_table.(kt_expires_at)], [Step_NodeSync]
-    immediately succeeds and installs the recovered table. *)
-Theorem epoch_bump_unblocks_sync :
-  forall commit_fn st u nd recovered_epoch recovered_table,
-    st.(nodes) u = Some nd ->
-    st.(server).(srv_epoch) = recovered_epoch ->
-    st.(server).(srv_table) = recovered_table ->
-    recovered_table.(kt_epoch) = recovered_epoch ->
-    nd.(nd_max_epoch) < recovered_epoch ->
-    st.(sys_time) <= recovered_table.(kt_expires_at) ->
-    In {| cm_signed := true; cm_table := recovered_table |} st.(net_ctrl) ->
-    exists st' nd',
-      Step commit_fn st st' /\
-      st'.(nodes) u = Some nd' /\
-      nd'.(nd_local_table) = recovered_table /\
-      nd'.(nd_max_epoch) = recovered_epoch /\
-      st'.(sys_time) <= nd'.(nd_local_table).(kt_expires_at).
-Proof.
-  intros commit_fn st u nd recovered_epoch recovered_table
-    Hnd _ _ Hkt_ep Hlt Hlease Hcm.
-  set (cm := {| cm_signed := true; cm_table := recovered_table |}).
-  set (nd' := {|
-    nd_id := nd.(nd_id);
-    nd_pubkey := nd.(nd_pubkey);
-    nd_local_table := recovered_table;
-    nd_max_epoch := recovered_table.(kt_epoch);
-    nd_delivered := nd.(nd_delivered);
-  |}).
-  set (st' := {|
+(** Explicit operational model of coordinator [BackupRestore] + [BumpEpoch]:
+    restores [bak_srv.(srv_table).(kt_entries)] and [bak_srv.(srv_revoked)],
+    bumps the server epoch to [bumped_epoch] with a fresh lease
+    [[now, now + LEASE_TTL]], and publishes the newly signed snapshot onto
+    [net_ctrl]. *)
+Definition restore_and_bump_table
+    (bak_srv : ServerState) (bumped_epoch now : nat) : KeyTable := {|
+  kt_epoch := bumped_epoch;
+  kt_issued_at := now;
+  kt_expires_at := now + LEASE_TTL;
+  kt_entries := bak_srv.(srv_table).(kt_entries);
+|}.
+
+Definition restore_and_bump_server
+    (bak_srv : ServerState) (bumped_epoch now : nat) : ServerState :=
+  let tab := restore_and_bump_table bak_srv bumped_epoch now in
+  {|
+    srv_epoch := bumped_epoch;
+    srv_table := tab;
+    srv_revoked := bak_srv.(srv_revoked);
+    srv_ever_keys := bak_srv.(srv_ever_keys);
+    srv_history := tab :: bak_srv.(srv_history);
+  |}.
+
+Definition restore_and_bump_sys
+    (st : SysState) (bak_srv : ServerState) (bumped_epoch : nat) : SysState :=
+  let tab := restore_and_bump_table bak_srv bumped_epoch st.(sys_time) in
+  {|
     sys_time := st.(sys_time);
-    server := st.(server);
-    nodes := update_node st.(nodes) u nd';
-    net_ctrl := st.(net_ctrl);
+    server := restore_and_bump_server bak_srv bumped_epoch st.(sys_time);
+    nodes := st.(nodes);
+    net_ctrl := {| cm_signed := true; cm_table := tab |} :: st.(net_ctrl);
     net_deltas := st.(net_deltas);
     net_data := st.(net_data);
     net_relay := st.(net_relay);
+  |}.
+
+(** Executing [BackupRestore] + [BumpEpoch] to [bumped_epoch > nd.(nd_max_epoch)]
+    immediately unblocks [Step_NodeSync] on node [u] and installs the bumped
+    table with a fresh valid lease. *)
+Theorem epoch_bump_unblocks_sync :
+  forall commit_fn st bak_srv u nd bumped_epoch,
+    st.(nodes) u = Some nd ->
+    nd.(nd_max_epoch) < bumped_epoch ->
+    let st_bumped := restore_and_bump_sys st bak_srv bumped_epoch in
+    let bumped_table := restore_and_bump_table bak_srv bumped_epoch st.(sys_time) in
+    exists st' nd',
+      Step commit_fn st_bumped st' /\
+      st'.(nodes) u = Some nd' /\
+      nd'.(nd_local_table) = Some bumped_table /\
+      nd'.(nd_max_epoch) = bumped_epoch /\
+      nd'.(nd_rev_set) = nd.(nd_rev_set) /\
+      lease_valid st'.(sys_time) bumped_table.
+Proof.
+  intros commit_fn st bak_srv u nd bumped_epoch Hnd Hlt st_bumped bumped_table.
+  set (cm := {| cm_signed := true; cm_table := bumped_table |}).
+  set (nd' := {|
+    nd_id := nd.(nd_id);
+    nd_pubkey := nd.(nd_pubkey);
+    nd_local_table := Some bumped_table;
+    nd_max_epoch := bumped_epoch;
+    nd_rev_set := nd.(nd_rev_set);
+    nd_delivered := nd.(nd_delivered);
+  |}).
+  set (st' := {|
+    sys_time := st_bumped.(sys_time);
+    server := st_bumped.(server);
+    nodes := update_node st_bumped.(nodes) u nd';
+    net_ctrl := st_bumped.(net_ctrl);
+    net_deltas := st_bumped.(net_deltas);
+    net_data := st_bumped.(net_data);
+    net_relay := st_bumped.(net_relay);
   |}).
   exists st', nd'.
   repeat split.
   - eapply Step_NodeSync with (nid := u) (nd := nd) (cm := cm).
     + exact Hnd.
-    + exact Hcm.
+    + simpl. left; reflexivity.
     + reflexivity.
-    + simpl. rewrite Hkt_ep. exact Hlt.
-    + simpl. exact Hlease.
+    + left. simpl. exact Hlt.
+    + exact (lease_valid_fresh_window st.(sys_time)).
   - simpl. rewrite update_node_eq. reflexivity.
-  - simpl. exact Hkt_ep.
-  - simpl. exact Hlease.
+  - exact (proj1 (lease_valid_fresh_window st.(sys_time))).
+  - exact (proj2 (lease_valid_fresh_window st.(sys_time))).
 Qed.
 
-(** ** 6. Theorem 5 — Out-of-Band CRDT Revocation During Coordinator Outage *)
+(** Honest Revocation Safety Boundary across [BackupRestore] + [BumpEpoch]:
+    1. **Sufficiency (Safety holds):** After restoring [bak_srv], bumping epoch
+       to [bumped_epoch > nd.(nd_max_epoch)], and syncing node [v] to
+       [bumped_table], if EITHER:
+         (a) the restored backup retains the revocation
+             ([lookup_by_key bak_srv.(srv_table) pk = None]), OR
+         (b) endpoint [v] preserved the signed revocation certificate in its
+             local durable [nd_rev_set] ([gset_revoked nd.(nd_rev_set) pk]),
+       then NO [Step] from the post-sync state can deliver any new packet from
+       [pk] to [v] (and [v] cannot send packets to [pk] either)!
+    2. **Counterexample Witness (Stale Backup Caveat):** Conversely, if a stale
+       backup STILL contains the revoked peer [pk] AND endpoint [v] does NOT
+       hold [pk] in [nd_rev_set], then after [BackupRestore] + [BumpEpoch] +
+       [Step_NodeSync], a packet from the previously-revoked key [pk] **CAN BE
+       DELIVERED** via [Step_ReceiveDirect] (explicitly witnessed below)! *)
+Theorem backup_restore_bump_revocation_safety :
+  forall commit_fn,
+    (* Part 1: Sufficiency of (retained revocation in backup \/ durable nd_rev_set) *)
+    (forall st bak_srv bumped_epoch v nd st_sync nd_sync pk,
+       st.(nodes) v = Some nd ->
+       let st_bumped := restore_and_bump_sys st bak_srv bumped_epoch in
+       let bumped_table := restore_and_bump_table bak_srv bumped_epoch st.(sys_time) in
+       st_sync.(nodes) v = Some nd_sync ->
+       nd_sync.(nd_local_table) = Some bumped_table ->
+       nd_sync.(nd_rev_set) = nd.(nd_rev_set) ->
+       (lookup_by_key bak_srv.(srv_table) pk = None \/
+        gset_revoked nd.(nd_rev_set) pk) ->
+       forall st_next nd_next pkt,
+         Step commit_fn st_sync st_next ->
+         st_next.(nodes) v = Some nd_next ->
+         pkt.(dp_sender_pk) = pk ->
+         In pkt nd_next.(nd_delivered) ->
+         In pkt nd_sync.(nd_delivered)) /\
+    (* Part 2: Concrete counterexample witness when stale backup drops revocations
+       and endpoint lacks nd_rev_set *)
+    (exists pre_crash bak_srv bumped_epoch v nd_v pk rec_pk pkt st_sync st_del nd_del,
+       In (pk, 3, 0) pre_crash.(server).(srv_revoked) /\
+       pre_crash.(nodes) v = Some nd_v /\
+       ~ gset_revoked nd_v.(nd_rev_set) pk /\
+       lookup_by_key bak_srv.(srv_table) pk = Some rec_pk /\
+       nd_v.(nd_max_epoch) < bumped_epoch /\
+       pkt.(dp_sender_pk) = pk /\
+       ~ In pkt nd_v.(nd_delivered) /\
+       Step commit_fn (restore_and_bump_sys pre_crash bak_srv bumped_epoch) st_sync /\
+       Step commit_fn st_sync st_del /\
+       st_del.(nodes) v = Some nd_del /\
+       In pkt nd_del.(nd_delivered)).
+Proof.
+  intro commit_fn.
+  split.
+  - (* Part 1: Sufficiency *)
+    intros st bak_srv bumped_epoch v nd st_sync nd_sync pk
+      _ st_bumped bumped_table Hnd_s Htab_s Hrev_s Hcond st_next nd_next pkt
+      Hstep Hnd_n Hpk Hin_n.
+    destruct Hstep; simpl in *;
+      try (rewrite Hnd_s in Hnd_n; inversion Hnd_n; subst; exact Hin_n).
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite H in Hnd_s. discriminate.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        rewrite H0 in Hnd_s. inversion Hnd_s; subst. exact Hin_n.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        rewrite H in Hnd_s. inversion Hnd_s; subst. exact Hin_n.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        rewrite H in Hnd_s. inversion Hnd_s; subst. exact Hin_n.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        simpl in Hin_n. contradiction.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        rewrite H in Hnd_s. inversion Hnd_s; subst. exact Hin_n.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+    + (* Step_ReceiveDirect *)
+      destruct (nat_eq_dec v nid) as [-> | Hne].
+      * rewrite update_node_eq in Hnd_n. inversion Hnd_n; subst.
+        rewrite H in Hnd_s. inversion Hnd_s; subst.
+        destruct Hin_n as [<- | Hin_old]; [| exact Hin_old].
+        exfalso.
+        rewrite Htab_s in H0. inversion H0; subst local_kt.
+        destruct Hcond as [Hnone | Hgset].
+        -- unfold bumped_table, restore_and_bump_table, lookup_by_key in H5.
+           simpl in H5. unfold lookup_by_key in Hnone.
+           rewrite Hnone in H5. discriminate.
+        -- apply H3. rewrite Hrev_s. exact Hgset.
+      * rewrite update_node_neq in Hnd_n by exact Hne.
+        rewrite Hnd_s in Hnd_n. inversion Hnd_n; subst. exact Hin_n.
+  - (* Part 2: Concrete counterexample witness *)
+    set (ip1 := ipv4 10 253 0 1).
+    set (ip2 := ipv4 10 253 0 2).
+    set (rec1 := {|
+      pr_node := 1;
+      pr_pubkey := 100;
+      pr_mgmt_ip := ip1;
+      pr_client_ips := [];
+      pr_underlay := 1;
+      pr_mlkem_commit := None;
+      pr_mlkem_key := None;
+    |}).
+    set (rec2 := {|
+      pr_node := 2;
+      pr_pubkey := 200;
+      pr_mgmt_ip := ip2;
+      pr_client_ips := [];
+      pr_underlay := 2;
+      pr_mlkem_commit := None;
+      pr_mlkem_key := None;
+    |}).
+    set (bak_tab := {|
+      kt_epoch := 2;
+      kt_issued_at := 0;
+      kt_expires_at := LEASE_TTL;
+      kt_entries := [rec1; rec2];
+    |}).
+    set (live_tab := {|
+      kt_epoch := 3;
+      kt_issued_at := 0;
+      kt_expires_at := LEASE_TTL;
+      kt_entries := [rec2];
+    |}).
+    set (bak_srv := {|
+      srv_epoch := 2;
+      srv_table := bak_tab;
+      srv_revoked := [];
+      srv_ever_keys := [100; 200];
+      srv_history := [bak_tab; empty_key_table];
+    |}).
+    set (live_srv := {|
+      srv_epoch := 3;
+      srv_table := live_tab;
+      srv_revoked := [(100, 3, 0)];
+      srv_ever_keys := [100; 200];
+      srv_history := [live_tab; bak_tab; empty_key_table];
+    |}).
+    set (nd_v := {|
+      nd_id := 2;
+      nd_pubkey := 200;
+      nd_local_table := Some live_tab;
+      nd_max_epoch := 3;
+      nd_rev_set := [];
+      nd_delivered := [];
+    |}).
+    set (pkt := {|
+      dp_sender_pk := 100;
+      dp_receiver_pk := 200;
+      dp_src_ip := ip1;
+      dp_dst_ip := ip2;
+      dp_payload := 42;
+      dp_mode := DirectP2P;
+    |}).
+    set (pre_crash := {|
+      sys_time := 1;
+      server := live_srv;
+      nodes := update_node (fun _ => None) 2 nd_v;
+      net_ctrl := [];
+      net_deltas := [];
+      net_data := [pkt];
+      net_relay := [];
+    |}).
+    set (bumped_epoch := 4).
+    set (st_bumped := restore_and_bump_sys pre_crash bak_srv bumped_epoch).
+    set (bumped_tab := restore_and_bump_table bak_srv bumped_epoch pre_crash.(sys_time)).
+    set (nd_sync := {|
+      nd_id := 2;
+      nd_pubkey := 200;
+      nd_local_table := Some bumped_tab;
+      nd_max_epoch := 4;
+      nd_rev_set := [];
+      nd_delivered := [];
+    |}).
+    set (st_sync := {|
+      sys_time := st_bumped.(sys_time);
+      server := st_bumped.(server);
+      nodes := update_node st_bumped.(nodes) 2 nd_sync;
+      net_ctrl := st_bumped.(net_ctrl);
+      net_deltas := st_bumped.(net_deltas);
+      net_data := st_bumped.(net_data);
+      net_relay := st_bumped.(net_relay);
+    |}).
+    set (nd_del := {|
+      nd_id := 2;
+      nd_pubkey := 200;
+      nd_local_table := Some bumped_tab;
+      nd_max_epoch := 4;
+      nd_rev_set := [];
+      nd_delivered := [pkt];
+    |}).
+    set (st_del := {|
+      sys_time := st_sync.(sys_time);
+      server := st_sync.(server);
+      nodes := update_node st_sync.(nodes) 2 nd_del;
+      net_ctrl := st_sync.(net_ctrl);
+      net_deltas := st_sync.(net_deltas);
+      net_data := st_sync.(net_data);
+      net_relay := st_sync.(net_relay);
+    |}).
+    exists pre_crash, bak_srv, bumped_epoch, 2, nd_v, 100, rec1, pkt, st_sync, st_del, nd_del.
+    repeat split.
+    + left; reflexivity.
+    + intros [e [t Hin]]. contradiction.
+    + apply nat_leb_le; reflexivity.
+    + intro H; contradiction.
+    + eapply Step_NodeSync
+        with (nid := 2) (nd := nd_v)
+             (cm := {| cm_signed := true; cm_table := bumped_tab |}).
+      * simpl. reflexivity.
+      * simpl. left; reflexivity.
+      * reflexivity.
+      * left. simpl. apply nat_leb_le; reflexivity.
+      * exact (lease_valid_fresh_window 1).
+    + eapply Step_ReceiveDirect
+        with (nid := 2) (nd := nd_sync) (local_kt := bumped_tab)
+             (pkt := pkt) (sender_rec := rec1) (self_rec := rec2).
+      * simpl. reflexivity.
+      * reflexivity.
+      * simpl. left; reflexivity.
+      * exact (lease_valid_fresh_window 1).
+      * intros [e [t Hin]]. contradiction.
+      * reflexivity.
+      * reflexivity.
+      * left; reflexivity.
+      * reflexivity.
+      * left; reflexivity.
+      * intros [e [t Hin]]. contradiction.
+    + simpl. left; reflexivity.
+Qed.
 
-(** Even while the coordinator is completely dead ([CoordDownSteps]) and before
-    a peer's local [LEASE_TTL] expires (even while its local [KeyTable] is still
-    at a stale epoch [< e_rev]), merging a previously coordinator-signed
-    [RevCert] into the peer's [RevocationGSet] immediately blocks all packets
-    from the revoked key — and keeps it permanently blocked across all further
-    CRDT gossip merges. *)
+(** ** 6. Theorem 5 — Out-of-Band CRDT Revocation Directly on [Reachable] [SysState] *)
+
+(** Even while the coordinator is completely dead ([CoordDownSteps]), before
+    a peer's local [LEASE_TTL] expires, and even while its local [KeyTable] is
+    still at a stale epoch [< e_rev] that still contains [pk]:
+    1. Executing [Step_MergeRevocation] with a gossip payload carrying the
+       coordinator-signed [RevCert] is a valid [CoordDownStep] preserving
+       [Reachable] and [st''.(server) = st.(server)];
+    2. Across ALL subsequent states [st_fut] reachable via ANY [Steps]
+       (including further [CoordDownSteps], [Step_NodeReboot], and additional
+       CRDT merges), [gset_revoked nd_fut.(nd_rev_set) pk] holds permanently;
+    3. Consequently, NO [Step] from [st_fut] can deliver ANY new packet from
+       [pk] to [v] ([Step_ReceiveDirect] is strictly blocked even with a stale
+       unexpired [nd_local_table] during the coordinator outage!), and [v]
+       cannot send packets to [pk]. *)
 Theorem outage_crdt_revocation_still_enforced :
-  forall commit_fn st st' pk e_rev t_rev v nd peer_rev_set gossip_rev_set,
+  forall commit_fn st st' pk e_rev t_rev v nd gossip,
     Reachable commit_fn st ->
     In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
     CoordDownSteps commit_fn st st' ->
     st'.(nodes) v = Some nd ->
-    In (mkRevCert pk e_rev t_rev true) gossip_rev_set ->
-    let merged := gset_merge peer_rev_set gossip_rev_set in
-    Reachable commit_fn st' /\
-    st'.(server) = st.(server) /\
-    In (pk, e_rev, t_rev) st'.(server).(srv_revoked) /\
-    gset_revoked merged pk /\
-    (forall ip, ~ packet_allowed_with_gset nd.(nd_local_table) merged pk ip) /\
-    (forall extra_gossip ip,
-       ~ packet_allowed_with_gset nd.(nd_local_table)
-           (gset_merge merged extra_gossip) pk ip).
+    In (mkRevCert pk e_rev t_rev true) gossip ->
+    (forall pk' e' t',
+       In (mkRevCert pk' e' t' true) gossip ->
+       In (pk', e', t') st'.(server).(srv_revoked)) ->
+    exists st'' nd'',
+      CoordDownStep commit_fn st' st'' /\
+      Reachable commit_fn st'' /\
+      st''.(server) = st.(server) /\
+      st''.(nodes) v = Some nd'' /\
+      nd''.(nd_local_table) = nd.(nd_local_table) /\
+      nd''.(nd_max_epoch) = nd.(nd_max_epoch) /\
+      gset_revoked nd''.(nd_rev_set) pk /\
+      (forall st_fut,
+         Steps commit_fn st'' st_fut ->
+         exists nd_fut,
+           st_fut.(nodes) v = Some nd_fut /\
+           gset_revoked nd_fut.(nd_rev_set) pk /\
+           (forall st_next nd_next pkt,
+              Step commit_fn st_fut st_next ->
+              st_next.(nodes) v = Some nd_next ->
+              pkt.(dp_sender_pk) = pk ->
+              In pkt nd_next.(nd_delivered) ->
+              In pkt nd_fut.(nd_delivered))).
 Proof.
-  intros commit_fn st st' pk e_rev t_rev v nd peer_rev_set gossip_rev_set
-    Hreach Hrev Hdown Hnd Hcert merged.
+  intros commit_fn st st' pk e_rev t_rev v nd gossip
+    Hreach Hrev Hdown Hnd Hcert Hgossip_auth.
   pose proof (coord_down_steps_reachable commit_fn st st' Hreach Hdown) as Hreach'.
   pose proof (coord_down_steps_preserve_server commit_fn st st' Hdown) as Hsrv_eq.
-  assert (Hrev_merged : gset_revoked merged pk).
+  set (nd'' := {|
+    nd_id := nd.(nd_id);
+    nd_pubkey := nd.(nd_pubkey);
+    nd_local_table := nd.(nd_local_table);
+    nd_max_epoch := nd.(nd_max_epoch);
+    nd_rev_set := gset_merge nd.(nd_rev_set) gossip;
+    nd_delivered := nd.(nd_delivered);
+  |}).
+  set (st'' := {|
+    sys_time := st'.(sys_time);
+    server := st'.(server);
+    nodes := update_node st'.(nodes) v nd'';
+    net_ctrl := st'.(net_ctrl);
+    net_deltas := st'.(net_deltas);
+    net_data := st'.(net_data);
+    net_relay := st'.(net_relay);
+  |}).
+  assert (Hstep_merge : Step commit_fn st' st'').
   {
-    exists e_rev, t_rev.
-    unfold merged, gset_merge.
-    apply in_app_iff. right; exact Hcert.
+    eapply Step_MergeRevocation with (nid := v) (nd := nd) (gossip := gossip);
+      [exact Hnd | exact Hgossip_auth].
   }
-  split; [exact Hreach' |].
-  split; [exact Hsrv_eq |].
-  split; [rewrite Hsrv_eq; exact Hrev |].
-  split; [exact Hrev_merged |].
-  split.
-  - intros ip [_ Hnot_rev].
-    exact (Hnot_rev Hrev_merged).
-  - intros extra_gossip ip [_ Hnot_rev].
-    apply Hnot_rev.
-    exact (gset_revocation_monotone merged extra_gossip pk Hrev_merged).
+  assert (Hdown_merge : CoordDownStep commit_fn st' st'')
+    by (split; [exact Hstep_merge | reflexivity]).
+  assert (Hreach'' : Reachable commit_fn st'')
+    by exact (Steps_Snoc commit_fn init_state st' st'' Hreach' Hstep_merge).
+  assert (Hnd'' : st''.(nodes) v = Some nd'')
+    by (simpl; rewrite update_node_eq; reflexivity).
+  assert (Hcert_in'' : In (mkRevCert pk e_rev t_rev true) nd''.(nd_rev_set)).
+  {
+    simpl. unfold gset_merge. apply in_app_iff. right; exact Hcert.
+  }
+  exists st'', nd''.
+  split; [exact Hdown_merge |].
+  split; [exact Hreach'' |].
+  split; [simpl; exact Hsrv_eq |].
+  split; [exact Hnd'' |].
+  split; [reflexivity |].
+  split; [reflexivity |].
+  split; [exists e_rev, t_rev; exact Hcert_in'' |].
+  intros st_fut Hsteps_fut.
+  destruct (node_rev_set_monotone commit_fn st'' st_fut v nd'' Hsteps_fut Hnd'')
+    as [nd_fut [Hnd_fut Hsub_rev]].
+  assert (Hrev_fut : gset_revoked nd_fut.(nd_rev_set) pk)
+    by (exists e_rev, t_rev; exact (Hsub_rev _ Hcert_in'')).
+  exists nd_fut.
+  split; [exact Hnd_fut |].
+  split; [exact Hrev_fut |].
+  intros st_next nd_next pkt Hstep Hnd_next Hpk Hin_next.
+  destruct Hstep; simpl in *;
+    try (rewrite Hnd_fut in Hnd_next; inversion Hnd_next; subst; exact Hin_next).
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite H in Hnd_fut. discriminate.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      rewrite H0 in Hnd_fut. inversion Hnd_fut; subst. exact Hin_next.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      rewrite H in Hnd_fut. inversion Hnd_fut; subst. exact Hin_next.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      rewrite H in Hnd_fut. inversion Hnd_fut; subst. exact Hin_next.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      simpl in Hin_next. contradiction.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      rewrite H in Hnd_fut. inversion Hnd_fut; subst. exact Hin_next.
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
+  - (* Step_ReceiveDirect: blocked by nd_rev_set even with stale unexpired nd_local_table! *)
+    destruct (nat_eq_dec v nid) as [-> | Hne].
+    + rewrite update_node_eq in Hnd_next. inversion Hnd_next; subst.
+      rewrite H in Hnd_fut. inversion Hnd_fut; subst.
+      destruct Hin_next as [<- | Hin_old]; [| exact Hin_old].
+      exfalso. exact (H3 Hrev_fut).
+    + rewrite update_node_neq in Hnd_next by exact Hne.
+      rewrite Hnd_fut in Hnd_next. inversion Hnd_next; subst. exact Hin_next.
 Qed.

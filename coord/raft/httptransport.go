@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +26,10 @@ const (
 
 	maxStepBodyBytes   = 4 << 20 // 4 MiB
 	defaultHTTPTimeout = 2 * time.Second
+
+	spiffeTrustDomain = "retrocomp.network"
+	spiffeCoordPrefix = "/coord/"
+	spiffeNodePrefix  = "/node/"
 )
 
 // HTTPTransportConfig configures an HTTPTransport for peer-to-peer Raft
@@ -38,15 +44,26 @@ type HTTPTransportConfig struct {
 	// Timeout bounds outbound HTTP requests when the caller's context does not
 	// set an earlier deadline. Defaults to 2s when zero.
 	Timeout time.Duration
+	// PeerCertVerifier optionally verifies an inbound TLS client leaf
+	// certificate against msg.GetFrom(). When nil, VerifyCoordPeerCert is used
+	// to require URI SAN spiffe://retrocomp.network/coord/<from>.
+	PeerCertVerifier func(cert *x509.Certificate, from NodeID) error
+	// RequirePeerCert enforces that inbound requests on Handler carry a
+	// verified TLS peer certificate (403 Forbidden otherwise). Also enforced
+	// automatically whenever PeerCertVerifier is non-nil or ClientTLS carries
+	// a client certificate.
+	RequirePeerCert bool
 }
 
 // HTTPTransport implements Transport over standard-library net/http with
 // protobuf-encoded raftpb.Message payloads and optional TLS 1.3 / mTLS. It is
 // safe for concurrent use.
 type HTTPTransport struct {
-	peerAddrs map[NodeID]string
-	transport *http.Transport
-	client    *http.Client
+	peerAddrs        map[NodeID]string
+	transport        *http.Transport
+	client           *http.Client
+	peerCertVerifier func(*x509.Certificate, NodeID) error
+	requirePeerCert  bool
 }
 
 var _ Transport = (*HTTPTransport)(nil)
@@ -95,6 +112,8 @@ func NewHTTPTransport(cfg HTTPTransportConfig) (*HTTPTransport, error) {
 		ExpectContinueTimeout: time.Second,
 	}
 
+	requirePeerCert := cfg.RequirePeerCert || cfg.PeerCertVerifier != nil || (tlsCfg != nil && len(tlsCfg.Certificates) > 0)
+
 	return &HTTPTransport{
 		peerAddrs: addrs,
 		transport: tr,
@@ -102,6 +121,8 @@ func NewHTTPTransport(cfg HTTPTransportConfig) (*HTTPTransport, error) {
 			Transport: tr,
 			Timeout:   timeout,
 		},
+		peerCertVerifier: cfg.PeerCertVerifier,
+		requirePeerCert:  requirePeerCert,
 	}, nil
 }
 
@@ -125,6 +146,11 @@ func (t *HTTPTransport) Handler(node *Node) http.Handler {
 			http.Error(w, "raft node unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		hasVerifiedPeerCert := r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0
+		if t.requirePeerCert && !hasVerifiedPeerCert {
+			http.Error(w, "verified client certificate required", http.StatusForbidden)
+			return
+		}
 
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxStepBodyBytes+1))
 		if err != nil {
@@ -140,6 +166,21 @@ func (t *HTTPTransport) Handler(node *Node) http.Handler {
 		if err := proto.Unmarshal(raw, &msg); err != nil {
 			http.Error(w, fmt.Sprintf("decode protobuf message: %v", err), http.StatusBadRequest)
 			return
+		}
+
+		if r.TLS != nil && (t.requirePeerCert || len(r.TLS.PeerCertificates) > 0 || len(r.TLS.VerifiedChains) > 0) {
+			if !hasVerifiedPeerCert {
+				http.Error(w, "verified client certificate required", http.StatusForbidden)
+				return
+			}
+			verifier := t.peerCertVerifier
+			if verifier == nil {
+				verifier = VerifyCoordPeerCert
+			}
+			if err := verifier(r.TLS.VerifiedChains[0][0], NodeID(msg.GetFrom())); err != nil {
+				http.Error(w, fmt.Sprintf("peer certificate unauthorized: %v", err), http.StatusForbidden)
+				return
+			}
 		}
 
 		if err := node.Step(r.Context(), &msg); err != nil {
@@ -193,6 +234,49 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024)) // Best-effort error detail.
 		return fmt.Errorf("raft: peer %d %s returned HTTP %d: %s", target, StepPath, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+	}
+	return nil
+}
+
+// VerifyCoordPeerCert validates that cert carries exactly one coordinator
+// SPIFFE URI SAN (spiffe://retrocomp.network/coord/<from>) matching from and
+// does not carry an endpoint /node/ SPIFFE URI.
+func VerifyCoordPeerCert(cert *x509.Certificate, from NodeID) error {
+	if cert == nil {
+		return errors.New("raft: peer certificate is nil")
+	}
+	if from == 0 {
+		return errors.New("raft: message sender ID must be non-zero")
+	}
+
+	var matchedID uint64
+	var coordMatches int
+	for _, u := range cert.URIs {
+		if u == nil || u.Scheme != "spiffe" || u.Host != spiffeTrustDomain {
+			continue
+		}
+		if strings.HasPrefix(u.Path, spiffeNodePrefix) {
+			return fmt.Errorf("raft: endpoint certificate %q is not authorized for Raft peer RPCs", u.String())
+		}
+		if !strings.HasPrefix(u.Path, spiffeCoordPrefix) {
+			continue
+		}
+		rawID := strings.TrimPrefix(u.Path, spiffeCoordPrefix)
+		id, err := strconv.ParseUint(rawID, 10, 64)
+		if err != nil || id == 0 || strconv.FormatUint(id, 10) != rawID {
+			return fmt.Errorf("raft: invalid coordinator SPIFFE URI %q", u.String())
+		}
+		coordMatches++
+		if coordMatches > 1 {
+			return errors.New("raft: certificate contains multiple coordinator SPIFFE URIs")
+		}
+		matchedID = id
+	}
+	if coordMatches != 1 {
+		return errors.New("raft: certificate missing coordinator SPIFFE URI spiffe://retrocomp.network/coord/<id>")
+	}
+	if matchedID != uint64(from) {
+		return fmt.Errorf("raft: certificate coordinator ID %d does not match message sender %d", matchedID, from)
 	}
 	return nil
 }

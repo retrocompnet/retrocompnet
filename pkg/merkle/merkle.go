@@ -449,7 +449,7 @@ func SignMerkleRoot(signer *keytable.SignerV1, tree *Tree, issuedAt, expiresAt i
 	if tree == nil {
 		return nil, ErrNilTree
 	}
-	if expiresAt < issuedAt {
+	if expiresAt <= issuedAt {
 		return nil, fmt.Errorf("%w: issued=%d expires=%d", keytable.ErrInvalidLease, issuedAt, expiresAt)
 	}
 	if tree.LeafCount() > math.MaxUint32 {
@@ -486,7 +486,7 @@ func VerifyMerkleRoot(verifier *keytable.Verifier, smr *SignedMerkleRoot, now ti
 	if smr == nil {
 		return ErrNilSignedRoot
 	}
-	if smr.ExpiresAtUnix < smr.IssuedAtUnix {
+	if smr.ExpiresAtUnix <= smr.IssuedAtUnix {
 		return fmt.Errorf("%w: issued=%d expires=%d", keytable.ErrInvalidLease, smr.IssuedAtUnix, smr.ExpiresAtUnix)
 	}
 	if now.Unix() > smr.ExpiresAtUnix {
@@ -606,11 +606,16 @@ func ReconcileAntiEntropy(
 		return nil, 0, err
 	}
 
+	var lastSeenEpoch uint64
+	if localKT != nil {
+		lastSeenEpoch = localKT.Epoch
+	}
+	if ihave.Root.Epoch <= lastSeenEpoch {
+		return nil, 0, fmt.Errorf("%w: remote=%d local=%d", keytable.ErrEpochRollback, ihave.Root.Epoch, lastSeenEpoch)
+	}
+
 	var localTree *Tree
 	if localKT != nil {
-		if ihave.Root.Epoch < localKT.Epoch {
-			return nil, 0, fmt.Errorf("%w: remote=%d local=%d", keytable.ErrEpochRollback, ihave.Root.Epoch, localKT.Epoch)
-		}
 		var err error
 		localTree, err = BuildFromKeyTable(localKT)
 		if err != nil {

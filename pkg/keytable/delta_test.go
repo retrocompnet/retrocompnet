@@ -400,4 +400,39 @@ func TestComputeAndApplyDeltaValidationErrors(t *testing.T) {
 	if _, err := keytable.ApplyDelta(base, badOverlap); !errors.Is(err, keytable.ErrInvalidDelta) {
 		t.Errorf("ApplyDelta(overlap upsert+remove) error = %v, want %v", err, keytable.ErrInvalidDelta)
 	}
+
+	// Zero-duration and inverted leases must fail validation, apply, and signing.
+	signer, err := keytable.GenerateSignerV1("coord-delta-lease-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		issuedAt  int64
+		expiresAt int64
+	}{
+		{name: "zero_duration_lease", issuedAt: 100, expiresAt: 100},
+		{name: "inverted_lease", issuedAt: 200, expiresAt: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			badLease := &rcnpb.KeyTableDelta{
+				BaseEpoch:       5,
+				NewEpoch:        6,
+				IssuedAtUnix:    tc.issuedAt,
+				ExpiresAtUnix:   tc.expiresAt,
+				SuiteVersion:    rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+				FullTableSha384: make([]byte, 48),
+			}
+			if err := keytable.ValidateKeyTableDelta(badLease); !errors.Is(err, keytable.ErrInvalidLease) {
+				t.Errorf("ValidateKeyTableDelta(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidLease)
+			}
+			if _, err := keytable.ApplyDelta(base, badLease); !errors.Is(err, keytable.ErrInvalidLease) {
+				t.Errorf("ApplyDelta(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidLease)
+			}
+			if _, err := signer.SignKeyTableDelta(badLease); !errors.Is(err, keytable.ErrInvalidLease) {
+				t.Errorf("SignKeyTableDelta(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidLease)
+			}
+		})
+	}
 }

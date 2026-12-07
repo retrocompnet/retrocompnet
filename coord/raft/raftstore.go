@@ -122,6 +122,7 @@ type raftUnderlay struct {
 type raftCommand struct {
 	Kind          raftCommandKind `json:"kind"`
 	OriginNodeID  NodeID          `json:"origin_node_id,omitempty"`
+	SessionID     uint64          `json:"session_id,omitempty"`
 	CommandSeq    uint64          `json:"command_seq,omitempty"`
 	AppliedAtUnix int64           `json:"applied_at_unix"`
 
@@ -149,6 +150,13 @@ type applyResult struct {
 	err           error
 }
 
+type atomicAppliedIndexStore interface {
+	RaftLastApplied() (uint64, error)
+	SetPendingRaftIndex(index uint64)
+	ClearPendingRaftIndex() bool
+	SaveRaftLastApplied(index uint64) error
+}
+
 // RaftStore implements coord/store.Store by replicating all write mutations
 // through a Raft consensus cluster and applying committed log entries
 // deterministically to a local backing store.Store. Read-only queries and CRDT
@@ -157,9 +165,11 @@ type applyResult struct {
 type RaftStore struct {
 	node           *Node
 	backing        store.Store
+	atomicStore    atomicAppliedIndexStore
 	appliedStorage AppliedIndexStorage
 	applyClock     *ApplyClock
 	proposeTimeout time.Duration
+	sessionID      uint64
 
 	nextSeq atomic.Uint64
 
@@ -207,12 +217,29 @@ func NewRaftStore(cfg RaftStoreConfig) (*RaftStore, error) {
 		}
 		lastApplied = loaded
 	}
+	var atomicStore atomicAppliedIndexStore
+	if as, ok := cfg.Backing.(atomicAppliedIndexStore); ok {
+		atomicStore = as
+		loaded, err := as.RaftLastApplied()
+		if err != nil {
+			return nil, fmt.Errorf("raft: load backing store last applied index: %w", err)
+		}
+		if loaded > lastApplied {
+			lastApplied = loaded
+		}
+	}
+	sessionID, err := randomNonZeroUint64()
+	if err != nil {
+		return nil, fmt.Errorf("raft: generate store boot session ID: %w", err)
+	}
 
 	rs := &RaftStore{
 		backing:        cfg.Backing,
+		atomicStore:    atomicStore,
 		appliedStorage: appliedStorage,
 		applyClock:     cfg.ApplyClock,
 		proposeTimeout: proposeTimeout,
+		sessionID:      sessionID,
 		lastApplied:    lastApplied,
 		pending:        make(map[uint64]chan applyResult),
 	}
@@ -241,6 +268,7 @@ func (rs *RaftStore) Run(ctx context.Context) error {
 func (rs *RaftStore) propose(cmd raftCommand) (applyResult, error) {
 	seq := rs.nextSeq.Add(1)
 	cmd.OriginNodeID = rs.node.cfg.ID
+	cmd.SessionID = rs.sessionID
 	cmd.CommandSeq = seq
 	if rs.applyClock != nil {
 		cmd.AppliedAtUnix = rs.applyClock.BaseNow().UTC().Truncate(time.Second).Unix()
@@ -293,9 +321,26 @@ func (rs *RaftStore) applyEntry(entry LogEntry) error {
 		defer rs.applyClock.Unpin()
 	}
 
+	var savedInBacking bool
+	if rs.atomicStore != nil {
+		rs.atomicStore.SetPendingRaftIndex(entry.Index)
+	}
 	res := rs.execCommand(cmd)
-	rs.lastApplied = entry.Index
+	if rs.atomicStore != nil {
+		savedInBacking = rs.atomicStore.ClearPendingRaftIndex()
+	}
 
+	if res.err != nil && !isDomainStoreError(res.err) {
+		rs.deliverResult(cmd, applyResult{err: res.err})
+		return res.err
+	}
+
+	if rs.atomicStore != nil && !savedInBacking {
+		if err := rs.atomicStore.SaveRaftLastApplied(entry.Index); err != nil {
+			rs.deliverResult(cmd, applyResult{err: err})
+			return err
+		}
+	}
 	if rs.appliedStorage != nil {
 		if err := rs.appliedStorage.SaveLastApplied(entry.Index); err != nil {
 			rs.deliverResult(cmd, applyResult{err: err})
@@ -303,12 +348,13 @@ func (rs *RaftStore) applyEntry(entry LogEntry) error {
 		}
 	}
 
+	rs.lastApplied = entry.Index
 	rs.deliverResult(cmd, res)
 	return nil
 }
 
 func (rs *RaftStore) deliverResult(cmd raftCommand, res applyResult) {
-	if cmd.OriginNodeID != rs.node.cfg.ID || cmd.CommandSeq == 0 {
+	if cmd.OriginNodeID != rs.node.cfg.ID || cmd.SessionID != rs.sessionID || cmd.CommandSeq == 0 {
 		return
 	}
 	rs.pendingMu.Lock()
@@ -322,12 +368,34 @@ func (rs *RaftStore) deliverResult(cmd raftCommand, res applyResult) {
 	}
 }
 
+func isDomainStoreError(err error) bool {
+	return errors.Is(err, store.ErrInvalidConfig) ||
+		errors.Is(err, store.ErrInvalidNodeID) ||
+		errors.Is(err, store.ErrNodeExists) ||
+		errors.Is(err, store.ErrNodeNotFound) ||
+		errors.Is(err, store.ErrKeyAlreadyUsed) ||
+		errors.Is(err, store.ErrInvalidIP) ||
+		errors.Is(err, store.ErrIPInUse) ||
+		errors.Is(err, store.ErrIPNotOwned) ||
+		errors.Is(err, store.ErrInvalidUnderlay) ||
+		errors.Is(err, store.ErrQuotaExceeded) ||
+		errors.Is(err, store.ErrSubnetExhausted) ||
+		errors.Is(err, store.ErrAllocationNotFound) ||
+		errors.Is(err, store.ErrInvalidInput) ||
+		errors.Is(err, store.ErrCommitmentMismatch) ||
+		errors.Is(err, store.ErrNoMLKEMCommitment) ||
+		errors.Is(err, store.ErrCommitmentInUse) ||
+		errors.Is(err, store.ErrMLKEMKeyInUse) ||
+		errors.Is(err, store.ErrMLKEMKeyNotRegistered) ||
+		errors.Is(err, store.ErrUsernameInUse)
+}
+
 func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {
 	switch cmd.Kind {
 	case cmdEnrollNode:
 		var pub [32]byte
 		if len(cmd.WGPubKey) != len(pub) {
-			return applyResult{err: fmt.Errorf("raft: invalid wg_pub_key length %d", len(cmd.WGPubKey))}
+			return applyResult{err: fmt.Errorf("%w: raft: invalid wg_pub_key length %d", store.ErrInvalidInput, len(cmd.WGPubKey))}
 		}
 		copy(pub[:], cmd.WGPubKey)
 		signed, err := rs.backing.EnrollNode(cmd.NodeID, pub, cmd.MgmtIP, fromRaftUnderlays(cmd.Underlays), cmd.RelayRegion)
@@ -356,7 +424,7 @@ func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {
 	case cmdSetMLKEMCommitment:
 		var commitment [32]byte
 		if len(cmd.Commitment) != len(commitment) {
-			return applyResult{err: fmt.Errorf("raft: invalid commitment length %d", len(cmd.Commitment))}
+			return applyResult{err: fmt.Errorf("%w: raft: invalid commitment length %d", store.ErrInvalidInput, len(cmd.Commitment))}
 		}
 		copy(commitment[:], cmd.Commitment)
 		signed, err := rs.backing.SetMLKEMCommitment(cmd.NodeID, commitment)
@@ -377,7 +445,7 @@ func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {
 	case cmdRotateKey:
 		var newPub [32]byte
 		if len(cmd.WGPubKey) != len(newPub) {
-			return applyResult{err: fmt.Errorf("raft: invalid rotated wg_pub_key length %d", len(cmd.WGPubKey))}
+			return applyResult{err: fmt.Errorf("%w: raft: invalid rotated wg_pub_key length %d", store.ErrInvalidInput, len(cmd.WGPubKey))}
 		}
 		copy(newPub[:], cmd.WGPubKey)
 		signed, err := rs.backing.RotateKey(cmd.NodeID, newPub)

@@ -26,6 +26,7 @@ go_test(
         "generative_test.go",
         "keyfile_test.go",
         "keytable_test.go",
+        "validate_test.go",
     ],
     deps = [
         ":keytable",

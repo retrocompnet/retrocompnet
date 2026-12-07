@@ -8,21 +8,25 @@ Open Scope list_scope.
 (** * Asynchronous Distributed Transition System for Retrocomp Network (RCN)
 
     Models:
-    - A central control-plane server publishing epoch-monotone, time-leased
-      signed [KeyTable]s and signed incremental [KeyTableDelta]s bound to
-      their authoritative target table ([full_table_sha384]);
-    - In-person ML-KEM-1024 commitment enrollment and registration binding
+    - A central control-plane server publishing canonically sorted,
+      epoch-monotone, time-leased signed [KeyTable]s and signed incremental
+      [KeyTableDelta]s bound to their authoritative target table
+      ([full_table_sha384]);
+    - In-person ML-KEM-1024 commitment enrollment, globally unique commitments,
+      re-commitment clearing stale registered keys, and registration binding
       (Option A), parameterized over an arbitrary hash/commitment function
       [commit_fn : MLKEMPubKey -> MLKEMCommit];
-    - A global discrete clock [sys_time] with fail-closed lease expiry;
+    - A global discrete clock [sys_time] with fail-closed lease expiry
+      ([lease_valid] enforcing [kt_issued_at < kt_expires_at]);
+    - Per-node durable [nd_max_epoch] and out-of-band [RevocationGSet]
+      ([nd_rev_set]) surviving [Step_NodeReboot], with cold-boot re-hydration
+      allowed at [kt_epoch = nd_max_epoch] strictly when [nd_local_table = None];
     - Direct WireGuard P2P data transit ([DirectP2P]) and DERP-style untrusted
-      blind encrypted relay fallback ([BlindRelay]);
-    - Dolev-Yao control-plane and delta forgery, outsider spoofing, packet loss,
-      and revoked/compromised peer flooding (direct or via the blind relay). *)
-
-Inductive TransitMode : Type :=
-| DirectP2P
-| BlindRelay.
+      blind encrypted relay fallback ([BlindRelay]) — with [CentralCoord]
+      explicitly present in [TransitMode] and never produced on the data plane;
+    - Dolev-Yao control-plane and delta forgery, outsider spoofing, active
+      compromised-node source-IP spoofing ([Step_CompromisedActiveSpoof]),
+      packet loss, and revoked/compromised peer flooding (direct or relayed). *)
 
 Record ServerState := {
   srv_epoch : nat;
@@ -55,8 +59,9 @@ Record DataPacket := {
 Record NodeState := {
   nd_id : NodeId;
   nd_pubkey : PubKey;
-  nd_local_table : KeyTable;
+  nd_local_table : option KeyTable;
   nd_max_epoch : nat;
+  nd_rev_set : RevocationGSet;
   nd_delivered : list DataPacket;
 }.
 
@@ -171,6 +176,9 @@ Definition rotate_key_rec (new_pk : PubKey) (r : PeerRecord) : PeerRecord := {|
   pr_mlkem_key := r.(pr_mlkem_key);
 |}.
 
+(** Updating an already-registered peer's ML-KEM commitment clears
+    [pr_mlkem_key] to [None] whenever the new commitment differs from the
+    prior commitment (matching [SetMLKEMCommitment] in [coord/store/store.go]). *)
 Definition set_mlkem_commit_rec (h : MLKEMCommit) (r : PeerRecord) : PeerRecord := {|
   pr_node := r.(pr_node);
   pr_pubkey := r.(pr_pubkey);
@@ -178,7 +186,11 @@ Definition set_mlkem_commit_rec (h : MLKEMCommit) (r : PeerRecord) : PeerRecord 
   pr_client_ips := r.(pr_client_ips);
   pr_underlay := r.(pr_underlay);
   pr_mlkem_commit := Some h;
-  pr_mlkem_key := r.(pr_mlkem_key);
+  pr_mlkem_key :=
+    match r.(pr_mlkem_commit) with
+    | Some h_old => if Nat.eqb h_old h then r.(pr_mlkem_key) else None
+    | None => None
+    end;
 |}.
 
 Definition register_mlkem_key_rec (mk : MLKEMPubKey) (r : PeerRecord) : PeerRecord := {|
@@ -202,6 +214,9 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       ~ In pk st.(server).(srv_ever_keys) ->
       is_mgmt_ip mgmt_ip ->
       ip_unused st.(server).(srv_table) mgmt_ip ->
+      (forall h, commit_opt = Some h ->
+         forall r, In r st.(server).(srv_table).(kt_entries) ->
+                   r.(pr_mlkem_commit) <> Some h) ->
       let new_epoch := S st.(server).(srv_epoch) in
       let new_rec := {|
         pr_node := nid;
@@ -216,7 +231,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         kt_epoch := new_epoch;
         kt_issued_at := st.(sys_time);
         kt_expires_at := st.(sys_time) + LEASE_TTL;
-        kt_entries := new_rec :: st.(server).(srv_table).(kt_entries);
+        kt_entries := upsert_peer new_rec st.(server).(srv_table).(kt_entries);
       |} in
       let new_srv := {|
         srv_epoch := new_epoch;
@@ -228,8 +243,9 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       let new_nd := {|
         nd_id := nid;
         nd_pubkey := pk;
-        nd_local_table := empty_key_table;
+        nd_local_table := None;
         nd_max_epoch := 0;
+        nd_rev_set := [];
         nd_delivered := [];
       |} in
       Step commit_fn st {|
@@ -386,6 +402,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         nd_pubkey := new_pk;
         nd_local_table := nd.(nd_local_table);
         nd_max_epoch := nd.(nd_max_epoch);
+        nd_rev_set := nd.(nd_rev_set);
         nd_delivered := nd.(nd_delivered);
       |} in
       Step commit_fn st {|
@@ -401,7 +418,9 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
 | Step_SetMLKEMCommitment :
     forall st nid r h,
       lookup_by_node st.(server).(srv_table) nid = Some r ->
-      r.(pr_mlkem_key) = None ->
+      (forall r', In r' st.(server).(srv_table).(kt_entries) ->
+                  r'.(pr_node) <> nid ->
+                  r'.(pr_mlkem_commit) <> Some h) ->
       let new_epoch := S st.(server).(srv_epoch) in
       let new_table := {|
         kt_epoch := new_epoch;
@@ -525,13 +544,15 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       st.(nodes) nid = Some nd ->
       In cm st.(net_ctrl) ->
       cm.(cm_signed) = true ->
-      nd.(nd_max_epoch) < cm.(cm_table).(kt_epoch) ->
-      st.(sys_time) <= cm.(cm_table).(kt_expires_at) ->
+      (nd.(nd_max_epoch) < cm.(cm_table).(kt_epoch) \/
+       (nd.(nd_local_table) = None /\ nd.(nd_max_epoch) = cm.(cm_table).(kt_epoch))) ->
+      lease_valid st.(sys_time) cm.(cm_table) ->
       let new_nd := {|
         nd_id := nd.(nd_id);
         nd_pubkey := nd.(nd_pubkey);
-        nd_local_table := cm.(cm_table);
+        nd_local_table := Some cm.(cm_table);
         nd_max_epoch := cm.(cm_table).(kt_epoch);
+        nd_rev_set := nd.(nd_rev_set);
         nd_delivered := nd.(nd_delivered);
       |} in
       Step commit_fn st {|
@@ -545,20 +566,68 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       |}
 
 | Step_NodeSyncDelta :
-    forall st nid nd dm,
+    forall st nid nd local_kt dm,
       st.(nodes) nid = Some nd ->
+      nd.(nd_local_table) = Some local_kt ->
       In dm st.(net_deltas) ->
       dm.(dm_signed) = true ->
       dm.(dm_delta).(kd_base_epoch) = nd.(nd_max_epoch) ->
       nd.(nd_max_epoch) < dm.(dm_delta).(kd_new_epoch) ->
+      dm.(dm_delta).(kd_issued_at) < dm.(dm_delta).(kd_expires_at) ->
       st.(sys_time) <= dm.(dm_delta).(kd_expires_at) ->
-      apply_delta nd.(nd_local_table) dm.(dm_delta) = dm.(dm_target) ->
-      let next_table := apply_delta nd.(nd_local_table) dm.(dm_delta) in
+      apply_delta local_kt dm.(dm_delta) = dm.(dm_target) ->
+      let next_table := apply_delta local_kt dm.(dm_delta) in
       let new_nd := {|
         nd_id := nd.(nd_id);
         nd_pubkey := nd.(nd_pubkey);
-        nd_local_table := next_table;
+        nd_local_table := Some next_table;
         nd_max_epoch := dm.(dm_delta).(kd_new_epoch);
+        nd_rev_set := nd.(nd_rev_set);
+        nd_delivered := nd.(nd_delivered);
+      |} in
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := update_node st.(nodes) nid new_nd;
+        net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_NodeReboot :
+    forall st nid nd,
+      st.(nodes) nid = Some nd ->
+      let new_nd := {|
+        nd_id := nd.(nd_id);
+        nd_pubkey := nd.(nd_pubkey);
+        nd_local_table := None;
+        nd_max_epoch := nd.(nd_max_epoch);
+        nd_rev_set := nd.(nd_rev_set);
+        nd_delivered := [];
+      |} in
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := update_node st.(nodes) nid new_nd;
+        net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
+| Step_MergeRevocation :
+    forall st nid nd gossip,
+      st.(nodes) nid = Some nd ->
+      (forall pk e t,
+         In (mkRevCert pk e t true) gossip ->
+         In (pk, e, t) st.(server).(srv_revoked)) ->
+      let new_nd := {|
+        nd_id := nd.(nd_id);
+        nd_pubkey := nd.(nd_pubkey);
+        nd_local_table := nd.(nd_local_table);
+        nd_max_epoch := nd.(nd_max_epoch);
+        nd_rev_set := gset_merge nd.(nd_rev_set) gossip;
         nd_delivered := nd.(nd_delivered);
       |} in
       Step commit_fn st {|
@@ -572,12 +641,15 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       |}
 
 | Step_SendDirect :
-    forall st nid nd self_rec peer_rec src_ip dst_ip payload,
+    forall st nid nd local_kt self_rec peer_rec src_ip dst_ip payload,
       st.(nodes) nid = Some nd ->
-      st.(sys_time) <= nd.(nd_local_table).(kt_expires_at) ->
-      lookup_by_key nd.(nd_local_table) nd.(nd_pubkey) = Some self_rec ->
+      nd.(nd_local_table) = Some local_kt ->
+      lease_valid st.(sys_time) local_kt ->
+      lookup_by_key local_kt nd.(nd_pubkey) = Some self_rec ->
       peer_owns_ip self_rec src_ip ->
-      lookup_by_ip nd.(nd_local_table) dst_ip = Some peer_rec ->
+      lookup_by_ip local_kt dst_ip = Some peer_rec ->
+      ~ gset_revoked nd.(nd_rev_set) peer_rec.(pr_pubkey) ->
+      ~ gset_revoked nd.(nd_rev_set) nd.(nd_pubkey) ->
       let pkt := {|
         dp_sender_pk := nd.(nd_pubkey);
         dp_receiver_pk := peer_rec.(pr_pubkey);
@@ -597,12 +669,15 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       |}
 
 | Step_SendViaBlindRelay :
-    forall st nid nd self_rec peer_rec src_ip dst_ip payload,
+    forall st nid nd local_kt self_rec peer_rec src_ip dst_ip payload,
       st.(nodes) nid = Some nd ->
-      st.(sys_time) <= nd.(nd_local_table).(kt_expires_at) ->
-      lookup_by_key nd.(nd_local_table) nd.(nd_pubkey) = Some self_rec ->
+      nd.(nd_local_table) = Some local_kt ->
+      lease_valid st.(sys_time) local_kt ->
+      lookup_by_key local_kt nd.(nd_pubkey) = Some self_rec ->
       peer_owns_ip self_rec src_ip ->
-      lookup_by_ip nd.(nd_local_table) dst_ip = Some peer_rec ->
+      lookup_by_ip local_kt dst_ip = Some peer_rec ->
+      ~ gset_revoked nd.(nd_rev_set) peer_rec.(pr_pubkey) ->
+      ~ gset_revoked nd.(nd_rev_set) nd.(nd_pubkey) ->
       let pkt := {|
         dp_sender_pk := nd.(nd_pubkey);
         dp_receiver_pk := peer_rec.(pr_pubkey);
@@ -636,20 +711,24 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
       |}
 
 | Step_ReceiveDirect :
-    forall st nid nd pkt sender_rec self_rec,
+    forall st nid nd local_kt pkt sender_rec self_rec,
       st.(nodes) nid = Some nd ->
+      nd.(nd_local_table) = Some local_kt ->
       In pkt st.(net_data) ->
-      st.(sys_time) <= nd.(nd_local_table).(kt_expires_at) ->
+      lease_valid st.(sys_time) local_kt ->
+      ~ gset_revoked nd.(nd_rev_set) pkt.(dp_sender_pk) ->
       pkt.(dp_receiver_pk) = nd.(nd_pubkey) ->
-      lookup_by_key nd.(nd_local_table) pkt.(dp_sender_pk) = Some sender_rec ->
+      lookup_by_key local_kt pkt.(dp_sender_pk) = Some sender_rec ->
       peer_owns_ip sender_rec pkt.(dp_src_ip) ->
-      lookup_by_key nd.(nd_local_table) nd.(nd_pubkey) = Some self_rec ->
+      lookup_by_key local_kt nd.(nd_pubkey) = Some self_rec ->
       peer_owns_ip self_rec pkt.(dp_dst_ip) ->
+      ~ gset_revoked nd.(nd_rev_set) nd.(nd_pubkey) ->
       let new_nd := {|
         nd_id := nd.(nd_id);
         nd_pubkey := nd.(nd_pubkey);
         nd_local_table := nd.(nd_local_table);
         nd_max_epoch := nd.(nd_max_epoch);
+        nd_rev_set := nd.(nd_rev_set);
         nd_delivered := pkt :: nd.(nd_delivered);
       |} in
       Step commit_fn st {|
@@ -662,9 +741,35 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
         net_relay := st.(net_relay);
       |}
 
+| Step_CompromisedActiveSpoof :
+    forall st nid nd r recv_pk spoofed_src_ip dst_ip payload mode,
+      st.(nodes) nid = Some nd ->
+      In r st.(server).(srv_table).(kt_entries) ->
+      r.(pr_node) = nid ->
+      nd.(nd_pubkey) = r.(pr_pubkey) ->
+      mode <> CentralCoord ->
+      let pkt := {|
+        dp_sender_pk := nd.(nd_pubkey);
+        dp_receiver_pk := recv_pk;
+        dp_src_ip := spoofed_src_ip;
+        dp_dst_ip := dst_ip;
+        dp_payload := payload;
+        dp_mode := mode;
+      |} in
+      Step commit_fn st {|
+        sys_time := st.(sys_time);
+        server := st.(server);
+        nodes := st.(nodes);
+        net_ctrl := st.(net_ctrl);
+        net_deltas := st.(net_deltas);
+        net_data := pkt :: st.(net_data);
+        net_relay := st.(net_relay);
+      |}
+
 | Step_RevokedOrCompromisedSend :
     forall st pk e_rev t_rev recv_pk src_ip dst_ip payload mode,
       In (pk, e_rev, t_rev) st.(server).(srv_revoked) ->
+      mode <> CentralCoord ->
       let pkt := {|
         dp_sender_pk := pk;
         dp_receiver_pk := recv_pk;
@@ -735,6 +840,7 @@ Inductive Step (commit_fn : MLKEMPubKey -> MLKEMCommit) : SysState -> SysState -
 | Step_AdversarySpoofData :
     forall st adv_pk recv_pk src_ip dst_ip payload mode,
       ~ In adv_pk st.(server).(srv_ever_keys) ->
+      mode <> CentralCoord ->
       let pkt := {|
         dp_sender_pk := adv_pk;
         dp_receiver_pk := recv_pk;

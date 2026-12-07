@@ -11,36 +11,17 @@ Open Scope list_scope.
     decentralized control plane, strictly using Rocq 9.3.0's [Corelib] with
     zero axioms:
 
-    1. [RevocationGSet]  -- Grow-Only Set of signed revocation certificates for
-       immediate out-of-band cutoff even when a node holds a stale KeyTable.
+    1. [RevocationGSet]  -- Grow-Only Set of signed revocation certificates
+       (shared definition in [KeyTable.v], wired directly into [NodeState] and
+       [Step_ReceiveDirect] in [DistributedNetwork.v]) for immediate
+       out-of-band cutoff even when a node holds a stale KeyTable.
     2. [LocatorLWWMap]   -- Per-node Last-Writer-Wins (LWW) register map for
        ephemeral STUN/NAT underlay locators, strictly orthogonal to KeyTable
        cryptokey-routing invariants.
     3. [LivenessMaxReg]  -- Per-node Max-Register for reaper liveness
        timestamps, preventing false neglect revocations across observers. *)
 
-(** ** A. [RevocationGSet]: Grow-Only Set of Signed Revocation Certificates *)
-
-Record RevCert := mkRevCert {
-  rc_pubkey : PubKey;
-  rc_epoch : nat;
-  rc_time : nat;
-  rc_signed : bool;
-}.
-
-Definition GSet := list RevCert.
-
-Definition gset_in (c : RevCert) (s : GSet) : Prop :=
-  In c s.
-
-Definition gset_eq (s1 s2 : GSet) : Prop :=
-  forall c, gset_in c s1 <-> gset_in c s2.
-
-Definition gset_merge (s1 s2 : GSet) : GSet :=
-  s1 ++ s2.
-
-Definition gset_revoked (s : GSet) (pk : PubKey) : Prop :=
-  exists e t, In (mkRevCert pk e t true) s.
+(** ** A. [RevocationGSet]: Grow-Only Set Join-Semilattice Laws *)
 
 Theorem gset_merge_comm :
   forall s1 s2, gset_eq (gset_merge s1 s2) (gset_merge s2 s1).
@@ -131,35 +112,6 @@ Record Locator := mkLocator {
   loc_underlay : UnderlayAddr;
   loc_relay : nat;
 }.
-
-(** Elementary [Corelib]-only lemmas for [Nat.compare]. *)
-
-Lemma nat_compare_refl : forall n, Nat.compare n n = Eq.
-Proof.
-  induction n as [| n IH]; simpl; [reflexivity | exact IH].
-Qed.
-
-Lemma nat_compare_eq : forall n m, Nat.compare n m = Eq -> n = m.
-Proof.
-  induction n as [| n IH]; intros [| m] H; simpl in H;
-    try reflexivity; try discriminate.
-  f_equal. apply IH. exact H.
-Qed.
-
-Lemma nat_compare_antisym : forall n m, Nat.compare m n = CompOpp (Nat.compare n m).
-Proof.
-  induction n as [| n IH]; intros [| m]; simpl;
-    try reflexivity.
-  apply IH.
-Qed.
-
-Lemma nat_compare_lt_trans :
-  forall a b c, Nat.compare a b = Lt -> Nat.compare b c = Lt -> Nat.compare a c = Lt.
-Proof.
-  induction a as [| a IH]; intros [| b] [| c] Hab Hbc; simpl in *;
-    try discriminate; try reflexivity.
-  exact (IH b c Hab Hbc).
-Qed.
 
 (** Total lexicographic order on [Locator]:
     higher [loc_seq] wins; ties broken by higher [loc_underlay], then higher [loc_relay]. *)

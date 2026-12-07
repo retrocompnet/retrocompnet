@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,12 +15,16 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/dnsync"
 	"retrocomp.network/coord/raft"
 	"retrocomp.network/coord/reaper"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
+	"retrocomp.network/coord/stun"
 	rcnpb "retrocomp.network/librcn-api"
 	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
@@ -223,6 +228,58 @@ func TestValidateConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "raft_tls_without_peer_ca",
+			mutate: func(c *config) {
+				c.tlsCert = "server.crt"
+				c.tlsKey = "server.key"
+				c.raftID = 1
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_tls_with_dedicated_raft_tls_ca",
+			mutate: func(c *config) {
+				c.tlsCert = "server.crt"
+				c.tlsKey = "server.key"
+				c.raftID = 1
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444"
+				c.raftTLSCA = "raft-ca.pem"
+			},
+		},
+		{
+			name: "raft_tls_with_tls_client_ca_fallback",
+			mutate: func(c *config) {
+				c.tlsCert = "server.crt"
+				c.tlsKey = "server.key"
+				c.tlsClientCA = "ca.pem"
+				c.raftID = 1
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444"
+			},
+		},
+		{
+			name: "raft_tls_ca_without_raft_id",
+			mutate: func(c *config) {
+				c.tlsCert = "server.crt"
+				c.tlsKey = "server.key"
+				c.raftTLSCA = "raft-ca.pem"
+			},
+			wantErr: true,
+		},
+		{
+			name: "raft_tls_ca_without_tls_cert",
+			mutate: func(c *config) {
+				c.raftID = 1
+				c.raftListen = ":9444"
+				c.raftPeers = "1=https://c1:9444"
+				c.raftTLSCA = "raft-ca.pem"
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -277,16 +334,46 @@ func TestRunWithMTLSAndEmbeddedSTUNShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueServerCert() error: %v", err)
 	}
+	node1CertPEM, node1KeyPEM, err := ca.IssueNodeCert(1, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(1) error: %v", err)
+	}
+	untrustedCA, err := auth.GenerateCA("coord-untrusted-test-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA(untrusted) error: %v", err)
+	}
+	untrustedCertPEM, untrustedKeyPEM, err := untrustedCA.IssueNodeCert(1, time.Hour)
+	if err != nil {
+		t.Fatalf("untrustedCA.IssueNodeCert(1) error: %v", err)
+	}
+
 	caFile := filepath.Join(dir, "ca.pem")
 	certFile := filepath.Join(dir, "server.crt")
 	keyFile := filepath.Join(dir, "server.key")
-	for p, b := range map[string][]byte{caFile: ca.CertPEM, certFile: certPEM, keyFile: keyPEM} {
+	node1CertFile := filepath.Join(dir, "node1.crt")
+	node1KeyFile := filepath.Join(dir, "node1.key")
+	untrustedCertFile := filepath.Join(dir, "untrusted.crt")
+	untrustedKeyFile := filepath.Join(dir, "untrusted.key")
+	for p, b := range map[string][]byte{
+		caFile:            ca.CertPEM,
+		certFile:          certPEM,
+		keyFile:           keyPEM,
+		node1CertFile:     node1CertPEM,
+		node1KeyFile:      node1KeyPEM,
+		untrustedCertFile: untrustedCertPEM,
+		untrustedKeyFile:  untrustedKeyPEM,
+	} {
 		if err := os.WriteFile(p, b, 0o600); err != nil {
 			t.Fatalf("os.WriteFile(%q) error: %v", p, err)
 		}
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	grpcReady := make(chan string, 1)
+	stunReady := make(chan string, 1)
+	storeReady := make(chan store.Store, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config{
 		listenAddr:     "127.0.0.1:0",
@@ -298,6 +385,9 @@ func TestRunWithMTLSAndEmbeddedSTUNShutdown(t *testing.T) {
 		tlsKey:         keyFile,
 		tlsClientCA:    caFile,
 		authMode:       authModeWGIPOrMTLS,
+		grpcReady:      grpcReady,
+		stunReady:      stunReady,
+		storeReady:     storeReady,
 	}
 
 	errCh := make(chan error, 1)
@@ -305,8 +395,137 @@ func TestRunWithMTLSAndEmbeddedSTUNShutdown(t *testing.T) {
 		errCh <- run(ctx, logger, cfg)
 	}()
 
-	// Give listeners a brief moment to start, then trigger graceful shutdown.
-	time.Sleep(100 * time.Millisecond)
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+
+	var (
+		grpcAddr string
+		stunAddr string
+		st       store.Store
+	)
+	for grpcAddr == "" || stunAddr == "" || st == nil {
+		select {
+		case grpcAddr = <-grpcReady:
+		case stunAddr = <-stunReady:
+		case st = <-storeReady:
+		case runErr := <-errCh:
+			t.Fatalf("run() exited before ready: %v", runErr)
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for coord gRPC and STUN listeners")
+		}
+	}
+
+	// Enroll node 1 so mTLS authentication against the live store succeeds.
+	var wgKey [keytable.WGKeySize]byte
+	wgKey[0] = 0x42
+	if _, err := st.EnrollNode(1, wgKey, keytable.IPv4(10, 253, 40, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	// (a) Valid mTLS client cert over TLS 1.3 succeeds on GetKeyTable and an
+	// authenticated RPC (UpdateUnderlay).
+	validTLS, err := auth.NewClientTLSConfig(node1CertFile, node1KeyFile, caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig(valid) error: %v", err)
+	}
+	validConn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(validTLS)))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(valid) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := validConn.Close(); closeErr != nil {
+			t.Errorf("validConn.Close() error: %v", closeErr)
+		}
+	})
+	validClient := rcnpb.NewCoordinationClient(validConn)
+
+	skt, err := validClient.GetKeyTable(waitCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("GetKeyTable(valid mTLS) error: %v", err)
+	}
+	if skt == nil || len(skt.CanonicalPayload) == 0 {
+		t.Fatalf("GetKeyTable(valid mTLS) returned empty SignedKeyTable: %+v", skt)
+	}
+	if _, err := validClient.UpdateUnderlay(waitCtx, &rcnpb.UpdateUnderlayRequest{
+		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.10", Port: 51820}},
+	}); err != nil {
+		t.Fatalf("UpdateUnderlay(valid mTLS) error: %v", err)
+	}
+
+	// (b) Missing client cert fails authenticated RPC (loopback is not a WG mgmt IP).
+	noCertTLS, err := auth.NewClientTLSConfig("", "", caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig(no cert) error: %v", err)
+	}
+	noCertConn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(noCertTLS)))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(no cert) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := noCertConn.Close(); closeErr != nil {
+			t.Errorf("noCertConn.Close() error: %v", closeErr)
+		}
+	})
+	noCertClient := rcnpb.NewCoordinationClient(noCertConn)
+	if _, err := noCertClient.UpdateUnderlay(waitCtx, &rcnpb.UpdateUnderlayRequest{
+		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.11", Port: 51820}},
+	}); err == nil {
+		t.Fatal("UpdateUnderlay(missing client cert) succeeded, want authentication failure")
+	}
+
+	// (b) Untrusted client cert fails TLS 1.3 handshake. Force presentation via
+	// GetClientCertificate so Go's TLS client does not silently omit the cert
+	// when its issuer is absent from the server's CertificateRequest CAs.
+	untrustedTLS, err := auth.NewClientTLSConfig(untrustedCertFile, untrustedKeyFile, caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig(untrusted) error: %v", err)
+	}
+	untrustedCert := untrustedTLS.Certificates[0]
+	untrustedTLS.Certificates = nil
+	untrustedTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		return &untrustedCert, nil
+	}
+	untrustedConn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(untrustedTLS)))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(untrusted) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := untrustedConn.Close(); closeErr != nil {
+			t.Errorf("untrustedConn.Close() error: %v", closeErr)
+		}
+	})
+	untrustedClient := rcnpb.NewCoordinationClient(untrustedConn)
+	untrustedCtx, untrustedCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer untrustedCancel()
+	if _, err := untrustedClient.GetKeyTable(untrustedCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0}); err == nil {
+		t.Fatal("GetKeyTable(untrusted client cert) succeeded, want TLS handshake failure")
+	}
+
+	// Send a real STUN Binding Request to the embedded STUN port and verify the
+	// returned mapped IP:port matches the client's UDP socket.
+	dialer := &net.Dialer{}
+	stunConn, err := dialer.DialContext(waitCtx, "udp4", stunAddr)
+	if err != nil {
+		t.Fatalf("dial STUN %q error: %v", stunAddr, err)
+	}
+	t.Cleanup(func() {
+		if closeErr := stunConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("stunConn.Close() error: %v", closeErr)
+		}
+	})
+	mapped, err := stun.DiscoverUnderlayConn(waitCtx, stunConn)
+	if err != nil {
+		t.Fatalf("stun.DiscoverUnderlayConn(%q) error: %v", stunAddr, err)
+	}
+	localUDP, ok := stunConn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("stunConn.LocalAddr() type = %T, want *net.UDPAddr", stunConn.LocalAddr())
+	}
+	wantIP := localUDP.AddrPort().Addr().Unmap()
+	if mapped.Addr().Unmap() != wantIP || mapped.Port() != uint16(localUDP.Port) {
+		t.Fatalf("STUN mapped address = %s, want %s:%d", mapped, wantIP, localUDP.Port)
+	}
+
 	cancel()
 
 	select {
@@ -905,4 +1124,112 @@ func TestRunSQLiteExternalWritePollingAndSIGHUP(t *testing.T) {
 			t.Fatal("run() did not shut down within 5s")
 		}
 	})
+}
+
+func TestRunShutdownUnblocksActiveWatchKeyTableUpdatesStream(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca, err := auth.GenerateCA("coord-watch-shutdown-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error: %v", err)
+	}
+	certPEM, keyPEM, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert() error: %v", err)
+	}
+	caFile := filepath.Join(dir, "ca.pem")
+	certFile := filepath.Join(dir, "server.crt")
+	keyFile := filepath.Join(dir, "server.key")
+	for p, b := range map[string][]byte{caFile: ca.CertPEM, certFile: certPEM, keyFile: keyPEM} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatalf("os.WriteFile(%q) error: %v", p, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	grpcReady := make(chan string, 1)
+	storeReady := make(chan store.Store, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:     "127.0.0.1:0",
+		stunListenAddr: "",
+		leaseTTL:       time.Hour,
+		keyID:          "coord-watch-shutdown",
+		maxIPsPerNode:  server.DefaultMaxAllocationsPerNode,
+		tlsCert:        certFile,
+		tlsKey:         keyFile,
+		authMode:       authModeWGIP,
+		grpcReady:      grpcReady,
+		storeReady:     storeReady,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var (
+		grpcAddr string
+		st       store.Store
+	)
+	timeout := time.After(5 * time.Second)
+	for grpcAddr == "" || st == nil {
+		select {
+		case grpcAddr = <-grpcReady:
+		case st = <-storeReady:
+		case runErr := <-errCh:
+			t.Fatalf("run() exited before ready: %v", runErr)
+		case <-timeout:
+			t.Fatal("timed out waiting for coord gRPC server startup")
+		}
+	}
+
+	// Enroll a peer so epoch advances to 1 and WatchKeyTableUpdates immediately
+	// delivers an initial snapshot before parking in its watch loop.
+	var wgKey [keytable.WGKeySize]byte
+	wgKey[0] = 0x7a
+	if _, err := st.EnrollNode(1, wgKey, keytable.IPv4(10, 253, 30, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	clientTLS, err := auth.NewClientTLSConfig("", "", caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig() error: %v", err)
+	}
+	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) error: %v", grpcAddr, err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	client := rcnpb.NewCoordinationClient(conn)
+	stream, err := client.WatchKeyTableUpdates(t.Context(), &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates() error: %v", err)
+	}
+	if upd, err := stream.Recv(); err != nil || upd.GetFullTable() == nil {
+		t.Fatalf("initial stream.Recv() = (%+v, %v), want initial FullTable update", upd, err)
+	}
+
+	// Keep the watch stream open and cancel run's context; run() must exit
+	// cleanly within 2 seconds without deadlocking on GracefulStop.
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("run() returned error on shutdown with active watch stream: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run() deadlocked on shutdown with an active WatchKeyTableUpdates stream (>2s)")
+	}
+
+	// The client stream must also observe clean termination (EOF or RPC error).
+	if _, recvErr := stream.Recv(); recvErr == nil {
+		t.Error("stream.Recv() succeeded after server shutdown, want EOF/error")
+	}
 }

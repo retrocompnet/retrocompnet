@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"retrocomp.network/coord/stun"
@@ -28,21 +31,33 @@ import (
 )
 
 var (
-	listenAddr     = flag.String("listen", ":51820", "UDP listen address for blind encrypted WireGuard relay")
-	stunListenAddr = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
-	coordAddr      = flag.String("coord-addr", "", "optional coordination server gRPC address for public-key allowlist sync")
-	coordPubFile   = flag.String("coord-pub-file", "", "optional pinned CRYPTO_SUITE_VERSION_V1 public key file for allowlist verification")
-	peerTTL        = flag.Duration("peer-ttl", relay.DefaultPeerTTL, "idle expiration TTL for registered peer UDP mappings")
-	maxPeers       = flag.Int("max-peers", relay.DefaultMaxPeers, "maximum number of simultaneously registered peer mappings")
+	listenAddr         = flag.String("listen", ":51820", "UDP listen address for blind encrypted WireGuard relay")
+	stunListenAddr     = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	coordAddr          = flag.String("coord-addr", "", "optional coordination server gRPC address for public-key allowlist sync")
+	coordPubFile       = flag.String("coord-pub-file", "", "optional pinned CRYPTO_SUITE_VERSION_V1 public key file for allowlist verification")
+	coordTLSCA         = flag.String("coord-tls-ca", "", "optional PEM CA certificate file for verifying the coordination server over TLS 1.3")
+	coordTLSServerName = flag.String("coord-tls-server-name", "", "optional TLS SNI server name override when dialing the coordination server")
+	coordInsecure      = flag.Bool("coord-insecure", false, "use plaintext gRPC instead of TLS 1.3 when dialing the coordination server (local dev/testing only)")
+	peerTTL            = flag.Duration("peer-ttl", relay.DefaultPeerTTL, "idle expiration TTL for registered peer UDP mappings")
+	maxPeers           = flag.Int("max-peers", relay.DefaultMaxPeers, "maximum number of simultaneously registered peer mappings")
 )
 
 type config struct {
-	listenAddr     string
-	stunListenAddr string
-	coordAddr      string
-	coordPubFile   string
-	peerTTL        time.Duration
-	maxPeers       int
+	listenAddr         string
+	stunListenAddr     string
+	coordAddr          string
+	coordPubFile       string
+	coordTLSCA         string
+	coordTLSServerName string
+	coordInsecure      bool
+	peerTTL            time.Duration
+	maxPeers           int
+
+	// Optional hooks for in-process testing.
+	relayAddrReady chan<- string
+	stunReady      chan<- string
+	serverReady    chan<- *relay.Server
+	filterReady    chan<- *relay.KeyTableFilter
 }
 
 func main() {
@@ -53,12 +68,15 @@ func main() {
 	defer stop()
 
 	cfg := config{
-		listenAddr:     *listenAddr,
-		stunListenAddr: *stunListenAddr,
-		coordAddr:      *coordAddr,
-		coordPubFile:   *coordPubFile,
-		peerTTL:        *peerTTL,
-		maxPeers:       *maxPeers,
+		listenAddr:         *listenAddr,
+		stunListenAddr:     *stunListenAddr,
+		coordAddr:          *coordAddr,
+		coordPubFile:       *coordPubFile,
+		coordTLSCA:         *coordTLSCA,
+		coordTLSServerName: *coordTLSServerName,
+		coordInsecure:      *coordInsecure,
+		peerTTL:            *peerTTL,
+		maxPeers:           *maxPeers,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("blind relay exited with error", "err", err)
@@ -79,7 +97,35 @@ func validateConfig(cfg config) error {
 	if (cfg.coordAddr == "") != (cfg.coordPubFile == "") {
 		return errors.New("coord-addr and coord-pub-file must both be set or both be empty")
 	}
+	if cfg.coordInsecure && (cfg.coordTLSCA != "" || cfg.coordTLSServerName != "") {
+		return errors.New("coord-insecure cannot be combined with coord-tls-ca or coord-tls-server-name")
+	}
+	if cfg.coordAddr == "" && (cfg.coordTLSCA != "" || cfg.coordTLSServerName != "" || cfg.coordInsecure) {
+		return errors.New("coord-tls-ca, coord-tls-server-name, and coord-insecure require coord-addr")
+	}
 	return nil
+}
+
+func coordTransportCredentials(cfg config) (credentials.TransportCredentials, error) {
+	if cfg.coordInsecure {
+		return insecure.NewCredentials(), nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: cfg.coordTLSServerName,
+	}
+	if cfg.coordTLSCA != "" {
+		caPEM, err := os.ReadFile(cfg.coordTLSCA)
+		if err != nil {
+			return nil, fmt.Errorf("read coord TLS CA %q: %w", cfg.coordTLSCA, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("parse coord TLS CA %q: no valid PEM certificates found", cfg.coordTLSCA)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	return credentials.NewTLS(tlsCfg), nil
 }
 
 func run(ctx context.Context, logger *slog.Logger, cfg config) error {
@@ -113,9 +159,13 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		if err != nil {
 			return fmt.Errorf("initialize keytable filter: %w", err)
 		}
+		transportCreds, err := coordTransportCredentials(cfg)
+		if err != nil {
+			return fmt.Errorf("configure coordination TLS credentials: %w", err)
+		}
 		grpcConn, err = grpc.NewClient(
 			cfg.coordAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithTransportCredentials(transportCreds),
 		)
 		if err != nil {
 			return fmt.Errorf("dial coordination server %q: %w", cfg.coordAddr, err)
@@ -181,6 +231,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		logger.Info("streaming public-key allowlist from coordination server",
 			"coord_addr", cfg.coordAddr,
 			"coord_pub_file", cfg.coordPubFile,
+			"coord_insecure", cfg.coordInsecure,
 		)
 	}
 
@@ -201,6 +252,19 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			}
 		}()
 		logger.Info("embedded STUN server listening", "addr", stunConn.LocalAddr().String())
+	}
+
+	if cfg.filterReady != nil && filter != nil {
+		cfg.filterReady <- filter
+	}
+	if cfg.serverReady != nil {
+		cfg.serverReady <- relaySrv
+	}
+	if cfg.relayAddrReady != nil {
+		cfg.relayAddrReady <- relayConn.LocalAddr().String()
+	}
+	if cfg.stunReady != nil && stunConn != nil {
+		cfg.stunReady <- stunConn.LocalAddr().String()
 	}
 
 	logger.Info("blind encrypted UDP relay listening",

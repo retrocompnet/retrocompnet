@@ -201,6 +201,10 @@ func TestGenerativeMultiNodeMockMesh(t *testing.T) {
 			t.Fatalf("seed=%d step=%d (%s): CoordDataPackets = %d, want 0 (no_central_data_transit)",
 				seed, step, ctxLabel, got)
 		}
+		if got := mesh.CoordRPCStats().NonControlPlaneRPCs; got != 0 {
+			t.Fatalf("seed=%d step=%d (%s): NonControlPlaneRPCs = %d, want 0 (no_central_data_transit)",
+				seed, step, ctxLabel, got)
+		}
 	}
 
 	checkOutsiderPacket := func(step int, dst *meshModelNode, mode mockmesh.TransitMode) {
@@ -516,5 +520,9 @@ func TestGenerativeMultiNodeMockMesh(t *testing.T) {
 		}
 
 		verifyStepInvariants(step)
+	}
+
+	if got := mesh.CoordRPCStats().ControlPlaneRPCs; got == 0 {
+		t.Fatalf("seed=%d CoordRPCStats.ControlPlaneRPCs = 0, want > 0", seed)
 	}
 }

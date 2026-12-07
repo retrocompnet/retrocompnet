@@ -200,7 +200,7 @@ func TestValidateKeyTable(t *testing.T) {
 		{
 			name: "valid_empty_table",
 			build: func() *rcnpb.KeyTable {
-				return &rcnpb.KeyTable{Epoch: 0, IssuedAtUnix: 100, ExpiresAtUnix: 100}
+				return &rcnpb.KeyTable{Epoch: 0, IssuedAtUnix: 100, ExpiresAtUnix: 200}
 			},
 		},
 		{

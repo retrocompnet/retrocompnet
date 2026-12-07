@@ -588,6 +588,58 @@ Proof.
   intros A B C f g l. induction l as [| a l IH]; simpl; [reflexivity | f_equal; exact IH].
 Qed.
 
+Lemma nat_compare_refl : forall n, Nat.compare n n = Eq.
+Proof.
+  induction n as [| n IH]; simpl; [reflexivity | exact IH].
+Qed.
+
+Lemma nat_compare_eq : forall n m, Nat.compare n m = Eq -> n = m.
+Proof.
+  induction n as [| n IH]; intros [| m] H; simpl in H;
+    try reflexivity; try discriminate.
+  f_equal. apply IH. exact H.
+Qed.
+
+Lemma nat_compare_eq_iff : forall n m, Nat.compare n m = Eq <-> n = m.
+Proof.
+  intros n m; split; [apply nat_compare_eq | intros ->; apply nat_compare_refl].
+Qed.
+
+Lemma nat_compare_lt_iff : forall n m, Nat.compare n m = Lt <-> n < m.
+Proof.
+  induction n as [| n IH]; intros [| m]; simpl; split; intro H;
+    try discriminate; try (inversion H; fail).
+  - apply le_n_S. apply nat_le_0_l.
+  - reflexivity.
+  - apply le_n_S. apply IH. exact H.
+  - apply IH. apply le_S_n. exact H.
+Qed.
+
+Lemma nat_compare_gt_iff : forall n m, Nat.compare n m = Gt <-> m < n.
+Proof.
+  induction n as [| n IH]; intros [| m]; simpl; split; intro H;
+    try discriminate; try (inversion H; fail).
+  - apply le_n_S. apply nat_le_0_l.
+  - reflexivity.
+  - apply le_n_S. apply IH. exact H.
+  - apply IH. apply le_S_n. exact H.
+Qed.
+
+Lemma nat_compare_antisym : forall n m, Nat.compare m n = CompOpp (Nat.compare n m).
+Proof.
+  induction n as [| n IH]; intros [| m]; simpl;
+    try reflexivity.
+  apply IH.
+Qed.
+
+Lemma nat_compare_lt_trans :
+  forall a b c, Nat.compare a b = Lt -> Nat.compare b c = Lt -> Nat.compare a c = Lt.
+Proof.
+  induction a as [| a IH]; intros [| b] [| c] Hab Hbc; simpl in *;
+    try discriminate; try reflexivity.
+  exact (IH b c Hab Hbc).
+Qed.
+
 (** * Core Identifiers and Overlay IP Addressing for Retrocomp Network (RCN) *)
 
 Definition NodeId := nat.
@@ -596,6 +648,15 @@ Definition UnderlayAddr := nat.
 Definition OverlayIP := nat.
 Definition MLKEMPubKey := nat.
 Definition MLKEMCommit := nat.
+
+(** Data-plane transit modes. Including [CentralCoord] as an explicit third
+    constructor ensures that [no_central_data_transit] is proved by genuine
+    reachability induction over [Step] rather than a vacuous 2-constructor
+    case split. *)
+Inductive TransitMode : Type :=
+| DirectP2P
+| BlindRelay
+| CentralCoord.
 
 Definition ipv4 (a b c d : nat) : OverlayIP :=
   a * 16777216 + b * 65536 + c * 256 + d.

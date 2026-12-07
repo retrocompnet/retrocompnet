@@ -601,6 +601,127 @@ func TestLiveLoopbackUDPForwardAndClient(t *testing.T) {
 	}
 }
 
+func TestClientReadPacketDropsSpoofedSource(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := relay.NewServer(relay.Config{})
+	if err != nil {
+		t.Fatalf("NewServer() error: %v", err)
+	}
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("conn.Close() error: %v", closeErr)
+		}
+	})
+
+	serveCtx, stopServe := context.WithCancel(ctx)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(serveCtx, conn)
+	}()
+	t.Cleanup(func() {
+		stopServe()
+		if serveErr := <-serveDone; serveErr != nil && !errors.Is(serveErr, context.Canceled) {
+			t.Errorf("Serve() error: %v", serveErr)
+		}
+	})
+
+	relayAddr := conn.LocalAddr().String()
+	keyA := testWGKey(111)
+	keyB := testWGKey(112)
+
+	clientA, err := relay.Dial(relayAddr, keyA)
+	if err != nil {
+		t.Fatalf("Dial(A) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := clientA.Close(); closeErr != nil {
+			t.Errorf("clientA.Close() error: %v", closeErr)
+		}
+	})
+	clientB, err := relay.Dial(relayAddr, keyB)
+	if err != nil {
+		t.Fatalf("Dial(B) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := clientB.Close(); closeErr != nil {
+			t.Errorf("clientB.Close() error: %v", closeErr)
+		}
+	})
+
+	if err := clientA.Register(); err != nil {
+		t.Fatalf("clientA.Register() error: %v", err)
+	}
+	if err := clientB.Register(); err != nil {
+		t.Fatalf("clientB.Register() error: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.ActivePeers() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.ActivePeers(); got != 2 {
+		t.Fatalf("ActivePeers() = %d, want 2", got)
+	}
+
+	// Open a separate local UDP socket acting as an off-path spoofer.
+	spoofConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(spoof) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := spoofConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("spoofConn.Close() error: %v", closeErr)
+		}
+	})
+
+	spoofFrame, err := relay.EncodeFrame(&relay.Frame{
+		Version:       relay.ProtocolVersion,
+		Type:          relay.MsgTypeForward,
+		SenderWGPub:   keyA,
+		ReceiverWGPub: keyB,
+		Payload:       []byte("spoofed-off-path-payload"),
+	})
+	if err != nil {
+		t.Fatalf("EncodeFrame(spoof) error: %v", err)
+	}
+
+	// Verify a spoofed packet sent alone is dropped and ReadPacket times out.
+	if _, err := spoofConn.WriteTo(spoofFrame, clientB.LocalAddr()); err != nil {
+		t.Fatalf("spoofConn.WriteTo() error: %v", err)
+	}
+	shortCtx, shortCancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer shortCancel()
+	if gotSender, gotPayload, err := clientB.ReadPacket(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ReadPacket(spoofed only) = (%x, %q, %v), want DeadlineExceeded", gotSender, gotPayload, err)
+	}
+
+	// Send a spoofed packet immediately before the real relay packet and verify
+	// ReadPacket drops the spoofed packet and returns the real relay packet.
+	if _, err := spoofConn.WriteTo(spoofFrame, clientB.LocalAddr()); err != nil {
+		t.Fatalf("spoofConn.WriteTo(before real) error: %v", err)
+	}
+	realPayload := []byte("real-relay-forwarded-payload")
+	if err := clientA.Forward(keyB, realPayload); err != nil {
+		t.Fatalf("clientA.Forward() error: %v", err)
+	}
+	gotSender, gotPayload, err := clientB.ReadPacket(ctx)
+	if err != nil {
+		t.Fatalf("clientB.ReadPacket() error: %v", err)
+	}
+	if gotSender != keyA || !bytes.Equal(gotPayload, realPayload) {
+		t.Fatalf("clientB.ReadPacket() = (senderMatch=%v, payload=%q), want (true, %q)",
+			gotSender == keyA, gotPayload, realPayload)
+	}
+}
+
 func TestValidationAndListenAndServe(t *testing.T) {
 	t.Parallel()
 
@@ -950,17 +1071,19 @@ func TestKeyTableFilterWatchLiveCoord(t *testing.T) {
 	if err := filter.WaitForEpoch(ctx, 4); err != nil {
 		t.Fatalf("filter.WaitForEpoch(4) error: %v", err)
 	}
-	if delta, ok := st.DeltaSince(3); ok {
-		badPayload := append([]byte(nil), delta.CanonicalPayload...)
-		badPayload[0] ^= 0xff
-		badDelta := &rcnpb.SignedKeyTableDelta{
-			CanonicalPayload: badPayload,
-			Signatures:       delta.Signatures,
-			SuiteVersion:     delta.SuiteVersion,
-		}
-		if err := filter.ApplySignedDelta(badDelta); err == nil {
-			t.Error("ApplySignedDelta(tampered) = nil error, want error")
-		}
+	delta, ok := st.DeltaSince(3)
+	if !ok {
+		t.Fatalf("expected DeltaSince(3) to exist")
+	}
+	badPayload := append([]byte(nil), delta.CanonicalPayload...)
+	badPayload[0] ^= 0xff
+	badDelta := &rcnpb.SignedKeyTableDelta{
+		CanonicalPayload: badPayload,
+		Signatures:       delta.Signatures,
+		SuiteVersion:     delta.SuiteVersion,
+	}
+	if err := filter.ApplySignedDelta(badDelta); err == nil {
+		t.Error("ApplySignedDelta(tampered) = nil error, want error")
 	}
 }
 

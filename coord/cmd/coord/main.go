@@ -75,6 +75,7 @@ var (
 	raftListen             = flag.String("raft-listen", "", "HTTP/TLS listen address for Raft peer RPCs (e.g. :9444)")
 	raftPeers              = flag.String("raft-peers", "", "comma-separated id=url list of Raft cluster peers (e.g. 1=https://c1:9444,2=https://c2:9444,3=https://c3:9444)")
 	raftWALPath            = flag.String("raft-wal-path", "", "optional SQLite Raft WAL database path (empty uses ephemeral in-memory Raft log)")
+	raftTLSCA              = flag.String("raft-tls-ca", "", "optional dedicated PEM CA bundle for Raft peer mTLS verification (defaults to --tls-client-ca when TLS is enabled)")
 )
 
 type config struct {
@@ -113,7 +114,10 @@ type config struct {
 	raftListen             string
 	raftPeers              string
 	raftWALPath            string
+	raftTLSCA              string
 	raftAddrReady          chan<- string
+	grpcReady              chan<- string
+	stunReady              chan<- string
 }
 
 func main() {
@@ -151,6 +155,7 @@ func main() {
 		raftListen:             *raftListen,
 		raftPeers:              *raftPeers,
 		raftWALPath:            *raftWALPath,
+		raftTLSCA:              *raftTLSCA,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("coordination server exited with error", "err", err)
@@ -210,12 +215,18 @@ func validateConfig(cfg config) error {
 		return fmt.Errorf("invalid auth-mode %q: want %q, %q, or %q", cfg.authMode, authModeWGIP, authModeMTLS, authModeWGIPOrMTLS)
 	}
 	if cfg.raftID == 0 {
-		if cfg.raftListen != "" || cfg.raftPeers != "" || cfg.raftWALPath != "" {
-			return errors.New("raft-listen, raft-peers, and raft-wal-path require --raft-id > 0")
+		if cfg.raftListen != "" || cfg.raftPeers != "" || cfg.raftWALPath != "" || cfg.raftTLSCA != "" {
+			return errors.New("raft-listen, raft-peers, raft-wal-path, and raft-tls-ca require --raft-id > 0")
 		}
 	} else {
 		if cfg.raftListen == "" {
 			return errors.New("raft-listen is required when --raft-id > 0")
+		}
+		if cfg.raftTLSCA != "" && cfg.tlsCert == "" {
+			return errors.New("raft-tls-ca requires tls-cert and tls-key")
+		}
+		if cfg.tlsCert != "" && cfg.raftTLSCA == "" && cfg.tlsClientCA == "" {
+			return errors.New("raft with TLS enabled requires --raft-tls-ca or --tls-client-ca")
 		}
 		peerMap, _, err := parseRaftPeers(cfg.raftPeers)
 		if err != nil {
@@ -368,23 +379,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 		var raftServerTLS, raftClientTLS *tls.Config
 		if cfg.tlsCert != "" {
-			raftServerTLS, err = auth.NewServerTLSConfig(cfg.tlsCert, cfg.tlsKey, cfg.tlsClientCA)
+			raftCA := cfg.raftTLSCA
+			if raftCA == "" {
+				raftCA = cfg.tlsClientCA
+			}
+			raftServerTLS, err = auth.NewServerTLSConfig(cfg.tlsCert, cfg.tlsKey, raftCA)
 			if err != nil {
 				return fmt.Errorf("initialize raft server TLS config: %w", err)
 			}
-			if cfg.tlsClientCA != "" {
-				raftClientTLS, err = auth.NewClientTLSConfig(cfg.tlsCert, cfg.tlsKey, cfg.tlsClientCA, "")
-				if err != nil {
-					return fmt.Errorf("initialize raft client TLS config: %w", err)
-				}
-			} else {
-				raftClientTLS = &tls.Config{MinVersion: tls.VersionTLS13}
+			raftServerTLS.ClientAuth = tls.RequireAndVerifyClientCert
+			raftClientTLS, err = auth.NewClientTLSConfig(cfg.tlsCert, cfg.tlsKey, raftCA, "")
+			if err != nil {
+				return fmt.Errorf("initialize raft client TLS config: %w", err)
 			}
 		}
 
 		raftTransport, err = raft.NewHTTPTransport(raft.HTTPTransportConfig{
-			PeerAddrs: peerMap,
-			ClientTLS: raftClientTLS,
+			PeerAddrs:       peerMap,
+			ClientTLS:       raftClientTLS,
+			RequirePeerCert: raftServerTLS != nil,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize raft HTTP transport: %w", err)
@@ -440,6 +453,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		}
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	authn, err := buildAuthenticator(st, cfg.authMode)
 	if err != nil {
 		return fmt.Errorf("initialize node authenticator: %w", err)
@@ -447,6 +463,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 	srvOpts := []server.Option{
 		server.WithMaxAllocationsPerNode(cfg.maxIPsPerNode),
+		server.WithShutdownCh(runCtx.Done()),
 	}
 	if cfg.maxConcurrentFullSyncs > 0 {
 		srvOpts = append(srvOpts, server.WithMaxConcurrentFullSyncs(cfg.maxConcurrentFullSyncs))
@@ -477,9 +494,6 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			logger.Warn("close listener", "err", closeErr)
 		}
 	}()
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
 
 	var stunSrv *stun.Server
 	var stunConn *net.UDPConn
@@ -627,7 +641,14 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 				stunErrCh <- err
 			}
 		}()
-		logger.Info("embedded STUN server listening", "addr", stunConn.LocalAddr().String())
+		boundSTUNAddr := stunConn.LocalAddr().String()
+		if cfg.stunReady != nil {
+			select {
+			case cfg.stunReady <- boundSTUNAddr:
+			default:
+			}
+		}
+		logger.Info("embedded STUN server listening", "addr", boundSTUNAddr)
 	}
 
 	dnsErrCh := make(chan error, 2)
@@ -696,6 +717,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	go func() {
 		serveErrCh <- grpcServer.Serve(lis)
 	}()
+	if cfg.grpcReady != nil {
+		select {
+		case cfg.grpcReady <- lis.Addr().String():
+		default:
+		}
+	}
 
 	logger.Info("coordination server listening",
 		"addr", lis.Addr().String(),
@@ -722,12 +749,28 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			logger.Warn("shutdown raft HTTP server", "err", err)
 		}
 	}
+	stopGRPC := func() {
+		done := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(done)
+		}()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			logger.Warn("gRPC GracefulStop timed out; forcing immediate Stop")
+			grpcServer.Stop()
+			<-done
+		}
+	}
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down coordination server")
 		cancelRun()
 		shutdownRaftHTTP()
-		grpcServer.GracefulStop()
+		stopGRPC()
 		serveErr = <-serveErrCh
 	case serveErr = <-serveErrCh:
 		cancelRun()
@@ -736,25 +779,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		logger.Error("embedded STUN server exited unexpectedly", "err", stunErr)
 		cancelRun()
 		shutdownRaftHTTP()
-		grpcServer.GracefulStop()
+		stopGRPC()
 		serveErr = <-serveErrCh
 	case dnsErr = <-dnsErrCh:
 		logger.Error("embedded DNS server exited unexpectedly", "err", dnsErr)
 		cancelRun()
 		shutdownRaftHTTP()
-		grpcServer.GracefulStop()
+		stopGRPC()
 		serveErr = <-serveErrCh
 	case reaperErr = <-reaperErrCh:
 		logger.Error("allocation reaper exited unexpectedly", "err", reaperErr)
 		cancelRun()
 		shutdownRaftHTTP()
-		grpcServer.GracefulStop()
+		stopGRPC()
 		serveErr = <-serveErrCh
 	case raftErr = <-raftErrCh:
 		logger.Error("raft subsystem exited unexpectedly", "err", raftErr)
 		cancelRun()
 		shutdownRaftHTTP()
-		grpcServer.GracefulStop()
+		stopGRPC()
 		serveErr = <-serveErrCh
 	}
 
