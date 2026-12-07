@@ -235,6 +235,9 @@ func (s *MemoryStore) EnrollNode(
 	if err != nil {
 		return nil, err
 	}
+	if err := keytable.ValidateRelayRegion(relayRegion); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
 
 	var broadcastCand *signedCandidate
 	defer func() {

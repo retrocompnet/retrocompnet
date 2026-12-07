@@ -25,13 +25,16 @@ const (
 	// MaxUsernameLen is the maximum length of a DNS username label (RFC 1035).
 	MaxUsernameLen = 63
 
+	// MaxRelayRegionLen is the maximum byte length of a PeerRecord relay_region.
+	MaxRelayRegionLen = 64
+
 	// MaxUnderlayEndpointsPerPeer caps the number of underlay endpoints allowed
 	// per PeerRecord.
 	MaxUnderlayEndpointsPerPeer = 16
 )
 
-// Validation sentinel errors returned by ValidateUsername, ValidatePeerRecord,
-// ValidateKeyTable, and BuildIndex.
+// Validation sentinel errors returned by ValidateUsername, ValidateRelayRegion,
+// ValidatePeerRecord, ValidateKeyTable, and BuildIndex.
 var (
 	ErrNilKeyTable              = errors.New("keytable: key table is nil")
 	ErrNilPeerRecord            = errors.New("keytable: peer record is nil")
@@ -45,6 +48,7 @@ var (
 	ErrMLKEMCommitmentMissing   = errors.New("keytable: mlkem_public_key requires a 32-byte mlkem_pubkey_sha256 commitment")
 	ErrMLKEMCommitmentMismatch  = errors.New("keytable: mlkem_public_key does not match mlkem_pubkey_sha256 commitment")
 	ErrInvalidUsername          = errors.New("keytable: username must be a 1-63 char lowercase RFC 1035 label")
+	ErrInvalidRelayRegion       = errors.New("keytable: invalid relay region")
 	ErrInvalidUnderlay          = errors.New("keytable: invalid underlay endpoint")
 	ErrInvalidLease             = errors.New("keytable: expires_at_unix must be > issued_at_unix")
 	ErrDuplicateNodeID          = errors.New("keytable: duplicate node_id in key table")
@@ -53,6 +57,7 @@ var (
 	ErrDuplicateMLKEMCommitment = errors.New("keytable: duplicate mlkem_pubkey_sha256 in key table")
 	ErrDuplicateUsername        = errors.New("keytable: duplicate username in key table")
 	ErrOverlappingIP            = errors.New("keytable: overlay IP owned by multiple peers")
+	ErrUnsortedPeers            = errors.New("keytable: peers are not strictly sorted by node_id ascending")
 )
 
 // x25519LowOrderPoints lists all 7 canonical Curve25519 u-coordinates in
@@ -170,6 +175,30 @@ func ValidateUsername(u string) error {
 	return nil
 }
 
+// ValidateRelayRegion reports whether region is either empty (unassigned) or a
+// valid 1..64 ASCII character region identifier from [a-z0-9-] starting and
+// ending with [a-z0-9].
+func ValidateRelayRegion(region string) error {
+	if region == "" {
+		return nil
+	}
+	if len(region) > MaxRelayRegionLen {
+		return fmt.Errorf("%w: length %d exceeds maximum %d", ErrInvalidRelayRegion, len(region), MaxRelayRegionLen)
+	}
+	if region[0] == '-' || region[len(region)-1] == '-' {
+		return fmt.Errorf("%w: %q must not start or end with '-'", ErrInvalidRelayRegion, region)
+	}
+	for i := range len(region) {
+		c := region[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return fmt.Errorf("%w: invalid character %q in %q", ErrInvalidRelayRegion, c, region)
+		}
+	}
+	return nil
+}
+
 // ValidateUnderlayHost verifies that host is either a valid IP literal without
 // a zone ID or a strict RFC-1123 DNS hostname (1..253 ASCII bytes of
 // [a-zA-Z0-9.-], 1..63 byte labels with no leading or trailing hyphen, and a
@@ -276,6 +305,9 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 			return err
 		}
 	}
+	if err := ValidateRelayRegion(p.GetRelayRegion()); err != nil {
+		return err
+	}
 	if len(p.UnderlayEndpoints) > MaxUnderlayEndpointsPerPeer {
 		return fmt.Errorf("%w: %d endpoints exceeds maximum %d", ErrInvalidUnderlay, len(p.UnderlayEndpoints), MaxUnderlayEndpointsPerPeer)
 	}
@@ -310,13 +342,18 @@ func ValidateKeyTable(kt *rcnpb.KeyTable) error {
 	seenUsernames := make(map[string]uint64, len(kt.Peers))
 	seenIPs := make(map[uint32]uint64, len(kt.Peers))
 
-	for _, p := range kt.Peers {
+	var prevNodeID uint64
+	for i, p := range kt.Peers {
 		if err := ValidatePeerRecord(p); err != nil {
 			return err
 		}
 		if _, dup := seenNodes[p.NodeId]; dup {
 			return fmt.Errorf("%w: %d", ErrDuplicateNodeID, p.NodeId)
 		}
+		if i > 0 && p.NodeId < prevNodeID {
+			return fmt.Errorf("%w: node_id %d follows %d", ErrUnsortedPeers, p.NodeId, prevNodeID)
+		}
+		prevNodeID = p.NodeId
 		seenNodes[p.NodeId] = struct{}{}
 
 		var pk [WGKeySize]byte

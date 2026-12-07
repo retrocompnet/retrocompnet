@@ -1,6 +1,7 @@
 package keytable_test
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -161,6 +163,10 @@ func generateValidKeyTable(rng *rand.Rand, minPeers, maxPeers int, epoch uint64,
 		})
 	}
 
+	slices.SortFunc(peers, func(a, b *rcnpb.PeerRecord) int {
+		return cmp.Compare(a.NodeId, b.NodeId)
+	})
+
 	return &rcnpb.KeyTable{
 		Epoch:         epoch,
 		IssuedAtUnix:  issued,
@@ -230,7 +236,7 @@ func TestPropValidateIndexBijection(t *testing.T) {
 
 	for i := range 500 {
 		issued := int64(1_700_000_000) + rng.Int64N(1_000_000)
-		expires := issued + rng.Int64N(86_400)
+		expires := issued + 1 + rng.Int64N(86_400)
 		kt := generateValidKeyTable(rng, 0, 12, uint64(i+1), issued, expires)
 
 		if err := keytable.ValidateKeyTable(kt); err != nil {
@@ -363,6 +369,13 @@ func TestPropValidateIndexBijection(t *testing.T) {
 					c.Peers[0].NodeId = 0
 				},
 				wantErr: keytable.ErrInvalidNodeID,
+			},
+			{
+				name: "unsorted_peers",
+				mutate: func(c *rcnpb.KeyTable) {
+					c.Peers[0], c.Peers[1] = c.Peers[1], c.Peers[0]
+				},
+				wantErr: keytable.ErrUnsortedPeers,
 			},
 			{
 				name: "bad_wg_key_len",

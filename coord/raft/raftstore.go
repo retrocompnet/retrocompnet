@@ -413,6 +413,7 @@ func isDomainStoreError(err error) bool {
 		errors.Is(err, keytable.ErrDuplicateClientIP) ||
 		errors.Is(err, keytable.ErrInvalidUnderlay) ||
 		errors.Is(err, keytable.ErrInvalidUsername) ||
+		errors.Is(err, keytable.ErrInvalidRelayRegion) ||
 		errors.Is(err, keytable.ErrInvalidMLKEMKey) ||
 		errors.Is(err, keytable.ErrInvalidMLKEMCommitment) ||
 		errors.Is(err, keytable.ErrMLKEMCommitmentMissing) ||
@@ -423,7 +424,8 @@ func isDomainStoreError(err error) bool {
 		errors.Is(err, keytable.ErrDuplicateMLKEMCommitment) ||
 		errors.Is(err, keytable.ErrDuplicateUsername) ||
 		errors.Is(err, keytable.ErrOverlappingIP) ||
-		errors.Is(err, keytable.ErrInvalidLease)
+		errors.Is(err, keytable.ErrInvalidLease) ||
+		errors.Is(err, keytable.ErrUnsortedPeers)
 }
 
 func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {

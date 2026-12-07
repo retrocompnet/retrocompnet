@@ -296,11 +296,14 @@ func (f *KeyTableFilter) deltaBaseEpoch() uint64 {
 }
 
 func (f *KeyTableFilter) watchOnceUpdates(ctx context.Context, client rcnpb.CoordinationClient, forceFullSync bool) (bool, bool, error) {
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
 	reqEpoch := uint64(0)
 	if !forceFullSync {
 		reqEpoch = f.deltaBaseEpoch()
 	}
-	stream, err := client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{
+	stream, err := client.WatchKeyTableUpdates(streamCtx, &rcnpb.SyncRequest{
 		LastSeenEpoch: reqEpoch,
 	})
 	if err != nil {
@@ -317,7 +320,10 @@ func (f *KeyTableFilter) watchOnceUpdates(ctx context.Context, client rcnpb.Coor
 			return progressed, false, err
 		}
 		if applyErr := f.ApplyUpdate(upd); applyErr != nil {
-			if errors.Is(applyErr, keytable.ErrNilKeyTable) || errors.Is(applyErr, keytable.ErrDeltaBaseEpochMismatch) {
+			needFullSync := errors.Is(applyErr, keytable.ErrNilKeyTable) ||
+				errors.Is(applyErr, keytable.ErrDeltaBaseEpochMismatch) ||
+				errors.Is(applyErr, keytable.ErrDeltaDigestMismatch)
+			if needFullSync {
 				return progressed, true, applyErr
 			}
 			// Ignore invalid, rolled-back, or expired updates while keeping
@@ -329,7 +335,10 @@ func (f *KeyTableFilter) watchOnceUpdates(ctx context.Context, client rcnpb.Coor
 }
 
 func (f *KeyTableFilter) watchOnceLegacy(ctx context.Context, client rcnpb.CoordinationClient) (bool, error) {
-	stream, err := client.WatchKeyTable(ctx, &rcnpb.SyncRequest{
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	stream, err := client.WatchKeyTable(streamCtx, &rcnpb.SyncRequest{
 		LastSeenEpoch: f.Epoch(),
 	})
 	if err != nil {

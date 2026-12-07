@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
@@ -370,5 +373,492 @@ func TestValidateWGPublicKey(t *testing.T) {
 				t.Errorf("ValidateWGPublicKey(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidWGKey)
 			}
 		})
+	}
+}
+
+func TestValidateRelayRegion(t *testing.T) {
+	t.Parallel()
+
+	makePeer := func(region string) *rcnpb.PeerRecord {
+		return &rcnpb.PeerRecord{
+			NodeId:      1,
+			WgPublicKey: makeWGKey(1),
+			MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+			RelayRegion: region,
+		}
+	}
+
+	valid := []struct {
+		name   string
+		region string
+	}{
+		{name: "empty", region: ""},
+		{name: "single_letter", region: "a"},
+		{name: "single_digit", region: "0"},
+		{name: "us_west", region: "us-west"},
+		{name: "eu_central_1", region: "eu-central-1"},
+		{name: "max_64_chars", region: strings.Repeat("a", keytable.MaxRelayRegionLen)},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := keytable.ValidateRelayRegion(tc.region); err != nil {
+				t.Errorf("ValidateRelayRegion(%q) unexpected error: %v", tc.region, err)
+			}
+			if err := keytable.ValidatePeerRecord(makePeer(tc.region)); err != nil {
+				t.Errorf("ValidatePeerRecord(region=%q) unexpected error: %v", tc.region, err)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name   string
+		region string
+	}{
+		{name: "oversized_65_chars", region: strings.Repeat("a", keytable.MaxRelayRegionLen+1)},
+		{name: "uppercase", region: "US-West"},
+		{name: "single_uppercase", region: "A"},
+		{name: "single_hyphen", region: "-"},
+		{name: "leading_hyphen", region: "-us-west"},
+		{name: "trailing_hyphen", region: "us-west-"},
+		{name: "underscore", region: "us_west"},
+		{name: "dot", region: "us.west"},
+		{name: "slash", region: "us/west"},
+		{name: "interior_space", region: "us west"},
+		{name: "leading_space", region: " us-west"},
+		{name: "trailing_space", region: "us-west "},
+		{name: "newline", region: "us-west\n"},
+		{name: "crlf", region: "us-west\r\n"},
+		{name: "tab", region: "us-west\t"},
+		{name: "nul_byte", region: "us-west\x00"},
+		{name: "control_char", region: "us-west\x1b"},
+		{name: "non_ascii", region: "us-wést"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := keytable.ValidateRelayRegion(tc.region); !errors.Is(err, keytable.ErrInvalidRelayRegion) {
+				t.Errorf("ValidateRelayRegion(%q) error = %v, want %v", tc.region, err, keytable.ErrInvalidRelayRegion)
+			}
+			if err := keytable.ValidatePeerRecord(makePeer(tc.region)); !errors.Is(err, keytable.ErrInvalidRelayRegion) {
+				t.Errorf("ValidatePeerRecord(region=%q) error = %v, want %v", tc.region, err, keytable.ErrInvalidRelayRegion)
+			}
+		})
+	}
+}
+
+func TestValidateKeyTableAndDeltaNodeIDOrdering(t *testing.T) {
+	t.Parallel()
+
+	peer := func(id uint64, seed byte, lastOctet byte) *rcnpb.PeerRecord {
+		return &rcnpb.PeerRecord{
+			NodeId:      id,
+			WgPublicKey: makeWGKey(seed),
+			MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, lastOctet)},
+		}
+	}
+
+	signer, err := keytable.GenerateSignerV1("ordering-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+
+	t.Run("unsorted_key_table_peers_rejected", func(t *testing.T) {
+		t.Parallel()
+		unsorted := &rcnpb.KeyTable{
+			Epoch:         1,
+			IssuedAtUnix:  100,
+			ExpiresAtUnix: 200,
+			SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			Peers: []*rcnpb.PeerRecord{
+				peer(2, 2, 2),
+				peer(1, 1, 1),
+			},
+		}
+		if err := keytable.ValidateKeyTable(unsorted); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("ValidateKeyTable(unsorted [2,1]) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+		if _, err := signer.SignKeyTable(unsorted); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("SignKeyTable(unsorted [2,1]) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+
+		unsortedLater := &rcnpb.KeyTable{
+			Epoch:         1,
+			IssuedAtUnix:  100,
+			ExpiresAtUnix: 200,
+			SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			Peers: []*rcnpb.PeerRecord{
+				peer(1, 1, 1),
+				peer(3, 3, 3),
+				peer(2, 2, 2),
+			},
+		}
+		if err := keytable.ValidateKeyTable(unsortedLater); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("ValidateKeyTable(unsorted [1,3,2]) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+
+		// Duplicate node_id must still return ErrDuplicateNodeID (not ErrUnsortedPeers).
+		dup := &rcnpb.KeyTable{
+			Epoch:         1,
+			IssuedAtUnix:  100,
+			ExpiresAtUnix: 200,
+			SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			Peers: []*rcnpb.PeerRecord{
+				peer(2, 1, 1),
+				peer(2, 2, 2),
+			},
+		}
+		if err := keytable.ValidateKeyTable(dup); !errors.Is(err, keytable.ErrDuplicateNodeID) {
+			t.Errorf("ValidateKeyTable(duplicate [2,2]) error = %v, want %v", err, keytable.ErrDuplicateNodeID)
+		}
+	})
+
+	t.Run("unsorted_delta_upserted_peers_rejected", func(t *testing.T) {
+		t.Parallel()
+		delta := &rcnpb.KeyTableDelta{
+			BaseEpoch:       1,
+			NewEpoch:        2,
+			IssuedAtUnix:    100,
+			ExpiresAtUnix:   200,
+			SuiteVersion:    rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			UpsertedPeers:   []*rcnpb.PeerRecord{peer(5, 5, 5), peer(3, 3, 3)},
+			FullTableSha384: make([]byte, 48),
+		}
+		if err := keytable.ValidateKeyTableDelta(delta); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("ValidateKeyTableDelta(unsorted upserts) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+		if _, err := signer.SignKeyTableDelta(delta); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("SignKeyTableDelta(unsorted upserts) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+
+		// Duplicate upserted node_id must still return ErrInvalidDelta.
+		dupDelta := proto.Clone(delta).(*rcnpb.KeyTableDelta)
+		dupDelta.UpsertedPeers = []*rcnpb.PeerRecord{peer(3, 3, 3), peer(3, 4, 4)}
+		if err := keytable.ValidateKeyTableDelta(dupDelta); !errors.Is(err, keytable.ErrInvalidDelta) {
+			t.Errorf("ValidateKeyTableDelta(duplicate upserts) error = %v, want %v", err, keytable.ErrInvalidDelta)
+		}
+	})
+
+	t.Run("unsorted_delta_removed_node_ids_rejected", func(t *testing.T) {
+		t.Parallel()
+		delta := &rcnpb.KeyTableDelta{
+			BaseEpoch:       1,
+			NewEpoch:        2,
+			IssuedAtUnix:    100,
+			ExpiresAtUnix:   200,
+			SuiteVersion:    rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			RemovedNodeIds:  []uint64{10, 4},
+			FullTableSha384: make([]byte, 48),
+		}
+		if err := keytable.ValidateKeyTableDelta(delta); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("ValidateKeyTableDelta(unsorted removed) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+		if _, err := signer.SignKeyTableDelta(delta); !errors.Is(err, keytable.ErrUnsortedPeers) {
+			t.Errorf("SignKeyTableDelta(unsorted removed) error = %v, want %v", err, keytable.ErrUnsortedPeers)
+		}
+
+		// Duplicate removed node_id must still return ErrInvalidDelta.
+		dupDelta := proto.Clone(delta).(*rcnpb.KeyTableDelta)
+		dupDelta.RemovedNodeIds = []uint64{4, 4}
+		if err := keytable.ValidateKeyTableDelta(dupDelta); !errors.Is(err, keytable.ErrInvalidDelta) {
+			t.Errorf("ValidateKeyTableDelta(duplicate removed) error = %v, want %v", err, keytable.ErrInvalidDelta)
+		}
+	})
+}
+
+func TestApplyDelta_DivergedBaseCollisionsReturnDigestMismatch(t *testing.T) {
+	t.Parallel()
+
+	peer1 := &rcnpb.PeerRecord{
+		NodeId:      1,
+		WgPublicKey: makeWGKey(1),
+		MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+		Username:    "alice",
+	}
+	peer2 := &rcnpb.PeerRecord{
+		NodeId:      2,
+		WgPublicKey: makeWGKey(2),
+		MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)},
+		ClientIps:   []*rcnpb.Ipv4Address{{Address: keytable.IPv4(10, 128, 0, 2)}},
+		Username:    "bob",
+	}
+
+	authBase := &rcnpb.KeyTable{
+		Epoch:         5,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers:         []*rcnpb.PeerRecord{proto.Clone(peer1).(*rcnpb.PeerRecord)},
+	}
+	authNext := &rcnpb.KeyTable{
+		Epoch:         6,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			proto.Clone(peer1).(*rcnpb.PeerRecord),
+			proto.Clone(peer2).(*rcnpb.PeerRecord),
+		},
+	}
+
+	delta, err := keytable.ComputeDelta(authBase, authNext)
+	if err != nil {
+		t.Fatalf("ComputeDelta() error: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		stalePeer *rcnpb.PeerRecord
+		wantVal   error
+	}{
+		{
+			name: "overlapping_mgmt_ip",
+			stalePeer: &rcnpb.PeerRecord{
+				NodeId:      3,
+				WgPublicKey: makeWGKey(3),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)},
+				Username:    "stale-ip",
+			},
+			wantVal: keytable.ErrOverlappingIP,
+		},
+		{
+			name: "overlapping_client_ip",
+			stalePeer: &rcnpb.PeerRecord{
+				NodeId:      3,
+				WgPublicKey: makeWGKey(3),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 3)},
+				ClientIps:   []*rcnpb.Ipv4Address{{Address: keytable.IPv4(10, 128, 0, 2)}},
+				Username:    "stale-client-ip",
+			},
+			wantVal: keytable.ErrOverlappingIP,
+		},
+		{
+			name: "duplicate_wg_key",
+			stalePeer: &rcnpb.PeerRecord{
+				NodeId:      3,
+				WgPublicKey: makeWGKey(2),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 3)},
+				Username:    "stale-wg",
+			},
+			wantVal: keytable.ErrDuplicateWGKey,
+		},
+		{
+			name: "duplicate_username",
+			stalePeer: &rcnpb.PeerRecord{
+				NodeId:      3,
+				WgPublicKey: makeWGKey(3),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 3)},
+				Username:    "bob",
+			},
+			wantVal: keytable.ErrDuplicateUsername,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			divergedBase := &rcnpb.KeyTable{
+				Epoch:         5,
+				IssuedAtUnix:  1000,
+				ExpiresAtUnix: 2000,
+				SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+				Peers: []*rcnpb.PeerRecord{
+					proto.Clone(peer1).(*rcnpb.PeerRecord),
+					proto.Clone(tc.stalePeer).(*rcnpb.PeerRecord),
+				},
+			}
+			if err := keytable.ValidateKeyTable(divergedBase); err != nil {
+				t.Fatalf("ValidateKeyTable(divergedBase) unexpected error: %v", err)
+			}
+
+			// Because divergedBase does not match authBase, the post-delta table
+			// digest mismatches delta.FullTableSha384; ApplyDelta MUST return
+			// ErrDeltaDigestMismatch so Syncer and relay.KeyTableFilter trigger
+			// an immediate full resync rather than stalling on a collision error.
+			if _, err := keytable.ApplyDelta(divergedBase, delta); !errors.Is(err, keytable.ErrDeltaDigestMismatch) {
+				t.Errorf("ApplyDelta(divergedBase, %s) error = %v, want %v", tc.name, err, keytable.ErrDeltaDigestMismatch)
+			}
+
+			// Fail-closed invariant check: if a delta's FullTableSha384 actually
+			// commits to the invalid colliding table, ApplyDelta MUST still reject
+			// it with the underlying ValidateKeyTable error.
+			collidingNext := &rcnpb.KeyTable{
+				Epoch:         6,
+				IssuedAtUnix:  1000,
+				ExpiresAtUnix: 2000,
+				SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+				Peers: []*rcnpb.PeerRecord{
+					proto.Clone(peer1).(*rcnpb.PeerRecord),
+					proto.Clone(peer2).(*rcnpb.PeerRecord),
+					proto.Clone(tc.stalePeer).(*rcnpb.PeerRecord),
+				},
+			}
+			matchingDigest, err := keytable.CanonicalKeyTableSHA384(collidingNext)
+			if err != nil {
+				t.Fatalf("CanonicalKeyTableSHA384(collidingNext) error: %v", err)
+			}
+			matchingDelta := proto.Clone(delta).(*rcnpb.KeyTableDelta)
+			matchingDelta.FullTableSha384 = matchingDigest[:]
+			if _, err := keytable.ApplyDelta(divergedBase, matchingDelta); !errors.Is(err, tc.wantVal) {
+				t.Errorf("ApplyDelta(matching digest invalid table, %s) error = %v, want %v", tc.name, err, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestVerifyAndApplyDelta_NilBaseVerifiesBeforeErrNilKeyTable(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("verify-delta-nil-base-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	now := time.Unix(1500, 0).UTC()
+	baseKT := &rcnpb.KeyTable{
+		Epoch:         1,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			{
+				NodeId:      1,
+				WgPublicKey: makeWGKey(1),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+				Username:    "alice",
+			},
+		},
+	}
+	nextKT := &rcnpb.KeyTable{
+		Epoch:         2,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			{
+				NodeId:      1,
+				WgPublicKey: makeWGKey(1),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+				Username:    "alice",
+			},
+			{
+				NodeId:      2,
+				WgPublicKey: makeWGKey(2),
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)},
+				Username:    "bob",
+			},
+		},
+	}
+
+	delta, err := keytable.ComputeDelta(baseKT, nextKT)
+	if err != nil {
+		t.Fatalf("ComputeDelta() error: %v", err)
+	}
+	validSigned, err := signer.SignKeyTableDelta(delta)
+	if err != nil {
+		t.Fatalf("SignKeyTableDelta() error: %v", err)
+	}
+
+	// Tampered signature over valid payload.
+	tampered := proto.Clone(validSigned).(*rcnpb.SignedKeyTableDelta)
+	tampered.Signatures[0].Signature[0] ^= 0xff
+
+	// Signed delta with structurally invalid FullTableSha384 (bypassing SignKeyTableDelta pre-check).
+	badStructDelta := proto.Clone(delta).(*rcnpb.KeyTableDelta)
+	badStructDelta.FullTableSha384 = []byte{0x01, 0x02}
+	badPayload, err := proto.MarshalOptions{Deterministic: true}.Marshal(badStructDelta)
+	if err != nil {
+		t.Fatalf("Marshal(badStructDelta) error: %v", err)
+	}
+	ecdsaSig, mldsaSig, err := signer.SignPayloadV1(keytable.V1DeltaDomainContext, badPayload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(badStructDelta) error: %v", err)
+	}
+	signedBadStruct := &rcnpb.SignedKeyTableDelta{
+		CanonicalPayload: badPayload,
+		SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Signatures: []*rcnpb.Signature{
+			{
+				Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ECDSA_P384_SHA384,
+				KeyId:     signer.KeyID(),
+				Signature: ecdsaSig,
+			},
+			{
+				Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ML_DSA_65,
+				KeyId:     signer.KeyID(),
+				Signature: mldsaSig,
+			},
+		},
+	}
+
+	cases := []struct {
+		name    string
+		sdelta  *rcnpb.SignedKeyTableDelta
+		now     time.Time
+		wantErr error
+	}{
+		{
+			name:    "nil_signed_delta",
+			sdelta:  nil,
+			now:     now,
+			wantErr: keytable.ErrNilSignedDelta,
+		},
+		{
+			name:    "empty_unsigned_suite_downgrade",
+			sdelta:  &rcnpb.SignedKeyTableDelta{},
+			now:     now,
+			wantErr: keytable.ErrSuiteDowngrade,
+		},
+		{
+			name: "v1_unsigned_delta",
+			sdelta: &rcnpb.SignedKeyTableDelta{
+				CanonicalPayload: validSigned.CanonicalPayload,
+				SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			},
+			now:     now,
+			wantErr: keytable.ErrInvalidSignatureSet,
+		},
+		{
+			name:    "tampered_signature",
+			sdelta:  tampered,
+			now:     now,
+			wantErr: keytable.ErrInvalidSignature,
+		},
+		{
+			name:    "expired_signed_delta",
+			sdelta:  validSigned,
+			now:     time.Unix(2001, 0).UTC(),
+			wantErr: keytable.ErrLeaseExpired,
+		},
+		{
+			name:    "structurally_invalid_signed_delta",
+			sdelta:  signedBadStruct,
+			now:     now,
+			wantErr: keytable.ErrInvalidDelta,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := verifier.VerifyAndApplyDelta(nil, tc.sdelta, tc.now)
+			if errors.Is(err, keytable.ErrNilKeyTable) {
+				t.Fatalf("VerifyAndApplyDelta(nil, %s) returned ErrNilKeyTable; must verify delta before checking base == nil", tc.name)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("VerifyAndApplyDelta(nil, %s) error = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+
+	// Once signature, suite, lease, and structural checks all succeed, nil base
+	// MUST return ErrNilKeyTable so callers can trigger a full-table resync.
+	if _, err := verifier.VerifyAndApplyDelta(nil, validSigned, now); !errors.Is(err, keytable.ErrNilKeyTable) {
+		t.Fatalf("VerifyAndApplyDelta(nil, validSigned) error = %v, want %v", err, keytable.ErrNilKeyTable)
 	}
 }

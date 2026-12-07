@@ -144,35 +144,48 @@ func ValidateKeyTableDelta(delta *rcnpb.KeyTableDelta) error {
 	}
 
 	removed := make(map[uint64]struct{}, len(delta.RemovedNodeIds))
-	for _, id := range delta.RemovedNodeIds {
+	var prevRemoved uint64
+	for i, id := range delta.RemovedNodeIds {
 		if id == 0 {
 			return fmt.Errorf("%w: removed node_id must be non-zero", ErrInvalidDelta)
 		}
 		if _, dup := removed[id]; dup {
 			return fmt.Errorf("%w: duplicate removed node_id %d", ErrInvalidDelta, id)
 		}
+		if i > 0 && id < prevRemoved {
+			return fmt.Errorf("%w: removed node_id %d follows %d", ErrUnsortedPeers, id, prevRemoved)
+		}
+		prevRemoved = id
 		removed[id] = struct{}{}
 	}
 
 	upserted := make(map[uint64]struct{}, len(delta.UpsertedPeers))
-	for _, p := range delta.UpsertedPeers {
+	var prevUpserted uint64
+	for i, p := range delta.UpsertedPeers {
 		if err := ValidatePeerRecord(p); err != nil {
 			return err
 		}
 		if _, dup := upserted[p.NodeId]; dup {
 			return fmt.Errorf("%w: duplicate upserted node_id %d", ErrInvalidDelta, p.NodeId)
 		}
+		if i > 0 && p.NodeId < prevUpserted {
+			return fmt.Errorf("%w: upserted node_id %d follows %d", ErrUnsortedPeers, p.NodeId, prevUpserted)
+		}
 		if _, both := removed[p.NodeId]; both {
 			return fmt.Errorf("%w: node_id %d appears in both upserted and removed", ErrInvalidDelta, p.NodeId)
 		}
+		prevUpserted = p.NodeId
 		upserted[p.NodeId] = struct{}{}
 	}
 	return nil
 }
 
-// ApplyDelta applies delta onto base, validates the resulting KeyTable, and
-// checks in constant time that CanonicalKeyTableSHA384(next) equals
-// delta.FullTableSha384.
+// ApplyDelta applies delta onto base, verifies in constant time that
+// CanonicalKeyTableSHA384(next) equals delta.FullTableSha384, and then
+// validates the resulting KeyTable fail-closed. Checking the digest first
+// ensures that a diverged local base table surfaces as ErrDeltaDigestMismatch
+// rather than a peer collision error, allowing callers to trigger an immediate
+// full-table resync.
 func ApplyDelta(base *rcnpb.KeyTable, delta *rcnpb.KeyTableDelta) (*rcnpb.KeyTable, error) {
 	if err := ValidateKeyTable(base); err != nil {
 		return nil, fmt.Errorf("validate base key table: %w", err)
@@ -210,16 +223,15 @@ func ApplyDelta(base *rcnpb.KeyTable, delta *rcnpb.KeyTableDelta) (*rcnpb.KeyTab
 		Peers:         peers,
 		SuiteVersion:  delta.SuiteVersion,
 	}
-	if err := ValidateKeyTable(next); err != nil {
-		return nil, err
-	}
-
 	gotDigest, err := CanonicalKeyTableSHA384(next)
 	if err != nil {
 		return nil, err
 	}
 	if subtle.ConstantTimeCompare(gotDigest[:], delta.FullTableSha384) != 1 {
 		return nil, ErrDeltaDigestMismatch
+	}
+	if err := ValidateKeyTable(next); err != nil {
+		return nil, err
 	}
 	return next, nil
 }
@@ -264,16 +276,14 @@ func (s *SignerV1) SignKeyTableDelta(delta *rcnpb.KeyTableDelta) (*rcnpb.SignedK
 
 // VerifyAndApplyDelta performs fail-closed verification of sdelta under
 // V1DeltaDomainContext and applies it onto base:
-//  1. Enforces sdelta.SuiteVersion >= minSuite and a known immutable suite.
+//  1. Rejects nil sdelta and enforces sdelta.SuiteVersion >= minSuite and a known immutable suite.
 //  2. Verifies the exact required hybrid signature set from a single pinned key ID.
 //  3. Unmarshals CanonicalPayload and checks inner SuiteVersion matches envelope.
 //  4. Enforces lease validity (now.Unix() <= delta.ExpiresAtUnix).
-//  5. Enforces strict epoch monotonicity (delta.NewEpoch > base.Epoch).
-//  6. Applies delta to base, validates WF_KeyTable, and verifies FullTableSha384.
+//  5. Validates structural delta invariants (ValidateKeyTableDelta).
+//  6. Requires non-nil base, enforces strict epoch monotonicity (delta.NewEpoch > base.Epoch),
+//     applies delta to base, verifies FullTableSha384, and validates WF_KeyTable.
 func (v *Verifier) VerifyAndApplyDelta(base *rcnpb.KeyTable, sdelta *rcnpb.SignedKeyTableDelta, now time.Time) (*rcnpb.KeyTable, error) {
-	if base == nil {
-		return nil, ErrNilKeyTable
-	}
 	if sdelta == nil {
 		return nil, ErrNilSignedDelta
 	}
@@ -299,6 +309,12 @@ func (v *Verifier) VerifyAndApplyDelta(base *rcnpb.KeyTable, sdelta *rcnpb.Signe
 	}
 	if now.Unix() > delta.ExpiresAtUnix {
 		return nil, fmt.Errorf("%w: now=%d expires=%d", ErrLeaseExpired, now.Unix(), delta.ExpiresAtUnix)
+	}
+	if err := ValidateKeyTableDelta(delta); err != nil {
+		return nil, err
+	}
+	if base == nil {
+		return nil, ErrNilKeyTable
 	}
 	if delta.NewEpoch <= base.Epoch {
 		return nil, fmt.Errorf("%w: got %d, base %d", ErrEpochRollback, delta.NewEpoch, base.Epoch)

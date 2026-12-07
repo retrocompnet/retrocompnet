@@ -1759,3 +1759,169 @@ func TestServerRegisterRateLimit(t *testing.T) {
 		}
 	})
 }
+
+type fakeRelayUpdatesStream struct {
+	grpc.ClientStream
+	ctx     context.Context
+	updates []*rcnpb.KeyTableUpdate
+	idx     int
+}
+
+func (f *fakeRelayUpdatesStream) Context() context.Context {
+	return f.ctx
+}
+
+func (f *fakeRelayUpdatesStream) Recv() (*rcnpb.KeyTableUpdate, error) {
+	if f.idx < len(f.updates) {
+		upd := f.updates[f.idx]
+		f.idx++
+		return upd, nil
+	}
+	<-f.ctx.Done()
+	return nil, f.ctx.Err()
+}
+
+type digestMismatchRelayClient struct {
+	rcnpb.CoordinationClient
+	mu              sync.Mutex
+	attempts        int
+	reqEpochs       chan uint64
+	firstStreamDone chan (<-chan struct{})
+	firstUpdates    []*rcnpb.KeyTableUpdate
+	resyncSnap      *rcnpb.SignedKeyTable
+}
+
+func (c *digestMismatchRelayClient) WatchKeyTableUpdates(ctx context.Context, in *rcnpb.SyncRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[rcnpb.KeyTableUpdate], error) {
+	c.mu.Lock()
+	c.attempts++
+	attempt := c.attempts
+	c.mu.Unlock()
+
+	c.reqEpochs <- in.GetLastSeenEpoch()
+
+	if attempt == 1 {
+		c.firstStreamDone <- ctx.Done()
+		return &fakeRelayUpdatesStream{
+			ctx:     ctx,
+			updates: c.firstUpdates,
+		}, nil
+	}
+	return &fakeRelayUpdatesStream{
+		ctx: ctx,
+		updates: []*rcnpb.KeyTableUpdate{
+			{Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: c.resyncSnap}},
+		},
+	}, nil
+}
+
+func TestKeyTableFilter_DeltaDigestMismatchTriggersFullResync(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	signer, err := keytable.GenerateSignerV1("relay-digest-mismatch-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	clk := newFakeClock()
+	st, err := store.NewMemoryStore(signer, time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close() error: %v", closeErr)
+		}
+	})
+
+	keyA := testWGKey(81)
+	keyB := testWGKey(82)
+	snapEpoch1, err := st.EnrollNode(1, keyA, keytable.IPv4(10, 253, 2, 1), nil, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	snapEpoch2, err := st.EnrollNode(2, keyB, keytable.IPv4(10, 253, 2, 2), nil, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	kt1, err := verifier.VerifySignedKeyTable(snapEpoch1, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 1) error: %v", err)
+	}
+	kt2, err := verifier.VerifySignedKeyTable(snapEpoch2, clk.Now(), 1)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 2) error: %v", err)
+	}
+	badDelta, err := keytable.ComputeDelta(kt1, kt2)
+	if err != nil {
+		t.Fatalf("ComputeDelta(1->2) error: %v", err)
+	}
+	badDelta.FullTableSha384[0] ^= 0xff
+	badSignedDelta, err := signer.SignKeyTableDelta(badDelta)
+	if err != nil {
+		t.Fatalf("SignKeyTableDelta(bad digest) error: %v", err)
+	}
+
+	if _, err := verifier.VerifyAndApplyDelta(kt1, badSignedDelta, clk.Now()); !errors.Is(err, keytable.ErrDeltaDigestMismatch) {
+		t.Fatalf("VerifyAndApplyDelta(bad digest) error = %v, want %v", err, keytable.ErrDeltaDigestMismatch)
+	}
+
+	filter, err := relay.NewKeyTableFilter(verifier, clk.Now)
+	if err != nil {
+		t.Fatalf("NewKeyTableFilter() error: %v", err)
+	}
+
+	client := &digestMismatchRelayClient{
+		reqEpochs:       make(chan uint64, 8),
+		firstStreamDone: make(chan (<-chan struct{}), 1),
+		firstUpdates: []*rcnpb.KeyTableUpdate{
+			{Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: snapEpoch1}},
+			{Update: &rcnpb.KeyTableUpdate_Delta{Delta: badSignedDelta}},
+		},
+		resyncSnap: snapEpoch2,
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchDone := make(chan error, 1)
+	go func() {
+		watchDone <- filter.Watch(watchCtx, client)
+	}()
+	t.Cleanup(func() {
+		cancelWatch()
+		if watchErr := <-watchDone; watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+			t.Errorf("filter.Watch() error: %v", watchErr)
+		}
+	})
+
+	if err := filter.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("filter.WaitForEpoch(2) after ErrDeltaDigestMismatch error: %v", err)
+	}
+
+	firstDone := <-client.firstStreamDone
+	select {
+	case <-firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first WatchKeyTableUpdates stream context was not canceled after ErrDeltaDigestMismatch")
+	}
+
+	firstEpoch := <-client.reqEpochs
+	secondEpoch := <-client.reqEpochs
+	if firstEpoch != 0 {
+		t.Errorf("first WatchKeyTableUpdates LastSeenEpoch = %d, want 0", firstEpoch)
+	}
+	if secondEpoch != 0 {
+		t.Errorf("reconnect WatchKeyTableUpdates LastSeenEpoch after ErrDeltaDigestMismatch = %d, want 0", secondEpoch)
+	}
+	if filter.FullTablesApplied() != 2 || filter.DeltasApplied() != 0 {
+		t.Errorf("filter counts = (full=%d delta=%d), want (2, 0)", filter.FullTablesApplied(), filter.DeltasApplied())
+	}
+	if !filter.AllowPeer(keyA) || !filter.AllowPeer(keyB) {
+		t.Errorf("AllowPeer(A, B) = (%v, %v), want (true, true)", filter.AllowPeer(keyA), filter.AllowPeer(keyB))
+	}
+}

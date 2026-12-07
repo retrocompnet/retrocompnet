@@ -137,21 +137,26 @@ func TestMerkleDeterminismAndValidation(t *testing.T) {
 		t.Fatal("singleTree.Root() unexpectedly equals emptyTree.Root()")
 	}
 
-	// Input peer ordering must not change the Merkle root.
+	// Canonical KeyTable builds deterministically, while unsorted peers are rejected.
 	kt1 := makeKeyTable(3, 100, 200, 25)
-	kt2 := proto.Clone(kt1).(*rcnpb.KeyTable)
-	slices.Reverse(kt2.Peers)
+	kt1Clone := proto.Clone(kt1).(*rcnpb.KeyTable)
 
 	tree1, err := merkle.BuildFromKeyTable(kt1)
 	if err != nil {
 		t.Fatalf("BuildFromKeyTable(kt1) error: %v", err)
 	}
-	tree2, err := merkle.BuildFromKeyTable(kt2)
+	tree1Clone, err := merkle.BuildFromKeyTable(kt1Clone)
 	if err != nil {
-		t.Fatalf("BuildFromKeyTable(kt2) error: %v", err)
+		t.Fatalf("BuildFromKeyTable(kt1Clone) error: %v", err)
 	}
-	if tree1.Root() != tree2.Root() {
-		t.Fatalf("Merkle roots differed across peer orderings: %x != %x", tree1.Root(), tree2.Root())
+	if tree1.Root() != tree1Clone.Root() {
+		t.Fatalf("Merkle roots differed across identical canonical KeyTables: %x != %x", tree1.Root(), tree1Clone.Root())
+	}
+
+	ktUnsorted := proto.Clone(kt1).(*rcnpb.KeyTable)
+	slices.Reverse(ktUnsorted.Peers)
+	if _, err := merkle.BuildFromKeyTable(ktUnsorted); !errors.Is(err, keytable.ErrUnsortedPeers) {
+		t.Errorf("BuildFromKeyTable(unsorted peers) error = %v, want %v", err, keytable.ErrUnsortedPeers)
 	}
 
 	// Invalid KeyTable must be rejected.

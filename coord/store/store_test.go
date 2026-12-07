@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"errors"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -390,5 +392,124 @@ func TestMemoryStoreBumpEpoch(t *testing.T) {
 	}
 	if nextKT.Epoch != 101 {
 		t.Errorf("RefreshLease() epoch after BumpEpoch(100) = %d, want 101", nextKT.Epoch)
+	}
+}
+
+func TestStoreEnrollNodeRelayRegionValidation(t *testing.T) {
+	t.Parallel()
+
+	validRegions := []struct {
+		name   string
+		region string
+	}{
+		{name: "empty", region: ""},
+		{name: "us_west", region: "us-west"},
+		{name: "eu_central_1", region: "eu-central-1"},
+		{name: "single_char", region: "a"},
+		{name: "max_64_chars", region: strings.Repeat("r", keytable.MaxRelayRegionLen)},
+	}
+
+	invalidRegions := []struct {
+		name   string
+		region string
+	}{
+		{name: "oversized_65_chars", region: strings.Repeat("r", keytable.MaxRelayRegionLen+1)},
+		{name: "uppercase", region: "US-West"},
+		{name: "leading_hyphen", region: "-us-west"},
+		{name: "trailing_hyphen", region: "us-west-"},
+		{name: "single_hyphen", region: "-"},
+		{name: "interior_space", region: "us west"},
+		{name: "newline", region: "us-west\n"},
+		{name: "tab", region: "us-west\t"},
+		{name: "nul_byte", region: "us-west\x00"},
+		{name: "control_char", region: "us-west\x1b"},
+		{name: "underscore", region: "us_west"},
+	}
+
+	backends := []struct {
+		name      string
+		makeStore func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock)
+	}{
+		{
+			name: "memory",
+			makeStore: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				return newTestStore(t)
+			},
+		},
+		{
+			name: "sqlite",
+			makeStore: func(t *testing.T) (store.Store, *keytable.Verifier, *fakeClock) {
+				t.Helper()
+				signer, err := keytable.GenerateSignerV1("coord-sqlite-region-v1")
+				if err != nil {
+					t.Fatalf("GenerateSignerV1() error: %v", err)
+				}
+				verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+				if err != nil {
+					t.Fatalf("NewVerifier() error: %v", err)
+				}
+				clk := &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
+				dbPath := filepath.Join(t.TempDir(), "coord.db")
+				st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+				if err != nil {
+					t.Fatalf("NewSQLiteStore() error: %v", err)
+				}
+				t.Cleanup(func() {
+					if closeErr := st.Close(); closeErr != nil {
+						t.Errorf("SQLiteStore.Close() error: %v", closeErr)
+					}
+				})
+				return st, verifier, clk
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			st, verifier, clk := b.makeStore(t)
+
+			// Reject every invalid region upfront without mutating store state.
+			for _, tc := range invalidRegions {
+				t.Run("invalid_"+tc.name, func(t *testing.T) {
+					if _, err := st.EnrollNode(1, testWGKey(1), keytable.IPv4(10, 253, 0, 1), nil, tc.region); !errors.Is(err, store.ErrInvalidInput) || !errors.Is(err, keytable.ErrInvalidRelayRegion) {
+						t.Errorf("EnrollNode(region=%q) error = %v, want ErrInvalidInput + ErrInvalidRelayRegion", tc.region, err)
+					}
+				})
+			}
+
+			peers, err := st.ListPeers()
+			if err != nil {
+				t.Fatalf("ListPeers() after invalid regions error: %v", err)
+			}
+			if len(peers) != 0 {
+				t.Fatalf("ListPeers() after invalid regions = %d peers, want 0", len(peers))
+			}
+
+			// Every valid region enrolls cleanly (reusing nodeID 1/key 1 proves the
+			// prior rejected calls left zero partial state).
+			var lastEpoch uint64
+			for i, tc := range validRegions {
+				nodeID := uint64(i + 1)
+				skt, err := st.EnrollNode(nodeID, testWGKey(byte(i+1)), keytable.IPv4(10, 253, 0, byte(i+1)), nil, tc.region)
+				if err != nil {
+					t.Fatalf("EnrollNode(node=%d, region=%q) unexpected error: %v", nodeID, tc.region, err)
+				}
+				kt, err := verifier.VerifySignedKeyTable(skt, clk.Now(), lastEpoch)
+				if err != nil {
+					t.Fatalf("VerifySignedKeyTable(node=%d, region=%q) error: %v", nodeID, tc.region, err)
+				}
+				lastEpoch = kt.Epoch
+				idx, err := keytable.BuildIndex(kt)
+				if err != nil {
+					t.Fatalf("BuildIndex(node=%d) error: %v", nodeID, err)
+				}
+				rec, ok := idx.ByNode(nodeID)
+				if !ok || rec.GetRelayRegion() != tc.region {
+					t.Errorf("ByNode(%d).RelayRegion = (%q, %v), want (%q, true)", nodeID, rec.GetRelayRegion(), ok, tc.region)
+				}
+			}
+		})
 	}
 }

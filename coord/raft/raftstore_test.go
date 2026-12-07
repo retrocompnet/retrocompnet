@@ -505,3 +505,204 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 		}
 	}
 }
+
+type injectedErrorStore struct {
+	*store.MemoryStore
+	mu        sync.Mutex
+	enrollErr error
+}
+
+func (s *injectedErrorStore) setEnrollErr(err error) {
+	s.mu.Lock()
+	s.enrollErr = err
+	s.mu.Unlock()
+}
+
+func (s *injectedErrorStore) EnrollNode(nodeID uint64, wgPubKey [32]byte, mgmtIP uint32, underlays []*rcnpb.UnderlayEndpoint, relayRegion string) (*rcnpb.SignedKeyTable, error) {
+	s.mu.Lock()
+	err := s.enrollErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.MemoryStore.EnrollNode(nodeID, wgPubKey, mgmtIP, underlays, relayRegion)
+}
+
+func TestRaftStoreDomainErrorsDoNotHaltRaft(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("raft-domain-err-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error = %v", err)
+	}
+	applyClock := raft.NewApplyClock(time.Now)
+	memStore, err := store.NewMemoryStore(signer, time.Hour, applyClock.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error = %v", err)
+	}
+	backing := &injectedErrorStore{MemoryStore: memStore}
+
+	wal, err := raft.NewSQLiteWAL(filepath.Join(t.TempDir(), "raft-wal.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wal.Close(); closeErr != nil {
+			t.Errorf("wal.Close() error = %v", closeErr)
+		}
+	})
+
+	net := raft.NewNetwork()
+	rs, err := raft.NewRaftStore(raft.RaftStoreConfig{
+		NodeConfig: raft.Config{
+			ID:           1,
+			Peers:        []raft.NodeID{1},
+			Transport:    net,
+			Storage:      wal,
+			TickInterval: 10 * time.Millisecond,
+			RPCTimeout:   500 * time.Millisecond,
+		},
+		Backing:        backing,
+		ApplyClock:     applyClock,
+		ProposeTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftStore() error = %v", err)
+	}
+	net.Register(rs.Node())
+	t.Cleanup(func() {
+		if closeErr := rs.Close(); closeErr != nil {
+			t.Errorf("rs.Close() error = %v", closeErr)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- rs.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-runErrCh; runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Errorf("RaftStore.Run() error = %v", runErr)
+		}
+	})
+
+	// Wait for single-node Raft leader election.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rs.Node().Status().Role == raft.RoleLeader {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rs.Node().Status().Role != raft.RoleLeader {
+		t.Fatalf("single-node RaftStore did not elect leader; status = %+v", rs.Node().Status())
+	}
+
+	var keyA [32]byte
+	keyA[0], keyA[31] = 0x11, 0x21
+
+	// Bare domain errors from pkg/keytable must be returned to the caller and
+	// advance LastApplied without halting RaftStore.Run.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "bare_invalid_relay_region", err: keytable.ErrInvalidRelayRegion},
+		{name: "bare_unsorted_peers", err: keytable.ErrUnsortedPeers},
+	} {
+		beforeApplied := rs.Node().Status().LastApplied
+		backing.setEnrollErr(tc.err)
+		_, err := rs.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), nil, "us-east")
+		if !errors.Is(err, tc.err) {
+			t.Fatalf("%s: EnrollNode() error = %v, want %v", tc.name, err, tc.err)
+		}
+		select {
+		case runErr := <-runErrCh:
+			t.Fatalf("%s: RaftStore.Run() halted unexpectedly with error: %v", tc.name, runErr)
+		default:
+		}
+		if after := rs.Node().Status().LastApplied; after <= beforeApplied {
+			t.Fatalf("%s: LastApplied did not advance (%d -> %d)", tc.name, beforeApplied, after)
+		}
+	}
+
+	// Real store-rejected invalid relay region must also be treated as a domain error.
+	backing.setEnrollErr(nil)
+	if _, err := rs.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), nil, "INVALID_REGION!"); !errors.Is(err, keytable.ErrInvalidRelayRegion) {
+		t.Fatalf("real invalid relay region: EnrollNode() error = %v, want %v", err, keytable.ErrInvalidRelayRegion)
+	}
+	select {
+	case runErr := <-runErrCh:
+		t.Fatalf("real invalid relay region: RaftStore.Run() halted unexpectedly with error: %v", runErr)
+	default:
+	}
+
+	// Subsequent valid mutation must commit cleanly on the still-healthy Raft node.
+	if _, err := rs.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), nil, "us-east"); err != nil {
+		t.Fatalf("valid EnrollNode(101) after domain errors failed: %v", err)
+	}
+}
+
+func TestNode_ProposeObservesUpdatedLastAppliedImmediately(t *testing.T) {
+	t.Parallel()
+
+	wal, err := raft.NewSQLiteWAL(filepath.Join(t.TempDir(), "wal.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL() error = %v", err)
+	}
+	t.Cleanup(func() { _ = wal.Close() })
+
+	net := raft.NewNetwork()
+	node, err := raft.New(raft.Config{
+		ID:           1,
+		Peers:        []raft.NodeID{1},
+		Transport:    net,
+		Storage:      wal,
+		TickInterval: 10 * time.Millisecond,
+		RPCTimeout:   500 * time.Millisecond,
+		Apply: func(raft.LogEntry) error {
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("raft.New() error = %v", err)
+	}
+	net.Register(node)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- node.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-runErrCh; runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Errorf("Node.Run() error = %v", runErr)
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if node.Status().Role == raft.RoleLeader {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if node.Status().Role != raft.RoleLeader {
+		t.Fatalf("single-node raft did not elect leader; status = %+v", node.Status())
+	}
+
+	for i := range 25 {
+		propCtx, propCancel := context.WithTimeout(ctx, 5*time.Second)
+		entry, err := node.Propose(propCtx, []byte{byte(i + 1)})
+		propCancel()
+		if err != nil {
+			t.Fatalf("Propose(%d) error = %v", i, err)
+		}
+		if got := node.Status().LastApplied; got < entry.Index {
+			t.Fatalf("iter %d: Status().LastApplied = %d immediately after Propose, want >= %d", i, got, entry.Index)
+		}
+	}
+}

@@ -514,6 +514,9 @@ func (s *SQLiteStore) EnrollNodeFull(
 	if err != nil {
 		return nil, err
 	}
+	if err := keytable.ValidateRelayRegion(relayRegion); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
 	if len(clientIPs) > 0 {
 		seen := make(map[uint32]struct{}, len(clientIPs))
 		for _, cip := range clientIPs {

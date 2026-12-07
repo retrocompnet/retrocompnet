@@ -589,6 +589,13 @@ func (n *Node) handleReady(
 				if n.cfg.Apply != nil {
 					applyErr = n.cfg.Apply(logEntry)
 				}
+				if applyErr == nil {
+					n.mu.Lock()
+					if entry.GetIndex() > n.lastApplied {
+						n.lastApplied = entry.GetIndex()
+					}
+					n.mu.Unlock()
+				}
 				if originID == n.cfg.ID && sessionID == n.sessionID && proposalID != 0 {
 					n.deliverWaiter(proposalID, proposeResult{
 						entry: logEntry,
@@ -598,6 +605,7 @@ func (n *Node) handleReady(
 				if applyErr != nil {
 					return fmt.Errorf("raft: apply entry at index %d: %w", entry.GetIndex(), applyErr)
 				}
+				continue
 			}
 		}
 
