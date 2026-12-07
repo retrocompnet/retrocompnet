@@ -472,7 +472,20 @@ rcn-noc gen-key \
 # Archive an offline encrypted backup of coord-v2027.key in the bank safe-deposit box!
 
 # Step 2: Dual-pin BOTH coord-v1 and coord-v2027 in rcn-os OTA and ConfigMap/rcn-coord-pub:
-# Ship rcn-os OTA update and update relay ConfigMap first; wait for 100% active fleet uptake!
+# Ship the overlap rcn-os OTA update (signed with the STILL-PINNED coord-v1.key per
+# OPERATIONS_MANUAL.md Section 8.5) and update relay ConfigMap first; wait for 100% active fleet uptake!
+rcn-noc sign-ota \
+  --key-file /secure/offline/coord-v1.key \
+  --version v0.2.0 \
+  --artifact rcn_os_update.img.gz \
+  --out release-manifest.json
+rcn-noc verify-ota \
+  --pub-file ./coord-v1.pub.json \
+  --manifest release-manifest.json \
+  --artifact rcn_os_update.img.gz
+gh release upload v0.2.0 release-manifest.json --repo retrocompnet/rcn-os
+gh release edit v0.2.0 --draft=false --repo retrocompnet/rcn-os
+
 kubectl create configmap rcn-coord-pub -n rcn \
   --from-file=coord-v1.pub.json=./coord-v1.pub.json \
   --from-file=coord-v2027.pub.json=./coord-v2027.pub.json \
@@ -490,7 +503,7 @@ kubectl rollout status statefulset/coord -n rcn --timeout=5m
 # Shred local plaintext key file:
 shred -u ./coord-v2027.key
 ```
-**Step 4 (Retire Old Key):** In the subsequent `rcn-os` OTA and `ConfigMap/rcn-coord-pub` release, remove the retired `coord-v1` public key.
+**Step 4 (Retire Old Key):** In the subsequent `rcn-os` OTA (built, signed offline with `coord-v2027.key` via `rcn-noc sign-ota`, and published per [OPERATIONS_MANUAL.md — Section 8.5](OPERATIONS_MANUAL.md#85-cutting-signing-and-publishing-an-rcn-os-release)) and `ConfigMap/rcn-coord-pub` release, remove the retired `coord-v1` public key.
 
 #### Part B — Emergency Recovery Using Safe-Deposit-Box `coord-recovery-v1`
 1. **Halt Compromised Coordinators Immediately:**
@@ -507,7 +520,7 @@ shred -u ./coord-v2027.key
    kubectl scale statefulset/coord -n rcn --replicas=3
    kubectl rollout status statefulset/coord -n rcn --timeout=5m
    ```
-4. **Ship Emergency Replacement Trust Bundle:** Generate a fresh online key (`coord-v2`) and a fresh offline safe-deposit-box recovery key (`coord-recovery-v2`), publish an emergency `rcn-os` release retiring compromised `coord-v1`, publish SHA-256 release fingerprints out-of-band on the subscriber mailing list and website, then rotate `coord` onto `coord-v2` and return `coord-recovery-v2` to the safe-deposit box.
+4. **Ship Emergency Replacement Trust Bundle:** Generate a fresh online key (`coord-v2`) and a fresh offline safe-deposit-box recovery key (`coord-recovery-v2`), build and sign an emergency `rcn-os` release retiring compromised `coord-v1` using `rcn-noc sign-ota --key-file /secure/offline/coord-recovery-v1.key` (full draft/verify/publish workflow in [OPERATIONS_MANUAL.md — Section 8.5](OPERATIONS_MANUAL.md#85-cutting-signing-and-publishing-an-rcn-os-release)), publish SHA-256 release fingerprints out-of-band on the subscriber mailing list and website, then rotate `coord` onto `coord-v2` and return `coord-recovery-v2` to the safe-deposit box.
 
 ### Verification
 - Confirm `coord` startup logs show the expected `key_id`, `ecdsa_p384_sha256`, and `mldsa65_sha256` fingerprints.
@@ -535,7 +548,21 @@ Upgrading the immutable control-plane signature suite from `CRYPTO_SUITE_VERSION
    kubectl set image deployment/relay-us-west -n rcn relay="ghcr.io/retrocompnet/relay:v0.2.0"
    kubectl rollout status deployment/relay-us-west -n rcn --timeout=3m
    ```
-2. Ship the `rcn-os` OTA update accepting both `V1` and `V2` (`min_suite_version = V1`). Wait until **100% of active enrolled Endpoints** have upgraded.
+2. Ship the `rcn-os` OTA update accepting both `V1` and `V2` (`min_suite_version = V1`) following the offline signing & draft-release workflow in [OPERATIONS_MANUAL.md — Section 8.5](OPERATIONS_MANUAL.md#85-cutting-signing-and-publishing-an-rcn-os-release):
+   ```bash
+   rcn-noc sign-ota \
+     --key-file /secure/offline/coord-v1.key \
+     --version v0.2.0 \
+     --artifact rcn_os_update.img.gz \
+     --out release-manifest.json
+   rcn-noc verify-ota \
+     --pub-file ./coord-v1.pub.json \
+     --manifest release-manifest.json \
+     --artifact rcn_os_update.img.gz
+   gh release upload v0.2.0 release-manifest.json --repo retrocompnet/rcn-os
+   gh release edit v0.2.0 --draft=false --repo retrocompnet/rcn-os
+   ```
+   Wait until **100% of active enrolled Endpoints** have upgraded.
 
 #### Phase 2 — NOC Hardware Canary Validation
 - Verify `V2` `SignedKeyTable` signing, verification latency on Pi 3 / Zero 2 W, wire payload size, and fail-closed tamper rejection on a staging/canary cluster before touching production `coord`.
@@ -548,7 +575,7 @@ kubectl rollout status statefulset/coord -n rcn --timeout=5m
 ```
 
 #### Phase 4 — Anti-Downgrade Lock-In (`min_suite_version = V2`)
-- Once 100% of active Endpoints and relays have confirmed `V2` epoch convergence for at least 48 hours (`2 x LEASE_TTL`), ship the next `rcn-os` OTA and `relay` image raising `min_suite_version = CRYPTO_SUITE_VERSION_V2`, permanently closing downgrade attacks back to `V1`.
+- Once 100% of active Endpoints and relays have confirmed `V2` epoch convergence for at least 48 hours (`2 x LEASE_TTL`), ship the next `rcn-os` OTA (via [OPERATIONS_MANUAL.md — Section 8.5](OPERATIONS_MANUAL.md#85-cutting-signing-and-publishing-an-rcn-os-release)) and `relay` image raising `min_suite_version = CRYPTO_SUITE_VERSION_V2`, permanently closing downgrade attacks back to `V1`.
 
 ### Verification
 - After Phase 3: confirm `rcn_sync_epoch` advances across all Endpoints and relays with zero `rcn_lease_expired == 1` alerts and zero signature verification errors in logs.

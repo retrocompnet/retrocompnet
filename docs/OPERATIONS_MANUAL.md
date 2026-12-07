@@ -551,7 +551,87 @@ RCN rejects ad-hoc runtime negotiation in favor of strict, WireGuard-style versi
   - `coord.db` (`coord/store/sqlite.go`) and `raft.db` (`coord/raft/sqlite_wal.go`) use idempotent `CREATE TABLE IF NOT EXISTS` and guarded additive `ALTER TABLE ... ADD COLUMN` statements with sensible defaults; `endpoint.db` (`endpoint/db/migrations/`) uses strictly sequential, forward-only numbered SQL migrations (`0000_base.sql`, `0001_settings.sql`, ...).
   - **Rolling N / N-1 Raft Compatibility**: Never drop, rename, or tighten constraints on an existing column or table in the same release that stops reading it. An N-1 `coord` binary must remain able to read and apply committed Raft entries against a database opened by Release N so rolling upgrades and binary-only rollbacks never corrupt state.
 
-### 8.5 Rollout & Cryptographic Cutover Flow
+### 8.5 Cutting, Signing, and Publishing an `rcn-os` Release
+
+Every `rcn-os` image release follows a strict **offline-signed, draft-first** pipeline so the `CRYPTO_SUITE_VERSION_V1` authority private key (`coord-v1.key`) never touches GitHub Actions or any CI runner, and Endpoints polling `/releases/latest` never observe an unsigned release.
+
+> **Pre-Flight Requirement:** Before cutting a release tag (`vX.Y.Z`), confirm all five verification gates in **Section 8.1** pass cleanly on the exact release commit.
+
+#### 1. Build the 4 Release Artifacts (CI Draft Release or Local Build)
+
+Both build paths produce the same four files via `ghcr.io/raspi-alpine/builder` (`rcn_os.env`):
+- `rcn_os.img.gz` + `rcn_os.img.gz.sha256` — full SD card image for initial Pi provisioning.
+- `rcn_os_update.img.gz` + `rcn_os_update.img.gz.sha256` — compressed ext4 A/B rootfs update image (must stay within `MaxArtifactBytes = 256 MiB` compressed and `DefaultMaxRootfsBytes = 512 MiB` decompressed).
+
+**Path A — GitHub Actions Draft Release (`rcn-os/.github/workflows/build.yaml`):**
+- Triggered automatically on pushing a semver tag (`vX.Y.Z`) or manually via `workflow_dispatch`.
+- Configures QEMU user-mode emulation via `docker/setup-qemu-action@v4` (`platforms: arm64`), resolves `RCN_OS_VERSION` to the pushed tag (or `os_version` input / `git describe`), downloads `ENDPOINT_AARCH64_URL` (verifying optional `ENDPOINT_AARCH64_SHA256`) and optional `COORD_PUB_URL` (`coord-v1.pub.json`), and runs `./build_image.sh`.
+- Verifies both `.sha256` checksums, logs the byte size and `sha384sum rcn_os_update.img.gz` in the workflow output, uploads workflow artifacts, and creates a **draft** GitHub Release (`draft: true`) containing the 4 build files. Because the release is a draft, `/releases/latest` does not expose it until signed and published in Step 2.
+
+**Path B — Local Build (`rcn-os/build_image.sh`):**
+```bash
+# Optionally stage the pinned authority public key so it is baked into
+# /etc/rcn/coord-v1.pub.json and wired to COORD_PUB_FILE in /etc/conf.d/endpoint:
+cp /path/to/coord-v1.pub.json rcn-os/coord-v1.pub.json
+
+cd rcn-os
+RCN_OS_VERSION=v0.1.0 ./build_image.sh
+```
+- `build_image.sh` cross-compiles `//endpoint:endpoint` (`linux/arm64`) via Bazel (`bazelisk` / `bazel`), resolves `RCN_OS_VERSION` (`RCN_OS_VERSION` env override → `git describe --tags --always --dirty` → `dev`), bakes `/etc/rcn/version` (`0644`) and optional `/etc/rcn/coord-v1.pub.json` into the immutable rootfs, and runs `ghcr.io/raspi-alpine/builder` (Podman or Docker) to emit the 4 release files in `rcn-os/`.
+
+#### 2. Offline `CRYPTO_SUITE_VERSION_V1` Signing, Local Verification & Atomic Publication
+
+1. **Download & Integrity-Check Update Artifact:** On the offline NOC signing workstation, obtain `rcn_os_update.img.gz` and `rcn_os_update.img.gz.sha256` from the draft release (or local build) and verify checksums (cross-checking `sha384sum` against the GitHub Actions log):
+   ```bash
+   sha256sum -c rcn_os_update.img.gz.sha256
+   sha384sum rcn_os_update.img.gz
+   ```
+2. **Sign Offline with Air-Gapped V1 Authority Key (`rcn-noc sign-ota`):** Produces `release-manifest.json` signed with both ECDSA-P384-SHA384 and ML-DSA-65 under domain separation context `"rcn-ota-v1"`:
+   ```bash
+   rcn-noc sign-ota \
+     --key-file /secure/offline/coord-v1.key \
+     --version v0.1.0 \
+     --artifact rcn_os_update.img.gz \
+     --out release-manifest.json
+   ```
+3. **Verify Locally Before Publishing (`rcn-noc verify-ota`):** Confirm the manifest and artifact pass strict verification against the pinned public key bundle:
+   ```bash
+   rcn-noc verify-ota \
+     --pub-file coord-v1.pub.json \
+     --manifest release-manifest.json \
+     --artifact rcn_os_update.img.gz
+   ```
+4. **Attach Manifest & Publish Atomically (`gh release`):** Upload `release-manifest.json` to the draft release first, then flip `--draft=false` so `/releases/latest` goes live atomically with the signed manifest already attached:
+   ```bash
+   # (If publishing a local build without a CI draft, create the draft first:)
+   # gh release create v0.1.0 --draft --repo retrocompnet/rcn-os \
+   #   rcn_os.img.gz rcn_os.img.gz.sha256 rcn_os_update.img.gz rcn_os_update.img.gz.sha256
+
+   gh release upload v0.1.0 release-manifest.json --repo retrocompnet/rcn-os
+   gh release edit v0.1.0 --draft=false --repo retrocompnet/rcn-os
+   ```
+
+#### 3. Endpoint Signed A/B OTA Consumption, Canary Verification & Automatic Rollback
+
+- **Polling & Pre-Download Cryptographic Verification:** `endpoint` polls `--update-url` (default `https://api.github.com/repos/retrocompnet/rcn-os/releases/latest`) every `--ota-check-interval` (`1h`) **only** when a V1 public key is configured via `--ota-pub-file` (falling back to `--coord-pub-file`). On each check, the updater:
+  1. Downloads and strictly parses `release-manifest.json` (`<= 64 KiB`).
+  2. Verifies **both** ECDSA-P384 and ML-DSA-65 signatures over domain `"rcn-ota-v1"` **before** downloading any artifact bytes.
+  3. Compares `manifest.version` against `/etc/rcn/version` (`--ota-os-version-file`) and skips already-installed versions.
+  4. Selects the exact release asset matching `manifest.artifact_name` (`--ota-artifact-name`, default `rcn_os_update.img.gz`), streams it with a hard `256 MiB` (`MaxArtifactBytes`) cap, and verifies exact `size_bytes` and SHA-384 digest.
+- **Staging vs. Automated A/B Rootfs Flash (`/etc/conf.d/endpoint`):**
+  - Default (`OTA_AUTO_APPLY="false"`): atomically stages the verified image at `/data/user/ota-staging/endpoint.staged` without modifying partitions.
+  - Live A/B flashing (`OTA_AUTO_APPLY="true"` → `--ota-auto-apply`): decompresses and streams the ext4 rootfs (`<= 512 MiB`, `DefaultMaxRootfsBytes`) strictly to the inactive A/B rootfs partition (`/dev/mmcblk0p2` or `/dev/mmcblk0p3`), performs a full read-back SHA-384 verification from the flashed partition, atomically flips `/uboot/uboot.dat` (`BootCounter=0`, `ActiveSlot=<inactive>`), and optionally triggers `/sbin/reboot` when `OTA_AUTO_REBOOT="true"` (`--ota-auto-reboot`).
+- **Boot Confirmation & Automatic Rollback:** On reboot into the newly flashed slot, U-Boot increments `BootCounter` (`0 → 1`). After `/usr/bin/endpoint` finishes startup checks and binds its HTTP listener with `CONFIRM_BOOT="true"` (`--confirm-boot`, `--uboot-dat /uboot/uboot.dat`), it resets `BootCounter` (`1 → 0`) to confirm the boot healthy. If the new image fails to boot cleanly twice (`BootCounter >= 2`), U-Boot automatically rolls `ActiveSlot` back to the previous known-good rootfs slot.
+- **Canary & Rollback Checks:** Watch a NOC canary Raspberry Pi before broad rollout:
+  - Inspect `/var/log/endpoint.log` for `"OTA A/B update applied"` and boot-confirmation success.
+  - After reboot, confirm `cat /etc/rcn/version` matches `vX.Y.Z` and `curl -sS http://10.253.x.y/metrics` reports `rcn_up 1`, `rcn_coord_connected 1`, and `rcn_lease_expired 0`.
+  - If a release regresses, immediately mark the GitHub Release back to draft or publish a fixed higher semver patch tag (`vX.Y.(Z+1)`) signed with the same offline workflow so Endpoints advance forward cleanly.
+
+#### 4. `key_id` Overlap Rotation Note During OTA
+
+During a planned authority key rollover (Section 6.3B / Section 8.4 Axis 2 / [Playbook 8](NOC_PLAYBOOKS.md#playbook-8-signing-key-rotation-key_id-overlap--safe-deposit-box-recovery-key)), the **overlap `rcn-os` release** that bakes the new `coord-v2027` public key alongside `coord-v1` **must** still be signed (`rcn-noc sign-ota`) using the **currently pinned** `coord-v1.key` so live Endpoints can verify and install it. Only after 100% of active Endpoints have upgraded to an `rcn-os` image pinning `coord-v2027` (or a dedicated `--ota-pub-file` trust bundle) may subsequent OTA releases be signed with `coord-v2027.key`. For emergency compromise recovery, sign the replacement `rcn-os` release with the pre-pinned offline safe-deposit-box recovery key (`coord-recovery-v1.key`).
+
+### 8.6 Rollout & Cryptographic Cutover Flow
 
 ```mermaid
 flowchart TD

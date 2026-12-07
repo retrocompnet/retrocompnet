@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"retrocomp.network/coord/store"
+	"retrocomp.network/endpoint/updater"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
 )
@@ -43,7 +46,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, bump-epoch, list-peers, list-revoked)")
+		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, bump-epoch, list-peers, list-revoked, sign-ota, verify-ota)")
 	}
 
 	subcmd := args[0]
@@ -70,6 +73,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runListPeers(subArgs, stdout, stderr)
 	case "list-revoked":
 		return runListRevoked(subArgs, stdout, stderr)
+	case "sign-ota":
+		return runSignOTA(subArgs, stdout, stderr)
+	case "verify-ota":
+		return runVerifyOTA(subArgs, stdout, stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", subcmd)
 	}
@@ -518,6 +525,236 @@ func runListRevoked(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func runSignOTA(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("sign-ota", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	keyFile := fs.String("key-file", "", "path to the CRYPTO_SUITE_VERSION_V1 authority private key JSON")
+	version := fs.String("version", "", "release version or tag (e.g., v0.1.0)")
+	artifactPath := fs.String("artifact", "", "path to the release artifact file to sign")
+	artifactName := fs.String("artifact-name", "", "manifest artifact_name (defaults to base name of --artifact)")
+	outPath := fs.String("out", "release-manifest.json", "output path for the signed release manifest JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *keyFile == "" {
+		return errors.New("--key-file is required")
+	}
+	if *version == "" {
+		return errors.New("--version is required")
+	}
+	if *artifactPath == "" {
+		return errors.New("--artifact is required")
+	}
+	if *outPath == "" {
+		return errors.New("--out must be non-empty")
+	}
+
+	name := *artifactName
+	if name == "" {
+		name = filepath.Base(*artifactPath)
+	}
+
+	signer, err := keytable.LoadSignerV1(*keyFile)
+	if err != nil {
+		return fmt.Errorf("load signer %q: %w", *keyFile, err)
+	}
+	artifactFile, err := openArtifactFile(*artifactPath)
+	if err != nil {
+		return fmt.Errorf("open artifact %q: %w", *artifactPath, err)
+	}
+	defer func() {
+		// Read-only file; close error cannot affect bytes already hashed.
+		_ = artifactFile.Close()
+	}()
+
+	manifest, err := updater.SignReleaseManifestReader(signer, *version, name, artifactFile, updater.MaxArtifactBytes)
+	if err != nil {
+		return fmt.Errorf("sign OTA manifest: %w", err)
+	}
+
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal OTA manifest: %w", err)
+	}
+	raw = append(raw, '\n')
+
+	if err := atomicWriteFile(*outPath, raw, 0o644); err != nil {
+		return fmt.Errorf("write OTA manifest %q: %w", *outPath, err)
+	}
+
+	_, err = fmt.Fprintf(
+		stdout,
+		"signed OTA manifest version=%q key_id=%q artifact_name=%q size_bytes=%d sha384_hex=%s out=%s\n",
+		manifest.Version,
+		manifest.KeyID,
+		manifest.ArtifactName,
+		manifest.SizeBytes,
+		manifest.SHA384Hex,
+		*outPath,
+	)
+	return err
+}
+
+func runVerifyOTA(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("verify-ota", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pubFile := fs.String("pub-file", "", "path to the CRYPTO_SUITE_VERSION_V1 authority public key JSON")
+	manifestPath := fs.String("manifest", "", "path to the signed release manifest JSON")
+	artifactPath := fs.String("artifact", "", "path to the release artifact file to verify")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *pubFile == "" {
+		return errors.New("--pub-file is required")
+	}
+	if *manifestPath == "" {
+		return errors.New("--manifest is required")
+	}
+	if *artifactPath == "" {
+		return errors.New("--artifact is required")
+	}
+
+	pubKey, err := keytable.LoadPublicKeyV1(*pubFile)
+	if err != nil {
+		return fmt.Errorf("load public key %q: %w", *pubFile, err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pubKey)
+	if err != nil {
+		return fmt.Errorf("create verifier: %w", err)
+	}
+
+	rawManifest, err := readFileCapped(*manifestPath, updater.MaxManifestBytes, updater.ErrManifestTooLarge)
+	if err != nil {
+		return fmt.Errorf("read manifest %q: %w", *manifestPath, err)
+	}
+	manifest, err := updater.ParseReleaseManifest(rawManifest)
+	if err != nil {
+		return fmt.Errorf("parse manifest %q: %w", *manifestPath, err)
+	}
+
+	artifactFile, err := openArtifactFile(*artifactPath)
+	if err != nil {
+		return fmt.Errorf("open artifact %q: %w", *artifactPath, err)
+	}
+	defer func() {
+		// Read-only file; close error cannot affect bytes already verified.
+		_ = artifactFile.Close()
+	}()
+
+	if err := updater.VerifyReleaseManifestReader(verifier, manifest, artifactFile); err != nil {
+		return fmt.Errorf("verify OTA manifest: %w", err)
+	}
+
+	_, err = fmt.Fprintf(
+		stdout,
+		"verified OTA manifest version=%q key_id=%q artifact_name=%q size_bytes=%d sha384_hex=%s\n",
+		manifest.Version,
+		manifest.KeyID,
+		manifest.ArtifactName,
+		manifest.SizeBytes,
+		manifest.SHA384Hex,
+	)
+	return err
+}
+
+func openArtifactFile(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close() // Best-effort cleanup on stat error.
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close() // Best-effort cleanup on directory error.
+		return nil, fmt.Errorf("%q is a directory", path)
+	}
+	if info.Mode().IsRegular() && info.Size() > updater.MaxArtifactBytes {
+		_ = f.Close() // Best-effort cleanup on oversized artifact.
+		return nil, fmt.Errorf("%w: %d bytes > %d", updater.ErrArtifactTooLarge, info.Size(), updater.MaxArtifactBytes)
+	}
+	return f, nil
+}
+
+func readFileCapped(path string, maxBytes int64, tooLargeErr error) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Read-only file; close error cannot affect bytes already read.
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%q is a directory", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", tooLargeErr, info.Size(), maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: file exceeded %d bytes", tooLargeErr, maxBytes)
+	}
+	return data, nil
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".release-manifest-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	closed := false
+	defer func() {
+		if !closed {
+			_ = tmp.Close() // Best-effort cleanup on error path.
+		}
+		if !committed {
+			_ = os.Remove(tmpPath) // Best-effort cleanup of uncommitted temp file.
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		closed = true
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	closed = true
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	committed = true
 	return nil
 }
 

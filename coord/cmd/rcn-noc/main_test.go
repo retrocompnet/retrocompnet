@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"crypto/mlkem"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"retrocomp.network/coord/store"
+	"retrocomp.network/endpoint/updater"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
 )
@@ -188,6 +194,17 @@ func TestNOCErrors(t *testing.T) {
 		{name: "bump_epoch_missing_db", args: []string{"bump-epoch", "--to", "100"}},
 		{name: "list_peers_missing_db", args: []string{"list-peers"}},
 		{name: "list_revoked_missing_db", args: []string{"list-revoked"}},
+		{name: "sign_ota_missing_key", args: []string{"sign-ota", "--version", "v0.1.0", "--artifact", "/tmp/a.img.gz"}},
+		{name: "sign_ota_missing_version", args: []string{"sign-ota", "--key-file", "/tmp/k.json", "--artifact", "/tmp/a.img.gz"}},
+		{name: "sign_ota_missing_artifact", args: []string{"sign-ota", "--key-file", "/tmp/k.json", "--version", "v0.1.0"}},
+		{name: "sign_ota_empty_out", args: []string{"sign-ota", "--key-file", "/tmp/k.json", "--version", "v0.1.0", "--artifact", "/tmp/a.img.gz", "--out", ""}},
+		{name: "sign_ota_extra_arg", args: []string{"sign-ota", "--key-file", "/tmp/k.json", "--version", "v0.1.0", "--artifact", "/tmp/a.img.gz", "extra"}},
+		{name: "sign_ota_bad_flag", args: []string{"sign-ota", "--unknown-flag"}},
+		{name: "verify_ota_missing_pub", args: []string{"verify-ota", "--manifest", "/tmp/m.json", "--artifact", "/tmp/a.img.gz"}},
+		{name: "verify_ota_missing_manifest", args: []string{"verify-ota", "--pub-file", "/tmp/p.json", "--artifact", "/tmp/a.img.gz"}},
+		{name: "verify_ota_missing_artifact", args: []string{"verify-ota", "--pub-file", "/tmp/p.json", "--manifest", "/tmp/m.json"}},
+		{name: "verify_ota_extra_arg", args: []string{"verify-ota", "--pub-file", "/tmp/p.json", "--manifest", "/tmp/m.json", "--artifact", "/tmp/a.img.gz", "extra"}},
+		{name: "verify_ota_bad_flag", args: []string{"verify-ota", "--unknown-flag"}},
 	}
 
 	for _, tc := range cases {
@@ -473,5 +490,271 @@ func TestNOCBumpEpochSubcommand(t *testing.T) {
 	}
 	if kt.Epoch != 100 || len(kt.Peers) != 2 {
 		t.Fatalf("verified KeyTable = (epoch=%d, peers=%d), want (100, 2)", kt.Epoch, len(kt.Peers))
+	}
+}
+
+func TestNOCSignAndVerifyOTARoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "coord-v1.key")
+	pubPath := filepath.Join(dir, "coord-v1.pub.json")
+	artifactPath := filepath.Join(dir, "rcn_os_update.img.gz")
+	manifestPath := filepath.Join(dir, "release-manifest.json")
+
+	artifactBytes := []byte("synthetic rcn-os update image payload for OTA signing test")
+	if err := os.WriteFile(artifactPath, artifactBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(artifact) error: %v", err)
+	}
+	wantSum := sha512.Sum384(artifactBytes)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	execCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	// 1. Generate authority key pair.
+	execCLI(t, "gen-key", "--key-file", keyPath, "--pub-out", pubPath, "--key-id", "ota-test-v1")
+
+	// 2. Sign OTA artifact with default --artifact-name (filepath.Base).
+	signOut := execCLI(t,
+		"sign-ota",
+		"--key-file", keyPath,
+		"--version", "v0.1.0",
+		"--artifact", artifactPath,
+		"--out", manifestPath,
+	)
+	for _, want := range []string{
+		`version="v0.1.0"`,
+		`key_id="ota-test-v1"`,
+		`artifact_name="rcn_os_update.img.gz"`,
+		"size_bytes=58",
+		"sha384_hex=" + wantHex,
+		"out=" + manifestPath,
+	} {
+		if !strings.Contains(signOut, want) {
+			t.Errorf("sign-ota output missing %q:\n%s", want, signOut)
+		}
+	}
+
+	// Verify manifest file mode (0644) and trailing newline formatting.
+	info, err := os.Stat(manifestPath)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", manifestPath, err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Errorf("manifest permissions = %04o, want 0644", got)
+	}
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", manifestPath, err)
+	}
+	if len(rawManifest) == 0 || rawManifest[len(rawManifest)-1] != '\n' {
+		t.Errorf("manifest JSON does not end with newline")
+	}
+
+	// 3. Verify OTA manifest and artifact round-trip.
+	verifyOut := execCLI(t,
+		"verify-ota",
+		"--pub-file", pubPath,
+		"--manifest", manifestPath,
+		"--artifact", artifactPath,
+	)
+	for _, want := range []string{
+		`version="v0.1.0"`,
+		`key_id="ota-test-v1"`,
+		`artifact_name="rcn_os_update.img.gz"`,
+		"size_bytes=58",
+		"sha384_hex=" + wantHex,
+	} {
+		if !strings.Contains(verifyOut, want) {
+			t.Errorf("verify-ota output missing %q:\n%s", want, verifyOut)
+		}
+	}
+
+	// 4. Sign with explicit --artifact-name override and verify.
+	customManifestPath := filepath.Join(dir, "custom-manifest.json")
+	customSignOut := execCLI(t,
+		"sign-ota",
+		"--key-file", keyPath,
+		"--version", "v0.2.0",
+		"--artifact", artifactPath,
+		"--artifact-name", "rcn-os-rpi5-v0.2.0.img.gz",
+		"--out", customManifestPath,
+	)
+	if !strings.Contains(customSignOut, `artifact_name="rcn-os-rpi5-v0.2.0.img.gz"`) {
+		t.Errorf("sign-ota(custom artifact-name) output = %q, want custom artifact_name", customSignOut)
+	}
+	execCLI(t,
+		"verify-ota",
+		"--pub-file", pubPath,
+		"--manifest", customManifestPath,
+		"--artifact", artifactPath,
+	)
+}
+
+func TestNOCVerifyOTATamperAndWrongKeyFailures(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "coord-v1.key")
+	pubPath := filepath.Join(dir, "coord-v1.pub.json")
+	wrongKeyIDKeyPath := filepath.Join(dir, "wrong-id.key")
+	wrongKeyIDPubPath := filepath.Join(dir, "wrong-id.pub.json")
+	sameIDWrongKeyPath := filepath.Join(dir, "same-id-wrong.key")
+	sameIDWrongPubPath := filepath.Join(dir, "same-id-wrong.pub.json")
+	artifactPath := filepath.Join(dir, "rcn_os_update.img.gz")
+	manifestPath := filepath.Join(dir, "release-manifest.json")
+
+	origArtifact := []byte("authentic rcn-os OTA image payload")
+	if err := os.WriteFile(artifactPath, origArtifact, 0o644); err != nil {
+		t.Fatalf("WriteFile(artifact) error: %v", err)
+	}
+
+	mustRun := func(args ...string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+	}
+
+	mustRun("gen-key", "--key-file", keyPath, "--pub-out", pubPath, "--key-id", "ota-auth-v1")
+	mustRun("gen-key", "--key-file", wrongKeyIDKeyPath, "--pub-out", wrongKeyIDPubPath, "--key-id", "other-authority-v1")
+	mustRun("gen-key", "--key-file", sameIDWrongKeyPath, "--pub-out", sameIDWrongPubPath, "--key-id", "ota-auth-v1")
+	mustRun("sign-ota", "--key-file", keyPath, "--version", "v1.0.0", "--artifact", artifactPath, "--out", manifestPath)
+
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("ReadFile(manifest) error: %v", err)
+	}
+
+	writeModifiedManifest := func(t *testing.T, name string, mutate func(*updater.ReleaseManifest)) string {
+		t.Helper()
+		var m updater.ReleaseManifest
+		if err := json.Unmarshal(rawManifest, &m); err != nil {
+			t.Fatalf("json.Unmarshal(manifest) error: %v", err)
+		}
+		mutate(&m)
+		outBytes, err := json.MarshalIndent(&m, "", "  ")
+		if err != nil {
+			t.Fatalf("json.MarshalIndent(manifest) error: %v", err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, append(outBytes, '\n'), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", p, err)
+		}
+		return p
+	}
+
+	// Tampered artifact (same length, flipped byte).
+	flippedBytes := append([]byte(nil), origArtifact...)
+	flippedBytes[0] ^= 0xff
+	flippedArtifactPath := filepath.Join(dir, "flipped.img.gz")
+	if err := os.WriteFile(flippedArtifactPath, flippedBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(flipped) error: %v", err)
+	}
+
+	// Tampered artifact (truncated).
+	truncatedArtifactPath := filepath.Join(dir, "truncated.img.gz")
+	if err := os.WriteFile(truncatedArtifactPath, origArtifact[:len(origArtifact)-1], 0o644); err != nil {
+		t.Fatalf("WriteFile(truncated) error: %v", err)
+	}
+
+	// Tampered manifests.
+	tamperedVersionPath := writeModifiedManifest(t, "tampered-version.json", func(m *updater.ReleaseManifest) {
+		m.Version = "v1.0.1"
+	})
+	tamperedArtifactNamePath := writeModifiedManifest(t, "tampered-name.json", func(m *updater.ReleaseManifest) {
+		m.ArtifactName = "evil.img.gz"
+	})
+
+	// Manifest with unknown JSON field (must be rejected strictly).
+	unknownFieldPath := filepath.Join(dir, "unknown-field.json")
+	unknownJSON := strings.Replace(string(rawManifest), "{", `{"unexpected": true,`, 1)
+	if err := os.WriteFile(unknownFieldPath, []byte(unknownJSON), 0o644); err != nil {
+		t.Fatalf("WriteFile(unknown-field) error: %v", err)
+	}
+
+	cases := []struct {
+		name         string
+		pubFile      string
+		manifestFile string
+		artifactFile string
+		wantErr      error
+	}{
+		{
+			name:         "tampered_artifact_hash",
+			pubFile:      pubPath,
+			manifestFile: manifestPath,
+			artifactFile: flippedArtifactPath,
+			wantErr:      updater.ErrHashMismatch,
+		},
+		{
+			name:         "tampered_artifact_size",
+			pubFile:      pubPath,
+			manifestFile: manifestPath,
+			artifactFile: truncatedArtifactPath,
+			wantErr:      updater.ErrSizeMismatch,
+		},
+		{
+			name:         "tampered_manifest_version",
+			pubFile:      pubPath,
+			manifestFile: tamperedVersionPath,
+			artifactFile: artifactPath,
+			wantErr:      keytable.ErrInvalidSignature,
+		},
+		{
+			name:         "tampered_manifest_artifact_name",
+			pubFile:      pubPath,
+			manifestFile: tamperedArtifactNamePath,
+			artifactFile: artifactPath,
+			wantErr:      keytable.ErrInvalidSignature,
+		},
+		{
+			name:         "manifest_unknown_field",
+			pubFile:      pubPath,
+			manifestFile: unknownFieldPath,
+			artifactFile: artifactPath,
+			wantErr:      updater.ErrInvalidManifest,
+		},
+		{
+			name:         "wrong_pub_key_different_id",
+			pubFile:      wrongKeyIDPubPath,
+			manifestFile: manifestPath,
+			artifactFile: artifactPath,
+			wantErr:      keytable.ErrUnknownKeyID,
+		},
+		{
+			name:         "wrong_pub_key_same_id",
+			pubFile:      sameIDWrongPubPath,
+			manifestFile: manifestPath,
+			artifactFile: artifactPath,
+			wantErr:      keytable.ErrInvalidSignature,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			err := run([]string{
+				"verify-ota",
+				"--pub-file", tc.pubFile,
+				"--manifest", tc.manifestFile,
+				"--artifact", tc.artifactFile,
+			}, &stdout, &stderr)
+			if err == nil {
+				t.Fatalf("verify-ota(%s) = nil, want error %v", tc.name, tc.wantErr)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("verify-ota(%s) error = %v, want errors.Is(_, %v)", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }
