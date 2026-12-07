@@ -5,13 +5,16 @@ package server
 
 import (
 	"context"
+	"crypto/mlkem"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -32,6 +35,16 @@ const (
 	// DefaultFullSyncWaitTimeout is the default time a caller waits for a full
 	// sync semaphore slot before failing with codes.ResourceExhausted.
 	DefaultFullSyncWaitTimeout = 5 * time.Second
+
+	// DefaultFullSyncHoldTimeout bounds how long a synchronous full-snapshot
+	// stream.Send may stall before abortSlowClient forcibly closes the peer's
+	// underlying transport connection, releasing fullSyncSem without concurrent
+	// ServerStream access.
+	DefaultFullSyncHoldTimeout = 5 * time.Second
+
+	// DefaultRotateKeyMinInterval is the default minimum interval between
+	// WireGuard key rotations by the same enrolled node.
+	DefaultRotateKeyMinInterval = time.Minute
 )
 
 // NodeAuthenticator extracts and verifies the enrolled node ID of a calling
@@ -78,6 +91,34 @@ func WithFullSyncWaitTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithFullSyncHoldTimeout sets how long a synchronous full-snapshot stream.Send
+// may stall before abortSlowClient is invoked to close the slow peer's
+// connection. Zero disables the slow-client abort timer.
+func WithFullSyncHoldTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.fullSyncHoldTimeout = timeout
+	}
+}
+
+// WithAbortSlowClient registers a callback invoked with the client's peer
+// address when a synchronous full-snapshot or delta stream.Send stalls longer
+// than fullSyncHoldTimeout. Closing the peer's underlying net.Conn unblocks
+// stream.Send on the handler goroutine cleanly without concurrent ServerStream
+// calls.
+func WithAbortSlowClient(fn func(peerAddr string)) Option {
+	return func(s *Server) {
+		s.abortSlowClient = fn
+	}
+}
+
+// WithRotateKeyMinInterval sets the per-node minimum interval between
+// RotateKey calls. Zero disables per-node RotateKey rate limiting.
+func WithRotateKeyMinInterval(interval time.Duration) Option {
+	return func(s *Server) {
+		s.rotateKeyMinInterval = interval
+	}
+}
+
 // WithShutdownCh configures an optional channel whose closure signals active
 // watch streams (WatchKeyTable and WatchKeyTableUpdates) to terminate cleanly
 // during graceful server shutdown.
@@ -104,10 +145,16 @@ type Server struct {
 	maxAllocationsPerNode  int
 	maxConcurrentFullSyncs int
 	fullSyncWaitTimeout    time.Duration
+	fullSyncHoldTimeout    time.Duration
+	abortSlowClient        func(peerAddr string)
+	rotateKeyMinInterval   time.Duration
 	fullSyncSem            chan struct{}
 	shutdownCh             <-chan struct{}
 	now                    func() time.Time
 	ipAlloc                *IPAllocationServer
+
+	rotateMu         sync.Mutex
+	lastRotateByNode map[uint64]time.Time
 
 	fullSyncsServed           atomic.Uint64
 	deltasServed              atomic.Uint64
@@ -129,7 +176,10 @@ func New(st store.Store, auth NodeAuthenticator, opts ...Option) (*Server, error
 		maxAllocationsPerNode:  DefaultMaxAllocationsPerNode,
 		maxConcurrentFullSyncs: DefaultMaxConcurrentFullSyncs,
 		fullSyncWaitTimeout:    DefaultFullSyncWaitTimeout,
+		fullSyncHoldTimeout:    DefaultFullSyncHoldTimeout,
+		rotateKeyMinInterval:   DefaultRotateKeyMinInterval,
 		now:                    time.Now,
+		lastRotateByNode:       make(map[uint64]time.Time),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -144,6 +194,12 @@ func New(st store.Store, auth NodeAuthenticator, opts ...Option) (*Server, error
 	}
 	if s.fullSyncWaitTimeout < 0 {
 		return nil, fmt.Errorf("server: full sync wait timeout must be non-negative, got %v", s.fullSyncWaitTimeout)
+	}
+	if s.fullSyncHoldTimeout < 0 {
+		return nil, fmt.Errorf("server: full sync hold timeout must be non-negative, got %v", s.fullSyncHoldTimeout)
+	}
+	if s.rotateKeyMinInterval < 0 {
+		return nil, fmt.Errorf("server: rotate key min interval must be non-negative, got %v", s.rotateKeyMinInterval)
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -179,6 +235,15 @@ func (s *Server) Stats() Stats {
 	}
 }
 
+func (s *Server) makeFullSyncRelease() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-s.fullSyncSem
+		})
+	}
+}
+
 func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
@@ -190,7 +255,7 @@ func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 	}
 	select {
 	case s.fullSyncSem <- struct{}{}:
-		return func() { <-s.fullSyncSem }, nil
+		return s.makeFullSyncRelease(), nil
 	default:
 	}
 	if s.fullSyncWaitTimeout == 0 {
@@ -203,7 +268,7 @@ func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 
 	select {
 	case s.fullSyncSem <- struct{}{}:
-		return func() { <-s.fullSyncSem }, nil
+		return s.makeFullSyncRelease(), nil
 	case <-s.shutdownCh:
 		return nil, status.Error(codes.Unavailable, "server shutting down")
 	case <-ctx.Done():
@@ -212,6 +277,33 @@ func (s *Server) acquireFullSyncSlot(ctx context.Context) (func(), error) {
 		s.fullSyncBackpressureDrops.Add(1)
 		return nil, status.Error(codes.ResourceExhausted, "timed out waiting for full sync slot")
 	}
+}
+
+type trySubscriber interface {
+	TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error)
+}
+
+type epochReader interface {
+	LatestEpoch() uint64
+}
+
+func (s *Server) latestEpoch() (uint64, bool) {
+	if er, ok := s.store.(epochReader); ok {
+		return er.LatestEpoch(), true
+	}
+	return 0, false
+}
+
+func (s *Server) subscribeStore() (<-chan *rcnpb.SignedKeyTable, func(), error) {
+	if ts, ok := s.store.(trySubscriber); ok {
+		ch, unsub, err := ts.TrySubscribe()
+		if err != nil {
+			return nil, nil, mapStoreError(err)
+		}
+		return ch, unsub, nil
+	}
+	ch, unsub := s.store.Subscribe()
+	return ch, unsub, nil
 }
 
 // GetKeyTable returns the latest signed KeyTable snapshot from the store,
@@ -252,7 +344,10 @@ func (s *Server) GetPeerMLKEMKey(_ context.Context, req *rcnpb.GetPeerMLKEMKeyRe
 // peers never receive stale or duplicate tables, and bounds initial full
 // snapshots with the server's concurrent full-sync semaphore.
 func (s *Server) WatchKeyTable(req *rcnpb.SyncRequest, stream grpc.ServerStreamingServer[rcnpb.SignedKeyTable]) error {
-	ch, unsubscribe := s.store.Subscribe()
+	ch, unsubscribe, err := s.subscribeStore()
+	if err != nil {
+		return err
+	}
 	defer unsubscribe()
 
 	ctx := stream.Context()
@@ -264,12 +359,11 @@ func (s *Server) WatchKeyTable(req *rcnpb.SyncRequest, stream grpc.ServerStreami
 	default:
 	}
 
-	latest := s.store.Latest()
-	latestEpoch, err := extractEpoch(latest)
-	if err != nil {
-		return status.Errorf(codes.Internal, "decode latest key table epoch: %v", err)
+	needInitial := true
+	if latestEpoch, ok := s.latestEpoch(); ok {
+		needInitial = latestEpoch > sentEpoch
 	}
-	if latestEpoch > sentEpoch {
+	if needInitial {
 		sentEpoch, err = s.sendFullSnapshotOnWatch(ctx, stream, sentEpoch)
 		if err != nil {
 			return err
@@ -293,13 +387,66 @@ func (s *Server) WatchKeyTable(req *rcnpb.SyncRequest, stream grpc.ServerStreami
 			if ep <= sentEpoch {
 				continue
 			}
-			if err := stream.Send(skt); err != nil {
+			sentEpoch, err = s.sendFullSnapshotFrameOnWatch(ctx, stream, skt, ep, sentEpoch)
+			if err != nil {
 				return err
 			}
-			s.fullSyncsServed.Add(1)
-			sentEpoch = ep
 		}
 	}
+}
+
+func (s *Server) armFullSyncSendAbort(ctx context.Context) func() {
+	if s.fullSyncHoldTimeout <= 0 || s.abortSlowClient == nil {
+		return func() {}
+	}
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.Addr == nil {
+		return func() {}
+	}
+	addr := p.Addr.String()
+	if addr == "" {
+		return func() {}
+	}
+	abortFn := s.abortSlowClient
+	var (
+		mu       sync.Mutex
+		disarmed bool
+	)
+	timer := time.AfterFunc(s.fullSyncHoldTimeout, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if disarmed {
+			return
+		}
+		abortFn(addr)
+	})
+	return func() {
+		mu.Lock()
+		disarmed = true
+		mu.Unlock()
+		timer.Stop()
+	}
+}
+
+func (s *Server) sendFullSnapshotFrameOnWatch(
+	ctx context.Context,
+	stream grpc.ServerStreamingServer[rcnpb.SignedKeyTable],
+	skt *rcnpb.SignedKeyTable,
+	ep, sentEpoch uint64,
+) (uint64, error) {
+	release, err := s.acquireFullSyncSlot(ctx)
+	if err != nil {
+		return sentEpoch, err
+	}
+	defer release()
+
+	disarm := s.armFullSyncSendAbort(ctx)
+	defer disarm()
+	if err := stream.Send(skt); err != nil {
+		return sentEpoch, err
+	}
+	s.fullSyncsServed.Add(1)
+	return ep, nil
 }
 
 func (s *Server) sendFullSnapshotOnWatch(ctx context.Context, stream grpc.ServerStreamingServer[rcnpb.SignedKeyTable], sentEpoch uint64) (uint64, error) {
@@ -317,6 +464,8 @@ func (s *Server) sendFullSnapshotOnWatch(ctx context.Context, stream grpc.Server
 	if snapEpoch <= sentEpoch {
 		return sentEpoch, nil
 	}
+	disarm := s.armFullSyncSendAbort(ctx)
+	defer disarm()
 	if err := stream.Send(snap); err != nil {
 		return sentEpoch, err
 	}
@@ -330,7 +479,10 @@ func (s *Server) sendFullSnapshotOnWatch(ctx context.Context, stream grpc.Server
 // sync (last_seen_epoch == 0) or when the client has lagged past the delta ring
 // buffer.
 func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.ServerStreamingServer[rcnpb.KeyTableUpdate]) error {
-	ch, unsubscribe := s.store.Subscribe()
+	ch, unsubscribe, err := s.subscribeStore()
+	if err != nil {
+		return err
+	}
 	defer unsubscribe()
 
 	ctx := stream.Context()
@@ -342,8 +494,7 @@ func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.Server
 	default:
 	}
 
-	var err error
-	clientEpoch, err = s.deliverKeyTableUpdate(ctx, stream, clientEpoch, s.store.Latest())
+	clientEpoch, err = s.deliverInitialKeyTableUpdate(ctx, stream, clientEpoch)
 	if err != nil {
 		return err
 	}
@@ -358,7 +509,11 @@ func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.Server
 			if !ok {
 				return nil
 			}
-			clientEpoch, err = s.deliverKeyTableUpdate(ctx, stream, clientEpoch, skt)
+			targetEpoch, err := extractEpoch(skt)
+			if err != nil {
+				return status.Errorf(codes.Internal, "decode key table epoch: %v", err)
+			}
+			clientEpoch, err = s.deliverKeyTableUpdateToEpoch(ctx, stream, clientEpoch, targetEpoch)
 			if err != nil {
 				return err
 			}
@@ -366,32 +521,59 @@ func (s *Server) WatchKeyTableUpdates(req *rcnpb.SyncRequest, stream grpc.Server
 	}
 }
 
-func (s *Server) deliverKeyTableUpdate(
+func (s *Server) deliverInitialKeyTableUpdate(
 	ctx context.Context,
 	stream grpc.ServerStreamingServer[rcnpb.KeyTableUpdate],
 	clientEpoch uint64,
-	target *rcnpb.SignedKeyTable,
 ) (uint64, error) {
-	targetEpoch, err := extractEpoch(target)
-	if err != nil {
-		return clientEpoch, status.Errorf(codes.Internal, "decode key table epoch: %v", err)
+	if latestEpoch, ok := s.latestEpoch(); ok {
+		return s.deliverKeyTableUpdateToEpoch(ctx, stream, clientEpoch, latestEpoch)
 	}
+
+	release, err := s.acquireFullSyncSlot(ctx)
+	if err != nil {
+		return clientEpoch, err
+	}
+	defer release()
+
+	snap := s.store.Latest()
+	snapEpoch, err := extractEpoch(snap)
+	if err != nil {
+		return clientEpoch, status.Errorf(codes.Internal, "decode latest key table epoch: %v", err)
+	}
+	if snapEpoch <= clientEpoch {
+		return clientEpoch, nil
+	}
+	if clientEpoch > 0 {
+		if chain, ok := s.collectDeltaChain(clientEpoch, snapEpoch); ok {
+			release()
+			return s.sendDeltaChain(ctx, stream, clientEpoch, chain)
+		}
+	}
+	disarm := s.armFullSyncSendAbort(ctx)
+	defer disarm()
+	if err := stream.Send(&rcnpb.KeyTableUpdate{
+		Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: snap},
+	}); err != nil {
+		return clientEpoch, err
+	}
+	s.fullSyncsServed.Add(1)
+	return snapEpoch, nil
+}
+
+func (s *Server) deliverKeyTableUpdateToEpoch(
+	ctx context.Context,
+	stream grpc.ServerStreamingServer[rcnpb.KeyTableUpdate],
+	clientEpoch uint64,
+	targetEpoch uint64,
+) (uint64, error) {
 	if targetEpoch <= clientEpoch {
 		return clientEpoch, nil
 	}
 
 	if clientEpoch > 0 {
 		if chain, ok := s.collectDeltaChain(clientEpoch, targetEpoch); ok {
-			for _, step := range chain {
-				if err := stream.Send(&rcnpb.KeyTableUpdate{
-					Update: &rcnpb.KeyTableUpdate_Delta{Delta: step.delta},
-				}); err != nil {
-					return clientEpoch, err
-				}
-				s.deltasServed.Add(1)
-				clientEpoch = step.newEpoch
-			}
-			return clientEpoch, nil
+			return s.sendDeltaChain(ctx, stream, clientEpoch, chain)
 		}
 	}
 
@@ -409,6 +591,8 @@ func (s *Server) deliverKeyTableUpdate(
 	if snapEpoch <= clientEpoch {
 		return clientEpoch, nil
 	}
+	disarm := s.armFullSyncSendAbort(ctx)
+	defer disarm()
 	if err := stream.Send(&rcnpb.KeyTableUpdate{
 		Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: snap},
 	}); err != nil {
@@ -416,6 +600,29 @@ func (s *Server) deliverKeyTableUpdate(
 	}
 	s.fullSyncsServed.Add(1)
 	return snapEpoch, nil
+}
+
+func (s *Server) sendDeltaChain(
+	ctx context.Context,
+	stream grpc.ServerStreamingServer[rcnpb.KeyTableUpdate],
+	clientEpoch uint64,
+	chain []deltaStep,
+) (uint64, error) {
+	if len(chain) == 0 {
+		return clientEpoch, nil
+	}
+	disarm := s.armFullSyncSendAbort(ctx)
+	defer disarm()
+	for _, step := range chain {
+		if err := stream.Send(&rcnpb.KeyTableUpdate{
+			Update: &rcnpb.KeyTableUpdate_Delta{Delta: step.delta},
+		}); err != nil {
+			return clientEpoch, err
+		}
+		s.deltasServed.Add(1)
+		clientEpoch = step.newEpoch
+	}
+	return clientEpoch, nil
 }
 
 type deltaStep struct {
@@ -468,6 +675,25 @@ func (s *Server) UpdateUnderlay(ctx context.Context, req *rcnpb.UpdateUnderlayRe
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
+	if len(req.UnderlayEndpoints) > keytable.MaxUnderlayEndpointsPerPeer {
+		return nil, status.Errorf(
+			codes.InvalidArgument,
+			"too many underlay endpoints: %d exceeds maximum %d",
+			len(req.UnderlayEndpoints),
+			keytable.MaxUnderlayEndpointsPerPeer,
+		)
+	}
+	for i, ep := range req.UnderlayEndpoints {
+		if ep == nil {
+			return nil, status.Errorf(codes.InvalidArgument, "underlay endpoint %d is nil", i)
+		}
+		if err := keytable.ValidateUnderlayHost(ep.Host); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "underlay endpoint %d: %v", i, err)
+		}
+		if ep.Port == 0 || ep.Port > 65535 {
+			return nil, status.Errorf(codes.InvalidArgument, "underlay endpoint %d port %d out of range [1, 65535]", i, ep.Port)
+		}
+	}
 	if _, err := s.store.UpdateUnderlay(nodeID, req.UnderlayEndpoints); err != nil {
 		return nil, mapStoreError(err)
 	}
@@ -484,8 +710,13 @@ func (s *Server) RotateKey(ctx context.Context, req *rcnpb.RotateKeyRequest) (*r
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
-	if len(req.NewWgPublicKey) != keytable.WGKeySize {
-		return nil, status.Errorf(codes.InvalidArgument, "new_wg_public_key must be %d bytes, got %d", keytable.WGKeySize, len(req.NewWgPublicKey))
+	if err := keytable.ValidateWGPublicKey(req.NewWgPublicKey); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid new_wg_public_key: %v", err)
+	}
+
+	rollbackRateLimit, err := s.reserveRotateKeySlot(nodeID)
+	if err != nil {
+		return nil, err
 	}
 
 	var newKey [keytable.WGKeySize]byte
@@ -493,9 +724,87 @@ func (s *Server) RotateKey(ctx context.Context, req *rcnpb.RotateKeyRequest) (*r
 
 	signed, err := s.store.RotateKey(nodeID, newKey)
 	if err != nil {
+		if isTransientRotateError(err) {
+			rollbackRateLimit()
+		}
 		return nil, mapStoreError(err)
 	}
 	return &rcnpb.RotateKeyResponse{LatestTable: signed}, nil
+}
+
+func isTransientRotateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var notLeader interface{ IsNotLeader() bool }
+	if errors.As(err, &notLeader) && notLeader.IsNotLeader() {
+		return true
+	}
+	return hasUncommittedRaftCause(err)
+}
+
+func hasUncommittedRaftCause(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch err.Error() {
+	case "raft: node is not leader", "raft: node stopped":
+		return true
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		return hasUncommittedRaftCause(u.Unwrap())
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range u.Unwrap() {
+			if hasUncommittedRaftCause(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) reserveRotateKeySlot(nodeID uint64) (func(), error) {
+	if s.rotateKeyMinInterval <= 0 {
+		return func() {}, nil
+	}
+	now := s.now()
+	s.rotateMu.Lock()
+	defer s.rotateMu.Unlock()
+
+	if prev, ok := s.lastRotateByNode[nodeID]; ok {
+		if elapsed := now.Sub(prev); elapsed < s.rotateKeyMinInterval {
+			return nil, status.Errorf(
+				codes.ResourceExhausted,
+				"node %d rotated key too recently; retry after %s",
+				nodeID,
+				(s.rotateKeyMinInterval - elapsed).Round(time.Second),
+			)
+		}
+	}
+	prev, hadPrev := s.lastRotateByNode[nodeID]
+	s.lastRotateByNode[nodeID] = now
+	if len(s.lastRotateByNode) > 4096 {
+		for id, ts := range s.lastRotateByNode {
+			if id != nodeID && now.Sub(ts) >= s.rotateKeyMinInterval {
+				delete(s.lastRotateByNode, id)
+			}
+		}
+	}
+	return func() {
+		s.rotateMu.Lock()
+		defer s.rotateMu.Unlock()
+		if cur, ok := s.lastRotateByNode[nodeID]; ok && cur.Equal(now) {
+			if hadPrev {
+				s.lastRotateByNode[nodeID] = prev
+			} else {
+				delete(s.lastRotateByNode, nodeID)
+			}
+		}
+	}, nil
 }
 
 // RegisterMLKEMKey registers the authenticated calling node's 1,568-byte
@@ -508,6 +817,17 @@ func (s *Server) RegisterMLKEMKey(ctx context.Context, req *rcnpb.RegisterMLKEMK
 	}
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	if len(req.MlkemPublicKey) != keytable.MLKEMPublicKeySize {
+		return nil, status.Errorf(
+			codes.InvalidArgument,
+			"mlkem_public_key must be %d bytes, got %d",
+			keytable.MLKEMPublicKeySize,
+			len(req.MlkemPublicKey),
+		)
+	}
+	if _, err := mlkem.NewEncapsulationKey1024(req.MlkemPublicKey); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid mlkem_public_key: %v", err)
 	}
 
 	signed, err := s.store.RegisterMLKEMKey(nodeID, req.MlkemPublicKey)
@@ -536,13 +856,13 @@ func mapStoreError(err error) error {
 		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, store.ErrNoMLKEMCommitment):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, store.ErrQuotaExceeded), errors.Is(err, store.ErrSubnetExhausted):
+	case errors.Is(err, store.ErrQuotaExceeded), errors.Is(err, store.ErrSubnetExhausted), errors.Is(err, store.ErrTooManySubscribers):
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, store.ErrKeyAlreadyUsed), errors.Is(err, store.ErrNodeExists), errors.Is(err, store.ErrIPInUse),
 		errors.Is(err, store.ErrCommitmentInUse), errors.Is(err, store.ErrMLKEMKeyInUse):
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, store.ErrInvalidUnderlay), errors.Is(err, store.ErrInvalidIP), errors.Is(err, store.ErrInvalidNodeID),
-		errors.Is(err, store.ErrIPNotOwned), errors.Is(err, store.ErrInvalidInput):
+		errors.Is(err, store.ErrIPNotOwned), errors.Is(err, store.ErrInvalidInput), errors.Is(err, keytable.ErrInvalidWGKey):
 		return status.Error(codes.InvalidArgument, err.Error())
 	default:
 		return status.Errorf(codes.Internal, "internal store error: %v", err)

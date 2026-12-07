@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,16 +30,31 @@ const (
 	// peer endpoint mappings on a relay Server.
 	DefaultMaxPeers = 10000
 
-	serveReadDeadline       = 50 * time.Millisecond
-	udpReadBufferSize       = 65535
-	initialReconnectBackoff = 200 * time.Millisecond
-	maxReconnectBackoff     = 30 * time.Second
-	maxPruneInterval        = 30 * time.Second
+	// DefaultRegisterRatePerSec is the default per-source-IP steady-state rate
+	// limit (packets per second) for MsgTypeRegister and MsgTypeKeepalive frames.
+	DefaultRegisterRatePerSec = 32.0
+
+	// DefaultRegisterBurst is the default per-source-IP token bucket burst size
+	// for MsgTypeRegister and MsgTypeKeepalive frames.
+	DefaultRegisterBurst = 64
+
+	serveReadDeadline          = 50 * time.Millisecond
+	udpReadBufferSize          = 65535
+	initialReconnectBackoff    = 200 * time.Millisecond
+	maxReconnectBackoff        = 30 * time.Second
+	maxPruneInterval           = 30 * time.Second
+	registerPruneInterval      = 10 * time.Second
+	defaultMaxRateLimitBuckets = 4096
+	rateLimitIdleExpiry        = 2 * time.Minute
+	rateLimitMaxIdleExpiry     = time.Hour
+	rateLimitPruneInterval     = 30 * time.Second
 )
 
 // Server and KeyTableFilter sentinel errors.
 var (
 	ErrNilSourceAddr    = errors.New("relay: source address is nil")
+	ErrSelfForward      = errors.New("relay: sender and receiver public keys must differ")
+	ErrRateLimited      = errors.New("relay: source IP rate limit exceeded")
 	ErrUnauthorizedPeer = errors.New("relay: peer public key is not authorized")
 	ErrMaxPeersReached  = errors.New("relay: maximum peer capacity reached")
 	ErrNilVerifier      = errors.New("relay: keytable verifier is required")
@@ -54,6 +71,18 @@ type Config struct {
 	// MaxPeers caps the number of concurrent peer endpoint mappings. Zero
 	// defaults to DefaultMaxPeers.
 	MaxPeers int
+
+	// RegisterRatePerSec limits how many MsgTypeRegister and MsgTypeKeepalive
+	// packets per second are accepted from a single source IP address. Zero
+	// defaults to DefaultRegisterRatePerSec; a negative value (such as -1)
+	// disables per-source-IP register/keepalive rate limiting.
+	RegisterRatePerSec float64
+
+	// RegisterBurst sets the per-source-IP token bucket burst size for
+	// MsgTypeRegister and MsgTypeKeepalive packets. Zero defaults to
+	// DefaultRegisterBurst; a negative value (such as -1) disables
+	// per-source-IP register/keepalive rate limiting.
+	RegisterBurst int
 
 	// AllowPeer optionally filters which WireGuard public keys may register or
 	// receive forwarded frames. When nil, any peer is permitted. Wire this to
@@ -73,6 +102,7 @@ type Stats struct {
 	DroppedUnauthorized uint64
 	DroppedUnknownDest  uint64
 	DroppedPeerLimit    uint64
+	DroppedRateLimited  uint64
 }
 
 // KeyTableFilter maintains a thread-safe public-key-only peer allowlist
@@ -413,18 +443,149 @@ type peerEntry struct {
 	lastSeen time.Time
 }
 
+type tokenBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+type ipRateLimiter struct {
+	mu         sync.Mutex
+	rate       float64
+	burst      float64
+	maxBuckets int
+	idleExpiry time.Duration
+	lastPrune  time.Time
+	buckets    map[netip.Addr]tokenBucket
+}
+
+func newIPRateLimiter(rate float64, burst, maxBuckets int, now time.Time) *ipRateLimiter {
+	idleExpiry := rateLimitIdleExpiry
+	if refillSec := float64(burst) / rate; refillSec > 0 {
+		refillDur := time.Duration(math.Ceil(refillSec * float64(time.Second)))
+		if refillDur > idleExpiry {
+			idleExpiry = min(refillDur, rateLimitMaxIdleExpiry)
+		}
+	}
+	return &ipRateLimiter{
+		rate:       rate,
+		burst:      float64(burst),
+		maxBuckets: maxBuckets,
+		idleExpiry: idleExpiry,
+		lastPrune:  now,
+		buckets:    make(map[netip.Addr]tokenBucket),
+	}
+}
+
+func (l *ipRateLimiter) allow(ip netip.Addr, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if now.Sub(l.lastPrune) >= rateLimitPruneInterval {
+		l.pruneLocked(now)
+	}
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= l.maxBuckets {
+			// Evict one entry in O(1) so memory stays strictly bounded even under
+			// spoofed-IP floods within a single prune interval.
+			for k := range l.buckets {
+				delete(l.buckets, k)
+				break
+			}
+		}
+		b = tokenBucket{
+			tokens:   l.burst,
+			lastSeen: now,
+		}
+	} else {
+		if elapsed := now.Sub(b.lastSeen).Seconds(); elapsed > 0 {
+			b.tokens = min(l.burst, b.tokens+elapsed*l.rate)
+			b.lastSeen = now
+		}
+	}
+
+	if b.tokens < 1.0 {
+		l.buckets[ip] = b
+		return false
+	}
+	b.tokens -= 1.0
+	l.buckets[ip] = b
+	return true
+}
+
+func (l *ipRateLimiter) prune(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(now)
+}
+
+func (l *ipRateLimiter) pruneLocked(now time.Time) {
+	l.lastPrune = now
+	for ip, b := range l.buckets {
+		if now.Sub(b.lastSeen) >= l.idleExpiry {
+			delete(l.buckets, ip)
+		}
+	}
+}
+
+func sourceIP(addr net.Addr) netip.Addr {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil {
+			return netip.Addr{}
+		}
+		return a.AddrPort().Addr().Unmap()
+	case *net.TCPAddr:
+		if a == nil {
+			return netip.Addr{}
+		}
+		return a.AddrPort().Addr().Unmap()
+	default:
+		host, _, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			host = addr.String()
+		}
+		parsed, err := netip.ParseAddr(host)
+		if err != nil {
+			return netip.Addr{}
+		}
+		return parsed.Unmap()
+	}
+}
+
+func sameAddr(a, b net.Addr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ua, okA := a.(*net.UDPAddr)
+	ub, okB := b.(*net.UDPAddr)
+	if okA && okB {
+		if ua == nil || ub == nil {
+			return ua == ub
+		}
+		apA := ua.AddrPort()
+		apB := ub.AddrPort()
+		return apA.Port() == apB.Port() && apA.Addr().Unmap() == apB.Addr().Unmap()
+	}
+	return a.Network() == b.Network() && a.String() == b.String()
+}
+
 // Server is a blind encrypted UDP relay that maps WireGuard public keys to
 // their latest observed UDP source addresses and forwards encapsulated frames
 // verbatim without inspecting or mutating payloads. All exported methods are
 // safe for concurrent use.
 type Server struct {
-	peerTTL   time.Duration
-	maxPeers  int
-	allowPeer func(wgPub [keytable.WGKeySize]byte) bool
-	now       func() time.Time
+	peerTTL         time.Duration
+	maxPeers        int
+	allowPeer       func(wgPub [keytable.WGKeySize]byte) bool
+	now             func() time.Time
+	registerLimiter *ipRateLimiter
 
-	mu    sync.RWMutex
-	peers map[[keytable.WGKeySize]byte]peerEntry
+	mu               sync.RWMutex
+	peers            map[[keytable.WGKeySize]byte]peerEntry
+	lastPrune        time.Time
+	earliestLastSeen time.Time
 
 	registeredPackets   atomic.Uint64
 	forwardedPackets    atomic.Uint64
@@ -433,16 +594,20 @@ type Server struct {
 	droppedUnauthorized atomic.Uint64
 	droppedUnknownDest  atomic.Uint64
 	droppedPeerLimit    atomic.Uint64
+	droppedRateLimited  atomic.Uint64
 }
 
 // NewServer constructs a blind UDP relay Server from cfg, applying defaults
-// for zero PeerTTL, MaxPeers, and Now fields.
+// for zero PeerTTL, MaxPeers, RegisterRatePerSec, RegisterBurst, and Now fields.
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.PeerTTL < 0 {
 		return nil, fmt.Errorf("relay: peer TTL must be non-negative, got %v", cfg.PeerTTL)
 	}
 	if cfg.MaxPeers < 0 {
 		return nil, fmt.Errorf("relay: max peers must be non-negative, got %d", cfg.MaxPeers)
+	}
+	if math.IsNaN(cfg.RegisterRatePerSec) || math.IsInf(cfg.RegisterRatePerSec, 0) {
+		return nil, fmt.Errorf("relay: register rate must be finite, got %v", cfg.RegisterRatePerSec)
 	}
 
 	peerTTL := cfg.PeerTTL
@@ -458,24 +623,43 @@ func NewServer(cfg Config) (*Server, error) {
 		nowFn = time.Now
 	}
 
+	initNow := nowFn()
+	var limiter *ipRateLimiter
+	if cfg.RegisterRatePerSec >= 0 && cfg.RegisterBurst >= 0 {
+		rate := cfg.RegisterRatePerSec
+		if rate == 0 {
+			rate = DefaultRegisterRatePerSec
+		}
+		burst := cfg.RegisterBurst
+		if burst == 0 {
+			burst = DefaultRegisterBurst
+		}
+		limiter = newIPRateLimiter(rate, burst, defaultMaxRateLimitBuckets, initNow)
+	}
+
 	return &Server{
-		peerTTL:   peerTTL,
-		maxPeers:  maxPeers,
-		allowPeer: cfg.AllowPeer,
-		now:       nowFn,
-		peers:     make(map[[keytable.WGKeySize]byte]peerEntry),
+		peerTTL:         peerTTL,
+		maxPeers:        maxPeers,
+		allowPeer:       cfg.AllowPeer,
+		now:             nowFn,
+		registerLimiter: limiter,
+		peers:           make(map[[keytable.WGKeySize]byte]peerEntry),
+		lastPrune:       initNow,
 	}, nil
 }
 
 // HandlePacket processes one incoming UDP datagram from from.
 //
-// Malformed frames increment DroppedMalformed and return an error. Unauthorized
-// senders or receivers (when AllowPeer is configured) increment
-// DroppedUnauthorized and return ErrUnauthorizedPeer. Register and keepalive
-// frames update the sender's endpoint mapping and return (nil, nil, nil) to
-// guarantee zero reflection/amplification. Forward frames targeting an unknown
-// or expired receiver increment DroppedUnknownDest and return (nil, nil, nil);
-// otherwise they return the receiver's address and a verbatim copy of pkt.
+// Malformed frames (including self-forwarding where SenderWGPub equals
+// ReceiverWGPub) increment DroppedMalformed and return an error. Register and
+// keepalive frames exceeding the per-source-IP rate limit increment
+// DroppedRateLimited and return ErrRateLimited. Unauthorized senders or
+// receivers (when AllowPeer is configured) increment DroppedUnauthorized and
+// return ErrUnauthorizedPeer. Register and keepalive frames update the sender's
+// endpoint mapping and return (nil, nil, nil) to guarantee zero
+// reflection/amplification. Forward frames targeting an unknown or expired
+// receiver increment DroppedUnknownDest and return (nil, nil, nil); otherwise
+// they return the receiver's address and a verbatim copy of pkt.
 func (s *Server) HandlePacket(pkt []byte, from net.Addr) (net.Addr, []byte, error) {
 	frame, err := ParseFrame(pkt)
 	if err != nil {
@@ -486,29 +670,45 @@ func (s *Server) HandlePacket(pkt []byte, from net.Addr) (net.Addr, []byte, erro
 		s.droppedMalformed.Add(1)
 		return nil, nil, ErrNilSourceAddr
 	}
+	if frame.Type == MsgTypeForward && frame.SenderWGPub == frame.ReceiverWGPub {
+		s.droppedMalformed.Add(1)
+		return nil, nil, ErrSelfForward
+	}
+
+	now := s.now()
+
+	if (frame.Type == MsgTypeRegister || frame.Type == MsgTypeKeepalive) && s.registerLimiter != nil {
+		if !s.registerLimiter.allow(sourceIP(from), now) {
+			s.droppedRateLimited.Add(1)
+			return nil, nil, ErrRateLimited
+		}
+	}
+
 	if s.allowPeer != nil && !s.allowPeer(frame.SenderWGPub) {
 		s.mu.Lock()
-		delete(s.peers, frame.SenderWGPub)
+		s.deletePeerLocked(frame.SenderWGPub)
 		s.mu.Unlock()
 		s.droppedUnauthorized.Add(1)
 		return nil, nil, ErrUnauthorizedPeer
 	}
 
-	now := s.now()
-
 	switch frame.Type {
 	case MsgTypeRegister, MsgTypeKeepalive:
 		s.mu.Lock()
-		s.pruneExpiredLocked(now)
-		if _, exists := s.peers[frame.SenderWGPub]; !exists && len(s.peers) >= s.maxPeers {
-			s.mu.Unlock()
-			s.droppedPeerLimit.Add(1)
-			return nil, nil, ErrMaxPeersReached
+		_, exists := s.peers[frame.SenderWGPub]
+		if !exists && len(s.peers) >= s.maxPeers {
+			if s.hasPotentiallyExpiredLocked(now) {
+				s.pruneExpiredLocked(now)
+			}
+			if len(s.peers) >= s.maxPeers {
+				s.mu.Unlock()
+				s.droppedPeerLimit.Add(1)
+				return nil, nil, ErrMaxPeersReached
+			}
+		} else if now.Sub(s.lastPrune) >= registerPruneInterval && s.hasPotentiallyExpiredLocked(now) {
+			s.pruneExpiredLocked(now)
 		}
-		s.peers[frame.SenderWGPub] = peerEntry{
-			addr:     from,
-			lastSeen: now,
-		}
+		s.setPeerLocked(frame.SenderWGPub, from, now)
 		s.mu.Unlock()
 		s.registeredPackets.Add(1)
 		return nil, nil, nil
@@ -516,34 +716,36 @@ func (s *Server) HandlePacket(pkt []byte, from net.Addr) (net.Addr, []byte, erro
 	case MsgTypeForward:
 		if s.allowPeer != nil && !s.allowPeer(frame.ReceiverWGPub) {
 			s.mu.Lock()
-			delete(s.peers, frame.ReceiverWGPub)
+			s.deletePeerLocked(frame.ReceiverWGPub)
 			s.mu.Unlock()
 			s.droppedUnauthorized.Add(1)
 			return nil, nil, ErrUnauthorizedPeer
 		}
 
 		s.mu.Lock()
-		if _, exists := s.peers[frame.SenderWGPub]; exists {
-			s.peers[frame.SenderWGPub] = peerEntry{
-				addr:     from,
-				lastSeen: now,
+		senderEntry, exists := s.peers[frame.SenderWGPub]
+		if (!exists || s.isExpired(senderEntry, now) || !sameAddr(senderEntry.addr, from)) && s.registerLimiter != nil {
+			if !s.registerLimiter.allow(sourceIP(from), now) {
+				s.mu.Unlock()
+				s.droppedRateLimited.Add(1)
+				return nil, nil, ErrRateLimited
 			}
+		}
+		if exists {
+			s.setPeerLocked(frame.SenderWGPub, from, now)
 		} else {
-			if len(s.peers) >= s.maxPeers {
+			if len(s.peers) >= s.maxPeers && s.hasPotentiallyExpiredLocked(now) {
 				s.pruneExpiredLocked(now)
 			}
 			if len(s.peers) < s.maxPeers {
-				s.peers[frame.SenderWGPub] = peerEntry{
-					addr:     from,
-					lastSeen: now,
-				}
+				s.setPeerLocked(frame.SenderWGPub, from, now)
 			}
 		}
 
 		dstEntry, ok := s.peers[frame.ReceiverWGPub]
 		if !ok || s.isExpired(dstEntry, now) {
 			if ok {
-				delete(s.peers, frame.ReceiverWGPub)
+				s.deletePeerLocked(frame.ReceiverWGPub)
 			}
 			s.mu.Unlock()
 			s.droppedUnknownDest.Add(1)
@@ -665,6 +867,10 @@ func (s *Server) ActivePeers() int {
 func (s *Server) PruneExpired() int {
 	now := s.now()
 
+	if s.registerLimiter != nil {
+		s.registerLimiter.prune(now)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pruneExpiredLocked(now)
@@ -680,6 +886,7 @@ func (s *Server) Stats() Stats {
 		DroppedUnauthorized: s.droppedUnauthorized.Load(),
 		DroppedUnknownDest:  s.droppedUnknownDest.Load(),
 		DroppedPeerLimit:    s.droppedPeerLimit.Load(),
+		DroppedRateLimited:  s.droppedRateLimited.Load(),
 	}
 }
 
@@ -687,13 +894,41 @@ func (s *Server) isExpired(entry peerEntry, now time.Time) bool {
 	return now.After(entry.lastSeen.Add(s.peerTTL))
 }
 
+func (s *Server) setPeerLocked(pub [keytable.WGKeySize]byte, addr net.Addr, now time.Time) {
+	s.peers[pub] = peerEntry{
+		addr:     addr,
+		lastSeen: now,
+	}
+	if s.earliestLastSeen.IsZero() || now.Before(s.earliestLastSeen) {
+		s.earliestLastSeen = now
+	}
+}
+
+func (s *Server) deletePeerLocked(pub [keytable.WGKeySize]byte) {
+	delete(s.peers, pub)
+	if len(s.peers) == 0 {
+		s.earliestLastSeen = time.Time{}
+	}
+}
+
+func (s *Server) hasPotentiallyExpiredLocked(now time.Time) bool {
+	return !s.earliestLastSeen.IsZero() && now.After(s.earliestLastSeen.Add(s.peerTTL))
+}
+
 func (s *Server) pruneExpiredLocked(now time.Time) int {
 	removed := 0
+	var earliest time.Time
 	for pub, entry := range s.peers {
 		if s.isExpired(entry, now) {
 			delete(s.peers, pub)
 			removed++
+			continue
+		}
+		if earliest.IsZero() || entry.lastSeen.Before(earliest) {
+			earliest = entry.lastSeen
 		}
 	}
+	s.earliestLastSeen = earliest
+	s.lastPrune = now
 	return removed
 }

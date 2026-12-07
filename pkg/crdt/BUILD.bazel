@@ -16,7 +16,10 @@ go_library(
 
 go_test(
     name = "crdt_test",
-    srcs = ["crdt_test.go"],
+    srcs = [
+        "crdt_test.go",
+        "revocation_gset_test.go",
+    ],
     deps = [
         ":crdt",
         "//librcn-api:go",

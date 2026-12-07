@@ -21,8 +21,10 @@ const (
 	TypeCNAME uint16 = 5
 	TypeSOA   uint16 = 6
 	TypePTR   uint16 = 12
+	TypeMX    uint16 = 15
 	TypeTXT   uint16 = 16
 	TypeAAAA  uint16 = 28
+	TypeDNAME uint16 = 39
 	TypeANY   uint16 = 255
 
 	ClassIN  uint16 = 1
@@ -441,26 +443,69 @@ func parseRecords(pkt []byte, off, count int) ([]Record, int, error) {
 		}
 
 		var rdata []byte
+		rdataEnd := rdataStart + rdLen
 		switch rtype {
 		case TypeNS, TypeCNAME, TypePTR:
 			if rdLen == 0 {
 				return nil, off, fmt.Errorf("%w: empty target name in record type %d", ErrTruncatedMessage, rtype)
 			}
-			target, endOff, nameErr := decodeName(pkt[:rdataStart+rdLen], rdataStart)
+			target, endOff, nameErr := decodeName(pkt[:rdataEnd], rdataStart)
 			if nameErr != nil {
 				return nil, off, fmt.Errorf("record %d target name: %w", rtype, nameErr)
 			}
-			if endOff != rdataStart+rdLen {
+			if endOff != rdataEnd {
 				return nil, off, fmt.Errorf("%w: record %d rdata trailing bytes", ErrTruncatedMessage, rtype)
 			}
 			rdata, err = encodeName(nil, target)
 			if err != nil {
 				return nil, off, err
 			}
+		case TypeSOA:
+			const soaFixedLen = 20
+			if rdLen < 2+soaFixedLen {
+				return nil, off, fmt.Errorf("%w: SOA rdata length %d too short", ErrTruncatedMessage, rdLen)
+			}
+			mname, rnameStart, nameErr := decodeName(pkt[:rdataEnd], rdataStart)
+			if nameErr != nil {
+				return nil, off, fmt.Errorf("record SOA mname: %w", nameErr)
+			}
+			rname, trailerStart, nameErr := decodeName(pkt[:rdataEnd], rnameStart)
+			if nameErr != nil {
+				return nil, off, fmt.Errorf("record SOA rname: %w", nameErr)
+			}
+			if rdataEnd-trailerStart != soaFixedLen {
+				return nil, off, fmt.Errorf("%w: SOA fixed trailer length %d != %d", ErrTruncatedMessage, rdataEnd-trailerStart, soaFixedLen)
+			}
+			rdata, err = encodeName(nil, mname)
+			if err != nil {
+				return nil, off, err
+			}
+			rdata, err = encodeName(rdata, rname)
+			if err != nil {
+				return nil, off, err
+			}
+			rdata = append(rdata, pkt[trailerStart:rdataEnd]...)
+		case TypeMX:
+			if rdLen < 3 {
+				return nil, off, fmt.Errorf("%w: MX rdata length %d too short", ErrTruncatedMessage, rdLen)
+			}
+			exchange, endOff, nameErr := decodeName(pkt[:rdataEnd], rdataStart+2)
+			if nameErr != nil {
+				return nil, off, fmt.Errorf("record MX exchange: %w", nameErr)
+			}
+			if endOff != rdataEnd {
+				return nil, off, fmt.Errorf("%w: record MX rdata trailing bytes", ErrTruncatedMessage)
+			}
+			rdata = make([]byte, 2, 2+len(exchange)+2)
+			copy(rdata, pkt[rdataStart:rdataStart+2])
+			rdata, err = encodeName(rdata, exchange)
+			if err != nil {
+				return nil, off, err
+			}
 		default:
 			if rdLen > 0 {
 				rdata = make([]byte, rdLen)
-				copy(rdata, pkt[rdataStart:rdataStart+rdLen])
+				copy(rdata, pkt[rdataStart:rdataEnd])
 			}
 		}
 

@@ -352,7 +352,7 @@ func NewMockMesh(leaseTTL time.Duration) (*MockMesh, error) {
 	if err != nil {
 		return nil, fmt.Errorf("new memory store: %w", err)
 	}
-	srv, err := server.New(st, MetadataAuthenticator{})
+	srv, err := server.New(st, MetadataAuthenticator{}, server.WithClock(clk.Now))
 	if err != nil {
 		return nil, fmt.Errorf("new coord server: %w", err)
 	}

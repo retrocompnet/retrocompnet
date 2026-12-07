@@ -260,6 +260,34 @@ func TestMTLSAuthenticatorUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url.Parse() error: %v", err)
 	}
+	coordSPIFFE, err := url.Parse("spiffe://retrocomp.network/coord/7")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	querySPIFFE, err := url.Parse("spiffe://retrocomp.network/node/7?x=1")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	forceQuerySPIFFE, err := url.Parse("spiffe://retrocomp.network/node/7?")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	fragmentSPIFFE, err := url.Parse("spiffe://retrocomp.network/node/7#frag")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	userInfoSPIFFE, err := url.Parse("spiffe://user@retrocomp.network/node/7")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	rawPathSPIFFE, err := url.Parse("spiffe://retrocomp.network/node/%37")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	opaqueSPIFFE, err := url.Parse("spiffe:retrocomp.network/node/7")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
 	zeroSPIFFE, err := url.Parse("spiffe://retrocomp.network/node/0")
 	if err != nil {
 		t.Fatalf("url.Parse() error: %v", err)
@@ -306,6 +334,51 @@ func TestMTLSAuthenticatorUnit(t *testing.T) {
 		{
 			name:     "wrong_trust_domain",
 			ctx:      ctxWithCert(makeCustomCert(t, "other", []*url.URL{wrongDomain})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "wrong_trust_domain_no_cn_fallback",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{wrongDomain})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "coord_spiffe_rejected_no_cn_fallback",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{coordSPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "valid_node_plus_coord_spiffe_rejected",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{auth.NodeSPIFFEURI(7), coordSPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_query_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{querySPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_force_query_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{forceQuerySPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_fragment_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{fragmentSPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_userinfo_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{userInfoSPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_rawpath_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{rawPathSPIFFE})),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "non_canonical_opaque_spiffe",
+			ctx:      ctxWithCert(makeCustomCert(t, "node-7", []*url.URL{opaqueSPIFFE})),
 			wantCode: codes.Unauthenticated,
 		},
 		{
@@ -418,6 +491,78 @@ func TestChainedAuthenticator(t *testing.T) {
 	gotID, err = chained.AuthenticateNode(wgOnlyCtx)
 	if err != nil || gotID != 12 {
 		t.Fatalf("AuthenticateNode(wgOnly) = (%d, %v), want (12, nil)", gotID, err)
+	}
+
+	// Falls back to WG management IP on TLS handshake without any client cert
+	// (VerifyClientCertIfGiven where PeerCertificates is empty).
+	tlsNoCertCtx := peer.NewContext(t.Context(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.IPv4(10, 253, 2, 12), Port: 1234},
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true},
+		},
+	})
+	if _, noCertErr := mtlsAuth.AuthenticateNode(tlsNoCertCtx); !errors.Is(noCertErr, auth.ErrNoClientCertificate) {
+		t.Fatalf("MTLSAuthenticator(no client cert) err = %v, want errors.Is(_, ErrNoClientCertificate)", noCertErr)
+	}
+	gotID, err = chained.AuthenticateNode(tlsNoCertCtx)
+	if err != nil || gotID != 12 {
+		t.Fatalf("AuthenticateNode(tlsNoCert) = (%d, %v), want (12, nil)", gotID, err)
+	}
+
+	// MUST NOT fall back to WG management IP when a client cert was presented
+	// and explicitly rejected (revoked node, invalid SPIFFE, or unverified chain).
+	if _, err := st.EnrollNode(13, testWGKey(22), keytable.IPv4(10, 253, 2, 13), nil, "eu-west"); err != nil {
+		t.Fatalf("EnrollNode(13) error: %v", err)
+	}
+	if _, err := st.RevokeNode(13); err != nil {
+		t.Fatalf("RevokeNode(13) error: %v", err)
+	}
+	revokedCert := makeCustomCert(t, "node-13", []*url.URL{auth.NodeSPIFFEURI(13)})
+	revokedOnActiveWGIPCtx := peer.NewContext(t.Context(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.IPv4(10, 253, 2, 12), Port: 1234},
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{revokedCert},
+				VerifiedChains:   [][]*x509.Certificate{{revokedCert}},
+			},
+		},
+	})
+	if _, revErr := mtlsAuth.AuthenticateNode(revokedOnActiveWGIPCtx); errors.Is(revErr, auth.ErrNoClientCertificate) {
+		t.Fatalf("MTLSAuthenticator(revoked cert) mistakenly wrapped ErrNoClientCertificate: %v", revErr)
+	}
+	if got, err := chained.AuthenticateNode(revokedOnActiveWGIPCtx); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("AuthenticateNode(revoked cert on active WG IP) = (%d, %v), want Unauthenticated (no fallback)", got, err)
+	}
+
+	coordURI, err := url.Parse("spiffe://retrocomp.network/coord/12")
+	if err != nil {
+		t.Fatalf("url.Parse() error: %v", err)
+	}
+	coordCert := makeCustomCert(t, "node-12", []*url.URL{coordURI})
+	coordCertOnActiveWGIPCtx := peer.NewContext(t.Context(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.IPv4(10, 253, 2, 12), Port: 1234},
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{coordCert},
+				VerifiedChains:   [][]*x509.Certificate{{coordCert}},
+			},
+		},
+	})
+	if got, err := chained.AuthenticateNode(coordCertOnActiveWGIPCtx); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("AuthenticateNode(coord cert on active WG IP) = (%d, %v), want Unauthenticated (no fallback)", got, err)
+	}
+
+	unverifiedCert := makeCustomCert(t, "node-12", []*url.URL{auth.NodeSPIFFEURI(12)})
+	unverifiedOnActiveWGIPCtx := peer.NewContext(t.Context(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.IPv4(10, 253, 2, 12), Port: 1234},
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{unverifiedCert},
+			},
+		},
+	})
+	if got, err := chained.AuthenticateNode(unverifiedOnActiveWGIPCtx); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("AuthenticateNode(unverified cert on active WG IP) = (%d, %v), want Unauthenticated (no fallback)", got, err)
 	}
 
 	// Fails closed when neither succeeds.

@@ -7,9 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
@@ -25,6 +28,10 @@ const (
 	// DefaultEndpointDNSPort is the default UDP port on each Endpoint's
 	// management overlay IP serving its delegated user DNS zone.
 	DefaultEndpointDNSPort uint16 = 53
+
+	// DefaultRetryInterval is the default delay before Run automatically
+	// retries SyncOnce after a transient error.
+	DefaultRetryInterval = 5 * time.Second
 )
 
 // ErrInvalidConfig is returned by New when required configuration fields are
@@ -53,6 +60,18 @@ type Config struct {
 	// host:port forwarded to by central DNS. When nil, the default uses
 	// "<mgmt_ip>:<EndpointDNSPort>".
 	AddrResolver func(peer *rcnpb.PeerRecord) string
+
+	// Logger optionally receives structured warnings and transient sync errors.
+	// When nil, logs are discarded.
+	Logger *slog.Logger
+
+	// RetryInterval controls how long Run waits before automatically retrying
+	// SyncOnce after a transient error. Zero defaults to DefaultRetryInterval.
+	RetryInterval time.Duration
+}
+
+type internalSubscriber interface {
+	SubscribeInternal() (<-chan *rcnpb.SignedKeyTable, func())
 }
 
 // Syncer watches a coordination Store and atomically replaces per-user
@@ -64,9 +83,15 @@ type Syncer struct {
 	userZoneSuffix  string
 	endpointDNSPort uint16
 	addrResolver    func(peer *rcnpb.PeerRecord) string
+	logger          *slog.Logger
+	retryInterval   time.Duration
 
 	// SyncCount records the total number of completed SyncOnce updates.
 	SyncCount atomic.Uint64
+
+	// SyncErrors records the total number of transient SyncOnce failures
+	// observed and logged by Run.
+	SyncErrors atomic.Uint64
 
 	// DelegatedUsers records the number of active user delegations installed by
 	// the most recent SyncOnce update.
@@ -109,12 +134,27 @@ func New(cfg Config) (*Syncer, error) {
 		}
 	}
 
+	if cfg.RetryInterval < 0 {
+		return nil, fmt.Errorf("%w: retry interval must be non-negative, got %v", ErrInvalidConfig, cfg.RetryInterval)
+	}
+	retryInterval := cfg.RetryInterval
+	if retryInterval == 0 {
+		retryInterval = DefaultRetryInterval
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
 	return &Syncer{
 		store:           cfg.Store,
 		zone:            cfg.Zone,
 		userZoneSuffix:  normSuffix,
 		endpointDNSPort: port,
 		addrResolver:    resolver,
+		logger:          logger,
+		retryInterval:   retryInterval,
 		notifyCh:        make(chan struct{}),
 	}, nil
 }
@@ -131,6 +171,21 @@ func (s *Syncer) SyncOnce() (int, error) {
 	delegations := make([]rcndns.Delegation, 0, len(peers))
 	for _, peer := range peers {
 		if peer == nil || peer.Username == "" || peer.MgmtIp == nil {
+			continue
+		}
+		if err := keytable.ValidateUsername(peer.Username); err != nil {
+			s.logger.Warn("dnsync: skipping peer with invalid username",
+				"node_id", peer.NodeId,
+				"username", peer.Username,
+				"err", err,
+			)
+			continue
+		}
+		if !keytable.IsMgmtIP(peer.MgmtIp.Address) {
+			s.logger.Warn("dnsync: skipping peer with non-management IP",
+				"node_id", peer.NodeId,
+				"mgmt_ip", keytable.FormatIPv4(peer.MgmtIp.Address),
+			)
 			continue
 		}
 		zone := peer.Username + "." + s.userZoneSuffix
@@ -161,23 +216,75 @@ func (s *Syncer) Run(ctx context.Context) error {
 	}
 
 	// Subscribe BEFORE initial SyncOnce so concurrent mutations are never lost.
-	updates, unsub := s.store.Subscribe()
+	// Use the cap-exempt internal subscription when supported by the Store so
+	// external watch floods cannot disable DNS delegation synchronization.
+	var (
+		updates <-chan *rcnpb.SignedKeyTable
+		unsub   func()
+	)
+	if is, ok := s.store.(internalSubscriber); ok {
+		updates, unsub = is.SubscribeInternal()
+	} else {
+		updates, unsub = s.store.Subscribe()
+	}
 	defer unsub()
 
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	armRetry := func() {
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(s.retryInterval)
+		} else {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(s.retryInterval)
+		}
+		retryCh = retryTimer.C
+	}
+	disarmRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+		}
+		retryCh = nil
+	}
+	defer disarmRetry()
+
 	if _, err := s.SyncOnce(); err != nil {
-		return err
+		s.SyncErrors.Add(1)
+		s.logger.Error("dnsync: initial delegation sync failed; scheduling retry", "retry_in", s.retryInterval, "err", err)
+		armRetry()
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-retryCh:
+			retryCh = nil
+			if _, err := s.SyncOnce(); err != nil {
+				s.SyncErrors.Add(1)
+				s.logger.Error("dnsync: retry delegation sync failed; scheduling retry", "retry_in", s.retryInterval, "err", err)
+				armRetry()
+			}
 		case _, ok := <-updates:
 			if !ok {
 				return nil
 			}
 			if _, err := s.SyncOnce(); err != nil {
-				return err
+				s.SyncErrors.Add(1)
+				s.logger.Error("dnsync: delegation sync failed; scheduling retry", "retry_in", s.retryInterval, "err", err)
+				armRetry()
+			} else {
+				disarmRetry()
 			}
 		}
 	}

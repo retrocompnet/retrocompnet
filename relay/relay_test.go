@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -50,6 +51,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i*5+1)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -731,6 +733,12 @@ func TestValidationAndListenAndServe(t *testing.T) {
 	if _, err := relay.NewServer(relay.Config{MaxPeers: -1}); err == nil {
 		t.Error("NewServer(negative MaxPeers) = nil error, want error")
 	}
+	if _, err := relay.NewServer(relay.Config{RegisterRatePerSec: math.NaN()}); err == nil {
+		t.Error("NewServer(NaN RegisterRatePerSec) = nil error, want error")
+	}
+	if _, err := relay.NewServer(relay.Config{RegisterRatePerSec: math.Inf(1)}); err == nil {
+		t.Error("NewServer(+Inf RegisterRatePerSec) = nil error, want error")
+	}
 	if _, err := relay.NewKeyTableFilter(nil, nil); !errors.Is(err, relay.ErrNilVerifier) {
 		t.Errorf("NewKeyTableFilter(nil) error = %v, want %v", err, relay.ErrNilVerifier)
 	}
@@ -1247,6 +1255,14 @@ func TestGenerativeBlindRelayByzantine(t *testing.T) {
 			dst, out, hErr := srv.HandlePacket(wire, addrs[srcIdx])
 			now := clk.Now()
 
+			if srcPub == dstPub {
+				if !errors.Is(hErr, relay.ErrSelfForward) || dst != nil || out != nil {
+					t.Fatalf("seed=%d step=%d self-forward = (%v, len=%d, %v), want ErrSelfForward",
+						seed, step, dst, len(out), hErr)
+				}
+				break
+			}
+
 			if !allowFn(srcPub) {
 				if !errors.Is(hErr, relay.ErrUnauthorizedPeer) || dst != nil || out != nil {
 					t.Fatalf("seed=%d step=%d unauthorized sender forward = (%v, len=%d, %v), want ErrUnauthorizedPeer",
@@ -1427,6 +1443,319 @@ func FuzzParseRelayFrame(f *testing.F) {
 		}
 		if !bytes.Equal(reencoded, data) {
 			t.Fatalf("round-trip mismatch: got %d bytes, want %d bytes", len(reencoded), len(data))
+		}
+	})
+}
+
+func TestServerRejectsSelfForward(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	srv, err := relay.NewServer(relay.Config{
+		PeerTTL: 2 * time.Minute,
+		Now:     clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error: %v", err)
+	}
+
+	keyA := testWGKey(55)
+	addrA := testUDPAddr(45001)
+
+	selfFwd, err := relay.EncodeFrame(&relay.Frame{
+		Version:       relay.ProtocolVersion,
+		Type:          relay.MsgTypeForward,
+		SenderWGPub:   keyA,
+		ReceiverWGPub: keyA,
+		Payload:       []byte("reflect-me"),
+	})
+	if err != nil {
+		t.Fatalf("EncodeFrame(selfFwd) error: %v", err)
+	}
+
+	// Self-forward from an unregistered peer must be rejected before touching
+	// s.peers and must return a nil packet.
+	dst, out, err := srv.HandlePacket(selfFwd, addrA)
+	if !errors.Is(err, relay.ErrSelfForward) || dst != nil || out != nil {
+		t.Fatalf("HandlePacket(selfFwd unregistered) = (%v, %v, %v), want (nil, nil, %v)", dst, out, err, relay.ErrSelfForward)
+	}
+	if got := srv.ActivePeers(); got != 0 {
+		t.Fatalf("ActivePeers() after rejected self-forward = %d, want 0", got)
+	}
+
+	// Even after registering keyA, self-forward must still be rejected with nil output.
+	regA, err := relay.EncodeFrame(&relay.Frame{
+		Version:     relay.ProtocolVersion,
+		Type:        relay.MsgTypeRegister,
+		SenderWGPub: keyA,
+	})
+	if err != nil {
+		t.Fatalf("EncodeFrame(regA) error: %v", err)
+	}
+	if _, _, err := srv.HandlePacket(regA, addrA); err != nil {
+		t.Fatalf("HandlePacket(regA) error: %v", err)
+	}
+
+	dst, out, err = srv.HandlePacket(selfFwd, addrA)
+	if !errors.Is(err, relay.ErrSelfForward) || dst != nil || out != nil {
+		t.Fatalf("HandlePacket(selfFwd registered) = (%v, %v, %v), want (nil, nil, %v)", dst, out, err, relay.ErrSelfForward)
+	}
+
+	st := srv.Stats()
+	if st.DroppedMalformed != 2 {
+		t.Errorf("Stats().DroppedMalformed = %d, want 2", st.DroppedMalformed)
+	}
+	if st.ForwardedPackets != 0 {
+		t.Errorf("Stats().ForwardedPackets = %d, want 0", st.ForwardedPackets)
+	}
+}
+
+func TestServerRegisterRateLimit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("enforces_per_source_ip_token_bucket", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newFakeClock()
+		srv, err := relay.NewServer(relay.Config{
+			PeerTTL:            2 * time.Minute,
+			RegisterRatePerSec: 2,
+			RegisterBurst:      3,
+			Now:                clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewServer() error: %v", err)
+		}
+
+		keyA := testWGKey(61)
+		keyB := testWGKey(62)
+		ipA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
+		ipADiffPort := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41002}
+		ipAMappedV6 := &net.UDPAddr{IP: net.ParseIP("::ffff:198.51.100.10"), Port: 41003}
+		ipB := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 11), Port: 41001}
+
+		regA, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeRegister,
+			SenderWGPub: keyA,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(regA) error: %v", err)
+		}
+		kaA, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeKeepalive,
+			SenderWGPub: keyA,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(kaA) error: %v", err)
+		}
+		regB, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeRegister,
+			SenderWGPub: keyB,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(regB) error: %v", err)
+		}
+
+		// Consume the full burst of 3 tokens from ipA (register + 2 keepalives).
+		for i, pkt := range [][]byte{regA, kaA, kaA} {
+			if dst, out, err := srv.HandlePacket(pkt, ipA); err != nil || dst != nil || out != nil {
+				t.Fatalf("HandlePacket(burst %d) = (%v, %v, %v), want (nil, nil, nil)", i, dst, out, err)
+			}
+		}
+
+		// 4th control packet from ipA must be rate limited.
+		if dst, out, err := srv.HandlePacket(kaA, ipA); !errors.Is(err, relay.ErrRateLimited) || dst != nil || out != nil {
+			t.Fatalf("HandlePacket(4th from ipA) = (%v, %v, %v), want (nil, nil, %v)", dst, out, err, relay.ErrRateLimited)
+		}
+
+		// Same source IP on a different port or IPv4-mapped IPv6 shares the bucket.
+		if _, _, err := srv.HandlePacket(regA, ipADiffPort); !errors.Is(err, relay.ErrRateLimited) {
+			t.Fatalf("HandlePacket(same IP diff port) error = %v, want %v", err, relay.ErrRateLimited)
+		}
+		if _, _, err := srv.HandlePacket(regA, ipAMappedV6); !errors.Is(err, relay.ErrRateLimited) {
+			t.Fatalf("HandlePacket(IPv4-mapped IPv6) error = %v, want %v", err, relay.ErrRateLimited)
+		}
+
+		// A different source IP has its own bucket and succeeds immediately.
+		if _, _, err := srv.HandlePacket(regB, ipB); err != nil {
+			t.Fatalf("HandlePacket(regB from ipB) error: %v", err)
+		}
+
+		// Forward traffic from rate-limited ipA is NOT blocked by the register/keepalive limiter.
+		fwdAB, err := relay.EncodeFrame(&relay.Frame{
+			Version:       relay.ProtocolVersion,
+			Type:          relay.MsgTypeForward,
+			SenderWGPub:   keyA,
+			ReceiverWGPub: keyB,
+			Payload:       []byte("opaque-wg-datagram"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(fwdAB) error: %v", err)
+		}
+		if dst, out, err := srv.HandlePacket(fwdAB, ipA); err != nil || dst == nil || !bytes.Equal(out, fwdAB) {
+			t.Fatalf("HandlePacket(fwdAB while register-limited) = (%v, len=%d, %v), want verbatim forward", dst, len(out), err)
+		}
+
+		// Advance 500ms at 2 req/s -> 1 token refilled.
+		clk.Advance(500 * time.Millisecond)
+		if _, _, err := srv.HandlePacket(kaA, ipA); err != nil {
+			t.Fatalf("HandlePacket(after 500ms refill) error: %v", err)
+		}
+		if _, _, err := srv.HandlePacket(kaA, ipA); !errors.Is(err, relay.ErrRateLimited) {
+			t.Fatalf("HandlePacket(immediately after refill consumed) error = %v, want %v", err, relay.ErrRateLimited)
+		}
+
+		if got := srv.Stats().DroppedRateLimited; got != 4 {
+			t.Errorf("Stats().DroppedRateLimited = %d, want 4", got)
+		}
+	})
+
+	t.Run("disabled_when_negative", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newFakeClock()
+		srv, err := relay.NewServer(relay.Config{
+			RegisterRatePerSec: -1,
+			Now:                clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewServer(disabled rate limit) error: %v", err)
+		}
+
+		regA, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeRegister,
+			SenderWGPub: testWGKey(63),
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(regA) error: %v", err)
+		}
+		addr := testUDPAddr(42001)
+		for i := range 200 {
+			if _, _, err := srv.HandlePacket(regA, addr); err != nil {
+				t.Fatalf("HandlePacket(iter %d with rate limit disabled) error: %v", i, err)
+			}
+		}
+		if got := srv.Stats().DroppedRateLimited; got != 0 {
+			t.Errorf("Stats().DroppedRateLimited = %d, want 0", got)
+		}
+	})
+
+	t.Run("gates_unregistered_and_roamed_forward_frames", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newFakeClock()
+		srv, err := relay.NewServer(relay.Config{
+			PeerTTL:            2 * time.Minute,
+			RegisterRatePerSec: 1,
+			RegisterBurst:      1,
+			Now:                clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewServer() error: %v", err)
+		}
+
+		keyA := testWGKey(71)
+		keyB := testWGKey(72)
+		keyC := testWGKey(73)
+		ipA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 41001}
+		ipARoam := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 41002}
+		ipB := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 21), Port: 41001}
+
+		regA, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeRegister,
+			SenderWGPub: keyA,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(regA) error: %v", err)
+		}
+		regB, err := relay.EncodeFrame(&relay.Frame{
+			Version:     relay.ProtocolVersion,
+			Type:        relay.MsgTypeRegister,
+			SenderWGPub: keyB,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(regB) error: %v", err)
+		}
+		fwdAB, err := relay.EncodeFrame(&relay.Frame{
+			Version:       relay.ProtocolVersion,
+			Type:          relay.MsgTypeForward,
+			SenderWGPub:   keyA,
+			ReceiverWGPub: keyB,
+			Payload:       []byte("hello-b"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(fwdAB) error: %v", err)
+		}
+		fwdCB, err := relay.EncodeFrame(&relay.Frame{
+			Version:       relay.ProtocolVersion,
+			Type:          relay.MsgTypeForward,
+			SenderWGPub:   keyC,
+			ReceiverWGPub: keyB,
+			Payload:       []byte("unregistered-c"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(fwdCB) error: %v", err)
+		}
+		fwdBA, err := relay.EncodeFrame(&relay.Frame{
+			Version:       relay.ProtocolVersion,
+			Type:          relay.MsgTypeForward,
+			SenderWGPub:   keyB,
+			ReceiverWGPub: keyA,
+			Payload:       []byte("reply-to-a"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(fwdBA) error: %v", err)
+		}
+
+		// Register keyA (consumes ipA's single burst token) and keyB.
+		if _, _, err := srv.HandlePacket(regA, ipA); err != nil {
+			t.Fatalf("HandlePacket(regA) error: %v", err)
+		}
+		if _, _, err := srv.HandlePacket(regB, ipB); err != nil {
+			t.Fatalf("HandlePacket(regB) error: %v", err)
+		}
+
+		// Forward from registered keyA at its recorded addr ipA is NOT rate-limited.
+		if dst, out, err := srv.HandlePacket(fwdAB, ipA); err != nil || dst == nil || !bytes.Equal(out, fwdAB) {
+			t.Fatalf("HandlePacket(fwdAB same addr) = (%v, len=%d, %v), want forward", dst, len(out), err)
+		}
+
+		// Forward from unregistered keyC on exhausted ipA MUST be rate-limited before mutating s.peers.
+		if dst, out, err := srv.HandlePacket(fwdCB, ipA); !errors.Is(err, relay.ErrRateLimited) || dst != nil || out != nil {
+			t.Fatalf("HandlePacket(fwdCB unregistered) = (%v, %v, %v), want (nil, nil, %v)", dst, out, err, relay.ErrRateLimited)
+		}
+		if got := srv.ActivePeers(); got != 2 {
+			t.Fatalf("ActivePeers() after rate-limited unregistered forward = %d, want 2", got)
+		}
+
+		// Forward from registered keyA at a DIFFERENT addr ipARoam MUST be rate-limited
+		// and MUST NOT overwrite keyA's recorded addr.
+		if dst, out, err := srv.HandlePacket(fwdAB, ipARoam); !errors.Is(err, relay.ErrRateLimited) || dst != nil || out != nil {
+			t.Fatalf("HandlePacket(fwdAB roamed addr) = (%v, %v, %v), want (nil, nil, %v)", dst, out, err, relay.ErrRateLimited)
+		}
+		// Verify keyA's recorded addr is still ipA (unchanged).
+		dst, _, err := srv.HandlePacket(fwdBA, ipB)
+		if err != nil || dst == nil || dst.String() != ipA.String() {
+			t.Fatalf("HandlePacket(fwdBA) dst = (%v, %v), want unchanged %s", dst, err, ipA)
+		}
+
+		if got := srv.Stats().DroppedRateLimited; got != 2 {
+			t.Errorf("Stats().DroppedRateLimited = %d, want 2", got)
+		}
+
+		// After 1s token refill, roamed forward succeeds and updates keyA's addr to ipARoam.
+		clk.Advance(time.Second)
+		if dst, out, err := srv.HandlePacket(fwdAB, ipARoam); err != nil || dst == nil || !bytes.Equal(out, fwdAB) {
+			t.Fatalf("HandlePacket(fwdAB roamed after refill) = (%v, len=%d, %v), want forward", dst, len(out), err)
+		}
+		dst, _, err = srv.HandlePacket(fwdBA, ipB)
+		if err != nil || dst == nil || dst.String() != ipARoam.String() {
+			t.Fatalf("HandlePacket(fwdBA after roam) dst = (%v, %v), want %s", dst, err, ipARoam)
 		}
 	})
 }

@@ -24,6 +24,10 @@ const (
 
 	// MaxUsernameLen is the maximum length of a DNS username label (RFC 1035).
 	MaxUsernameLen = 63
+
+	// MaxUnderlayEndpointsPerPeer caps the number of underlay endpoints allowed
+	// per PeerRecord.
+	MaxUnderlayEndpointsPerPeer = 16
 )
 
 // Validation sentinel errors returned by ValidateUsername, ValidatePeerRecord,
@@ -50,6 +54,100 @@ var (
 	ErrDuplicateUsername        = errors.New("keytable: duplicate username in key table")
 	ErrOverlappingIP            = errors.New("keytable: overlay IP owned by multiple peers")
 )
+
+// x25519LowOrderPoints lists all 7 canonical Curve25519 u-coordinates in
+// [0, 2^255) that have small order (1, 2, 4, or 8) on Curve25519 or its
+// quadratic twist (RFC 7748 Section 5). ValidateWGPublicKey rejects both all
+// non-canonical encodings (bit 255 set or u >= 2^255 - 19) and every entry in
+// this table.
+var x25519LowOrderPoints = [...][WGKeySize]byte{
+	// 0 (order 2 on E)
+	{
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	},
+	// 1 (order 4 on E)
+	{
+		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	},
+	// order 8 on E
+	{
+		0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae,
+		0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+		0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd,
+		0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
+	},
+	// order 8 on E
+	{
+		0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24,
+		0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+		0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86,
+		0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57,
+	},
+	// p - 1 = 2^255 - 20 (order 4 on twist E')
+	{
+		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	// p = 2^255 - 19 ≡ 0 (mod p)
+	{
+		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	// p + 1 = 2^255 - 18 ≡ 1 (mod p)
+	{
+		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+}
+
+// isNonCanonicalX25519 reports whether raw (length WGKeySize) is a
+// non-canonical X25519 u-coordinate encoding: either bit 255 is set
+// (raw[31]&0x80 != 0) or the little-endian integer u >= 2^255 - 19
+// (raw[31] == 0x7f, raw[1..30] == 0xff, and raw[0] >= 0xed).
+func isNonCanonicalX25519(raw []byte) bool {
+	if raw[WGKeySize-1]&0x80 != 0 {
+		return true
+	}
+	if raw[WGKeySize-1] != 0x7f || raw[0] < 0xed {
+		return false
+	}
+	for i := 1; i < WGKeySize-1; i++ {
+		if raw[i] != 0xff {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateWGPublicKey verifies that raw is a canonically encoded 32-byte
+// WireGuard Curve25519 static public key (bit 255 clear and u < 2^255 - 19)
+// and is neither the all-zero key nor any RFC 7748 X25519 low-order point.
+func ValidateWGPublicKey(raw []byte) error {
+	if len(raw) != WGKeySize {
+		return fmt.Errorf("%w: got %d bytes", ErrInvalidWGKey, len(raw))
+	}
+	if isNonCanonicalX25519(raw) {
+		return fmt.Errorf("%w: non-canonical X25519 public key encoding", ErrInvalidWGKey)
+	}
+	for i := range x25519LowOrderPoints {
+		if subtle.ConstantTimeCompare(raw, x25519LowOrderPoints[i][:]) == 1 {
+			return fmt.Errorf("%w: rejected low-order X25519 point", ErrInvalidWGKey)
+		}
+	}
+	return nil
+}
 
 // ValidateUsername reports whether u is a valid lowercase RFC 1035 subdomain
 // label: 1 to 63 ASCII characters from [a-z0-9-] with no leading or trailing
@@ -130,8 +228,8 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 	if p.NodeId == 0 {
 		return ErrInvalidNodeID
 	}
-	if len(p.WgPublicKey) != WGKeySize {
-		return fmt.Errorf("%w: got %d bytes", ErrInvalidWGKey, len(p.WgPublicKey))
+	if err := ValidateWGPublicKey(p.WgPublicKey); err != nil {
+		return err
 	}
 	if p.MgmtIp == nil || !IsMgmtIP(p.MgmtIp.Address) {
 		if p.MgmtIp == nil {
@@ -177,6 +275,9 @@ func ValidatePeerRecord(p *rcnpb.PeerRecord) error {
 		if err := ValidateUsername(p.Username); err != nil {
 			return err
 		}
+	}
+	if len(p.UnderlayEndpoints) > MaxUnderlayEndpointsPerPeer {
+		return fmt.Errorf("%w: %d endpoints exceeds maximum %d", ErrInvalidUnderlay, len(p.UnderlayEndpoints), MaxUnderlayEndpointsPerPeer)
 	}
 	for i, ep := range p.UnderlayEndpoints {
 		if ep == nil {

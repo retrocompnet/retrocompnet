@@ -1,13 +1,17 @@
 package keytable
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha512"
+	"encoding/asn1"
 	"errors"
 	"fmt"
+	"math/big"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -23,6 +27,7 @@ const V1DomainContext = "rcn-keytable-v1"
 var (
 	ErrEmptyKeyID          = errors.New("keytable: key_id must be non-empty")
 	ErrEmptyDomain         = errors.New("keytable: domain context must be non-empty")
+	ErrInvalidDomain       = errors.New("keytable: domain context must not contain NUL bytes")
 	ErrInvalidKey          = errors.New("keytable: invalid signing or verification key")
 	ErrNilSignedKeyTable   = errors.New("keytable: signed key table is nil")
 	ErrInvalidSuiteVersion = errors.New("keytable: unsupported crypto suite version")
@@ -118,15 +123,21 @@ func (s *SignerV1) PublicKeyV1() *PublicKeyV1 {
 // SignPayloadV1 signs payload under a required non-empty domain-separation
 // context using CRYPTO_SUITE_VERSION_V1 (ECDSA P-384 with SHA-384 plus
 // ML-DSA-65). Signatures produced under one domain cannot verify under another.
+// ECDSA-P384 signatures are normalized to canonical DER low-S form
+// (1 <= s <= (n-1)/2).
 func (s *SignerV1) SignPayloadV1(domain string, payload []byte) (ecdsaSig, mldsaSig []byte, err error) {
-	if domain == "" {
-		return nil, nil, ErrEmptyDomain
+	if err := validateDomain(domain); err != nil {
+		return nil, nil, err
 	}
 
 	digest := v1ECDSADigestForDomain(domain, payload)
-	ecdsaSig, err = ecdsa.SignASN1(rand.Reader, s.ecdsaKey, digest[:])
+	rawECDSASig, err := ecdsa.SignASN1(rand.Reader, s.ecdsaKey, digest[:])
 	if err != nil {
 		return nil, nil, fmt.Errorf("sign ECDSA-P384: %w", err)
+	}
+	ecdsaSig, err = normalizeECDSAP384LowS(rawECDSASig)
+	if err != nil {
+		return nil, nil, fmt.Errorf("normalize ECDSA-P384 signature: %w", err)
 	}
 
 	mldsaSig, err = s.mldsaKey.Sign(rand.Reader, payload, &mldsa.Options{Context: domain})
@@ -263,8 +274,8 @@ func (v *Verifier) VerifySignedKeyTable(skt *rcnpb.SignedKeyTable, now time.Time
 // over payload under a required non-empty domain-separation context using the
 // pinned public key identified by keyID.
 func (v *Verifier) VerifyPayloadV1(domain, keyID string, payload, ecdsaSig, mldsaSig []byte) error {
-	if domain == "" {
-		return ErrEmptyDomain
+	if err := validateDomain(domain); err != nil {
+		return err
 	}
 	if keyID == "" {
 		return ErrEmptyKeyID
@@ -276,6 +287,9 @@ func (v *Verifier) VerifyPayloadV1(domain, keyID string, payload, ecdsaSig, mlds
 	}
 	if len(ecdsaSig) == 0 || len(mldsaSig) == 0 {
 		return fmt.Errorf("%w: both ECDSA-P384-SHA384 and ML-DSA-65 signatures are required", ErrInvalidSignature)
+	}
+	if err := validateCanonicalECDSAP384LowS(ecdsaSig); err != nil {
+		return err
 	}
 
 	digest := v1ECDSADigestForDomain(domain, payload)
@@ -325,6 +339,71 @@ func (v *Verifier) verifyV1SignaturesForDomain(domain string, payload []byte, si
 	}
 
 	return v.VerifyPayloadV1(domain, ecdsaSig.KeyId, payload, ecdsaSig.Signature, mldsaSig.Signature)
+}
+
+var (
+	p384Order     = elliptic.P384().Params().N
+	p384HalfOrder = new(big.Int).Rsh(p384Order, 1)
+)
+
+const maxCanonicalP384ECDSASigBytes = 104
+
+type ecdsaSignatureASN1 struct {
+	R, S *big.Int
+}
+
+func validateDomain(domain string) error {
+	if domain == "" {
+		return ErrEmptyDomain
+	}
+	if strings.IndexByte(domain, 0) >= 0 {
+		return ErrInvalidDomain
+	}
+	return nil
+}
+
+func normalizeECDSAP384LowS(sig []byte) ([]byte, error) {
+	var parsed ecdsaSignatureASN1
+	rest, err := asn1.Unmarshal(sig, &parsed)
+	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
+		return nil, fmt.Errorf("%w: malformed ECDSA ASN.1 signature", ErrInvalidSignature)
+	}
+	if parsed.R.Sign() <= 0 || parsed.R.Cmp(p384Order) >= 0 {
+		return nil, fmt.Errorf("%w: ECDSA r out of range", ErrInvalidSignature)
+	}
+	if parsed.S.Sign() <= 0 || parsed.S.Cmp(p384Order) >= 0 {
+		return nil, fmt.Errorf("%w: ECDSA s out of range", ErrInvalidSignature)
+	}
+	if parsed.S.Cmp(p384HalfOrder) > 0 {
+		parsed.S = new(big.Int).Sub(p384Order, parsed.S)
+	}
+	canonical, err := asn1.Marshal(parsed)
+	if err != nil {
+		return nil, fmt.Errorf("marshal canonical ECDSA ASN.1 signature: %w", err)
+	}
+	return canonical, nil
+}
+
+func validateCanonicalECDSAP384LowS(sig []byte) error {
+	if len(sig) == 0 || len(sig) > maxCanonicalP384ECDSASigBytes {
+		return fmt.Errorf("%w: ECDSA signature length %d out of range", ErrInvalidSignature, len(sig))
+	}
+	var parsed ecdsaSignatureASN1
+	rest, err := asn1.Unmarshal(sig, &parsed)
+	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
+		return fmt.Errorf("%w: malformed ECDSA ASN.1 signature", ErrInvalidSignature)
+	}
+	if parsed.R.Sign() <= 0 || parsed.R.Cmp(p384Order) >= 0 {
+		return fmt.Errorf("%w: ECDSA r out of range", ErrInvalidSignature)
+	}
+	if parsed.S.Sign() <= 0 || parsed.S.Cmp(p384HalfOrder) > 0 {
+		return fmt.Errorf("%w: ECDSA s must be canonical low-S", ErrInvalidSignature)
+	}
+	canonical, err := asn1.Marshal(parsed)
+	if err != nil || !bytes.Equal(canonical, sig) {
+		return fmt.Errorf("%w: non-canonical ECDSA DER signature", ErrInvalidSignature)
+	}
+	return nil
 }
 
 func v1ECDSADigestForDomain(domain string, payload []byte) [sha512.Size384]byte {

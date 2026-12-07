@@ -2,7 +2,11 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "coord_lib",
-    srcs = ["main.go"],
+    srcs = [
+        "main.go",
+        "tcp_timeout_linux.go",
+        "tcp_timeout_other.go",
+    ],
     importpath = "retrocomp.network/coord/cmd/coord",
     visibility = ["//visibility:private"],
     deps = [
@@ -18,6 +22,7 @@ go_library(
         "//pkg/keytable",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials",
+        "@org_golang_google_grpc//keepalive",
     ],
 )
 

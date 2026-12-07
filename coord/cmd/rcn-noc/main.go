@@ -92,6 +92,9 @@ func runGenKey(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if *keyFile == "" {
 		return errors.New("--key-file is required")
 	}
@@ -144,6 +147,9 @@ func runEnroll(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 
 	wgKey, err := parseWGPubKey(*wgPubKeyB64)
 	if err != nil {
@@ -176,13 +182,11 @@ func runEnroll(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	signed, opErr := st.EnrollNode(*nodeID, wgKey, mgmtIP, underlays, *relayRegion)
-	if opErr == nil && hasCommitment {
-		signed, opErr = st.SetMLKEMCommitment(*nodeID, mlkemCommitment)
+	var commitBytes []byte
+	if hasCommitment {
+		commitBytes = mlkemCommitment[:]
 	}
-	if opErr == nil && *username != "" {
-		signed, opErr = st.SetUsername(*nodeID, *username)
-	}
+	signed, opErr := st.EnrollNodeFull(*nodeID, wgKey, mgmtIP, underlays, nil, *relayRegion, commitBytes, *username)
 	closeErr := st.Close()
 	if opErr != nil {
 		return opErr
@@ -209,6 +213,9 @@ func runSetMLKEMCommit(args []string, stdout, stderr io.Writer) error {
 	mlkemSHA256B64 := fs.String("mlkem-sha256-b64", "", "base64-encoded 32-byte SHA-256 ML-KEM-1024 public key commitment")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	if *nodeID == 0 {
 		return errors.New("--node-id must be non-zero")
@@ -251,6 +258,9 @@ func runSetUsername(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if *nodeID == 0 {
 		return errors.New("--node-id must be non-zero")
 	}
@@ -291,6 +301,9 @@ func runRevoke(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if *nodeID == 0 {
 		return errors.New("--node-id must be non-zero")
 	}
@@ -326,6 +339,9 @@ func runAllocate(args []string, stdout, stderr io.Writer) error {
 	ipStr := fs.String("ip", "", "optional explicit client IP in 10.128.0.0/10 (omit to allocate next available)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	if *nodeID == 0 {
 		return errors.New("--node-id must be non-zero")
@@ -378,6 +394,9 @@ func runRelease(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if *nodeID == 0 {
 		return errors.New("--node-id must be non-zero")
 	}
@@ -417,6 +436,9 @@ func runBumpEpoch(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if *targetEpoch == 0 {
 		return errors.New("--to must be greater than zero")
 	}
@@ -450,6 +472,9 @@ func runListPeers(args []string, stdout, stderr io.Writer) error {
 	leaseTTL := fs.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
 	st, err := openStore(*dbPath, *keyFile, *leaseTTL)
@@ -499,6 +524,9 @@ func runListRevoked(args []string, stdout, stderr io.Writer) error {
 	leaseTTL := fs.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
 	st, err := openStore(*dbPath, *keyFile, *leaseTTL)
@@ -797,8 +825,8 @@ func parseWGPubKey(b64 string) ([keytable.WGKeySize]byte, error) {
 	if err != nil {
 		return out, fmt.Errorf("decode base64: %w", err)
 	}
-	if len(raw) != keytable.WGKeySize {
-		return out, fmt.Errorf("expected %d bytes, got %d", keytable.WGKeySize, len(raw))
+	if err := keytable.ValidateWGPublicKey(raw); err != nil {
+		return out, err
 	}
 	copy(out[:], raw)
 	return out, nil

@@ -34,6 +34,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 

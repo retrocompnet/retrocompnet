@@ -77,14 +77,19 @@ func randomNonClientIP(rng *rand.Rand) uint32 {
 }
 
 func randomWGKey(rng *rand.Rand) []byte {
-	k := make([]byte, keytable.WGKeySize)
-	for i := 0; i < keytable.WGKeySize; i += 8 {
-		v := rng.Uint64()
-		for j := range 8 {
-			k[i+j] = byte(v >> (8 * j))
+	for {
+		k := make([]byte, keytable.WGKeySize)
+		for i := 0; i < keytable.WGKeySize; i += 8 {
+			v := rng.Uint64()
+			for j := range 8 {
+				k[i+j] = byte(v >> (8 * j))
+			}
+		}
+		k[keytable.WGKeySize-1] &= 0x7f
+		if keytable.ValidateWGPublicKey(k) == nil {
+			return k
 		}
 	}
-	return k
 }
 
 func generateValidKeyTable(rng *rand.Rand, minPeers, maxPeers int, epoch uint64, issued, expires int64) *rcnpb.KeyTable {

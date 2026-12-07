@@ -55,6 +55,7 @@ func makePeer(nodeID uint64, region string) *rcnpb.PeerRecord {
 	binary.BigEndian.PutUint64(wgKey[8:16], nodeID^0x5a5a5a5a5a5a5a5a)
 	binary.BigEndian.PutUint64(wgKey[16:24], nodeID*1315423911)
 	binary.BigEndian.PutUint64(wgKey[24:32], ^nodeID)
+	wgKey[keytable.WGKeySize-1] &= 0x7f
 
 	hi := byte((nodeID >> 8) & 0xff)
 	lo := byte(nodeID & 0xff)
@@ -286,6 +287,149 @@ func TestMerkleInclusionProofAndTamperRejection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVerifyInclusionProofWithLeafCountAndReconcileRejectsForgedLeafCount(t *testing.T) {
+	t.Parallel()
+
+	// Build a 3-leaf tree:
+	//   leaf 0 has path [SiblingIsLeft=false] (identical shape to leaf 0 of a 2-leaf tree)
+	//   leaf 1 has path [SiblingIsLeft=false, SiblingIsLeft=true] (identical shape to leaf 2 of a 4-leaf tree)
+	//   leaf 2 has path [SiblingIsLeft=true, SiblingIsLeft=true] (identical shape to leaf 3 of a 4-leaf tree)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	kt3 := makeKeyTable(2, now.Unix(), now.Add(time.Hour).Unix(), 3)
+	tree3, err := merkle.BuildFromKeyTable(kt3)
+	if err != nil {
+		t.Fatalf("BuildFromKeyTable(3) error: %v", err)
+	}
+
+	proof0, err := tree3.InclusionProof(kt3.Peers[0].NodeId)
+	if err != nil {
+		t.Fatalf("InclusionProof(leaf 0) error: %v", err)
+	}
+	proof1, err := tree3.InclusionProof(kt3.Peers[1].NodeId)
+	if err != nil {
+		t.Fatalf("InclusionProof(leaf 1) error: %v", err)
+	}
+	proof2, err := tree3.InclusionProof(kt3.Peers[2].NodeId)
+	if err != nil {
+		t.Fatalf("InclusionProof(leaf 2) error: %v", err)
+	}
+
+	// Valid proofs with matching expectedLeafCount=3 succeed.
+	for i, pr := range []*merkle.Proof{proof0, proof1, proof2} {
+		if err := merkle.VerifyInclusionProof(tree3.Root(), kt3.Peers[i], pr); err != nil {
+			t.Fatalf("VerifyInclusionProof(valid leaf %d) error: %v", i, err)
+		}
+		if err := merkle.VerifyInclusionProofWithLeafCount(tree3.Root(), 3, kt3.Peers[i], pr); err != nil {
+			t.Fatalf("VerifyInclusionProofWithLeafCount(valid leaf %d) error: %v", i, err)
+		}
+	}
+
+	// Forged proof claiming LeafCount=2 (same LeafIndex=0 and Steps as 3-leaf tree leaf 0).
+	forgedLeafCount2 := &merkle.Proof{
+		NodeID:    proof0.NodeID,
+		LeafIndex: 0,
+		LeafCount: 2,
+		Steps:     append([]merkle.ProofStep(nil), proof0.Steps...),
+	}
+	if err := merkle.VerifyInclusionProof(tree3.Root(), kt3.Peers[0], forgedLeafCount2); !errors.Is(err, merkle.ErrInvalidProof) {
+		t.Errorf("VerifyInclusionProof(forged LeafCount=2) error = %v, want %v", err, merkle.ErrInvalidProof)
+	}
+	if err := merkle.VerifyInclusionProofWithLeafCount(tree3.Root(), 3, kt3.Peers[0], forgedLeafCount2); !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+		t.Errorf("VerifyInclusionProofWithLeafCount(forged LeafCount=2) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+	}
+
+	// Forged proof claiming LeafCount=4 (same Steps as 3-leaf tree leaf 1 at LeafIndex=2).
+	forgedLeafCount4 := &merkle.Proof{
+		NodeID:    proof1.NodeID,
+		LeafIndex: 2,
+		LeafCount: 4,
+		Steps:     append([]merkle.ProofStep(nil), proof1.Steps...),
+	}
+	if err := merkle.VerifyInclusionProof(tree3.Root(), kt3.Peers[1], forgedLeafCount4); !errors.Is(err, merkle.ErrInvalidProof) {
+		t.Errorf("VerifyInclusionProof(forged LeafCount=4, idx=2) error = %v, want %v", err, merkle.ErrInvalidProof)
+	}
+	if err := merkle.VerifyInclusionProofWithLeafCount(tree3.Root(), 3, kt3.Peers[1], forgedLeafCount4); !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+		t.Errorf("VerifyInclusionProofWithLeafCount(forged LeafCount=4, idx=2) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+	}
+
+	// Forged proof claiming LeafCount=4 (same Steps as 3-leaf tree leaf 2 at LeafIndex=3).
+	forgedLeafCount4Leaf3 := &merkle.Proof{
+		NodeID:    proof2.NodeID,
+		LeafIndex: 3,
+		LeafCount: 4,
+		Steps:     append([]merkle.ProofStep(nil), proof2.Steps...),
+	}
+	if err := merkle.VerifyInclusionProof(tree3.Root(), kt3.Peers[2], forgedLeafCount4Leaf3); !errors.Is(err, merkle.ErrInvalidProof) {
+		t.Errorf("VerifyInclusionProof(forged LeafCount=4, idx=3) error = %v, want %v", err, merkle.ErrInvalidProof)
+	}
+	if err := merkle.VerifyInclusionProofWithLeafCount(tree3.Root(), 3, kt3.Peers[2], forgedLeafCount4Leaf3); !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+		t.Errorf("VerifyInclusionProofWithLeafCount(forged LeafCount=4, idx=3) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+	}
+
+	// Nil proof rejected with ErrNilProof.
+	if err := merkle.VerifyInclusionProofWithLeafCount(tree3.Root(), 3, kt3.Peers[0], nil); !errors.Is(err, merkle.ErrNilProof) {
+		t.Errorf("VerifyInclusionProofWithLeafCount(nil) error = %v, want %v", err, merkle.ErrNilProof)
+	}
+
+	// ReconcileAntiEntropy must reject forged LeafCount proofs in both diff-mode and full-mode.
+	signer, verifier := testSignerAndVerifier(t, "coord-leafcount-v1")
+	smr, err := merkle.SignMerkleRoot(signer, tree3, kt3.IssuedAtUnix, kt3.ExpiresAtUnix)
+	if err != nil {
+		t.Fatalf("SignMerkleRoot() error: %v", err)
+	}
+	ihave := &merkle.IHaveMsg{Root: *smr}
+
+	localKT := proto.Clone(kt3).(*rcnpb.KeyTable)
+	localKT.Epoch = 1
+	localKT.Peers[0].RelayRegion = "old-region"
+
+	t.Run("reconcile_diff_rejects_forged_leafcount_2", func(t *testing.T) {
+		t.Parallel()
+		fetch := func(nodeID uint64) (*rcnpb.PeerRecord, *merkle.Proof, error) {
+			if nodeID == kt3.Peers[0].NodeId {
+				return proto.Clone(kt3.Peers[0]).(*rcnpb.PeerRecord), forgedLeafCount2, nil
+			}
+			return nil, nil, merkle.ErrPeerNotFound
+		}
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, localKT, ihave, fetch, []uint64{kt3.Peers[0].NodeId}, now)
+		if !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+			t.Errorf("ReconcileAntiEntropy(diff, forged LeafCount=2) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+		}
+	})
+
+	t.Run("reconcile_diff_rejects_forged_leafcount_4", func(t *testing.T) {
+		t.Parallel()
+		localDiff1 := proto.Clone(kt3).(*rcnpb.KeyTable)
+		localDiff1.Epoch = 1
+		localDiff1.Peers[1].RelayRegion = "old-region"
+		fetch := func(nodeID uint64) (*rcnpb.PeerRecord, *merkle.Proof, error) {
+			if nodeID == kt3.Peers[1].NodeId {
+				return proto.Clone(kt3.Peers[1]).(*rcnpb.PeerRecord), forgedLeafCount4, nil
+			}
+			return nil, nil, merkle.ErrPeerNotFound
+		}
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, localDiff1, ihave, fetch, []uint64{kt3.Peers[1].NodeId}, now)
+		if !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+			t.Errorf("ReconcileAntiEntropy(diff, forged LeafCount=4) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+		}
+	})
+
+	t.Run("reconcile_full_rejects_forged_leafcount_2", func(t *testing.T) {
+		t.Parallel()
+		baseFetch, _ := remotePeerFetcher(kt3, tree3)
+		forgedFetch := func(nodeID uint64) (*rcnpb.PeerRecord, *merkle.Proof, error) {
+			if nodeID == kt3.Peers[0].NodeId {
+				return proto.Clone(kt3.Peers[0]).(*rcnpb.PeerRecord), forgedLeafCount2, nil
+			}
+			return baseFetch(nodeID)
+		}
+		_, _, err := merkle.ReconcileAntiEntropy(verifier, nil, ihave, forgedFetch, []uint64{1, 2, 3}, now)
+		if !errors.Is(err, merkle.ErrInvalidProof) || !errors.Is(err, merkle.ErrLeafCountMismatch) {
+			t.Errorf("ReconcileAntiEntropy(full, forged LeafCount=2) error = %v, want ErrInvalidProof & ErrLeafCountMismatch", err)
+		}
+	})
 }
 
 func TestSubtreeHashesAndDiffNodeIDs(t *testing.T) {

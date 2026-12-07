@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,6 +59,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i*3+1)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -757,6 +759,7 @@ func TestCoordAPIEndpointsFunctional(t *testing.T) {
 	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key2[:]}); status.Code(err) != codes.AlreadyExists {
 		t.Errorf("RotateKey(other node's active key) code = %v, want AlreadyExists", status.Code(err))
 	}
+	mesh.AdvanceClock(server.DefaultRotateKeyMinInterval)
 
 	rotResp, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: freshKey[:]})
 	if err != nil {
@@ -769,7 +772,13 @@ func TestCoordAPIEndpointsFunctional(t *testing.T) {
 	if rotKT.Epoch != 4 {
 		t.Errorf("RotateKey response epoch = %d, want 4", rotKT.Epoch)
 	}
-	// Rotating back to the just-revoked key1 must be rejected with AlreadyExists.
+	// An immediate second RotateKey for the same node must be rate-limited.
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1[:]}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("RotateKey(immediate second rotation) code = %v, want ResourceExhausted", status.Code(err))
+	}
+	// Once the per-node RotateKey rate-limit window elapses, rotating back to
+	// the just-revoked key1 must be rejected with AlreadyExists.
+	mesh.AdvanceClock(server.DefaultRotateKeyMinInterval)
 	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1[:]}); status.Code(err) != codes.AlreadyExists {
 		t.Errorf("RotateKey(revoked key1) code = %v, want AlreadyExists", status.Code(err))
 	}
@@ -1599,10 +1608,11 @@ func TestTwoNodeLiveUDPPQPSKDaemon(t *testing.T) {
 			pqd *pqdaemon.Daemon
 		)
 		pqd, err = pqdaemon.New(pqdaemon.Config{
-			SelfWGPub:      wgPub,
-			SelfMLKEM:      mlkemKP,
-			RotateInterval: rotateInterval,
-			AddrResolver:   underlayResolver,
+			SelfWGPub:                    wgPub,
+			AllowInsecureUnauthenticated: true,
+			SelfMLKEM:                    mlkemKP,
+			RotateInterval:               rotateInterval,
+			AddrResolver:                 underlayResolver,
 			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
 				_ = s.SetPeerPSK(peerWGPub, psk)
@@ -2170,11 +2180,12 @@ func TestTwoNodeLiveUDPBlindRelayAndPQPSK(t *testing.T) {
 			pqd *pqdaemon.Daemon
 		)
 		pqd, err = pqdaemon.New(pqdaemon.Config{
-			SelfWGPub:      wgPub,
-			SelfMLKEM:      mlkemKP,
-			RotateInterval: rotateInterval,
-			Now:            clk.Now,
-			AddrResolver:   overlayResolver,
+			SelfWGPub:                    wgPub,
+			AllowInsecureUnauthenticated: true,
+			SelfMLKEM:                    mlkemKP,
+			RotateInterval:               rotateInterval,
+			Now:                          clk.Now,
+			AddrResolver:                 overlayResolver,
 			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
 				_ = s.SetPeerPSK(peerWGPub, psk)
@@ -2739,11 +2750,26 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 			t.Fatalf("EnsureKeyPair(%s) error: %v", name, err)
 		}
 
+		publicUnderlayIP := netip.MustParseAddr("198.51.100.1")
+		loopbackIPv4 := netip.MustParseAddr("127.0.0.1")
 		stunRef, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
 			STUNAddr:    stunAddr,
 			CoordClient: coordClient,
 			Interval:    time.Minute,
 			Timeout:     3 * time.Second,
+			DiscoverFn: func(probeCtx context.Context, addr string) (netip.AddrPort, error) {
+				discovered, discErr := stun.DiscoverUnderlay(probeCtx, addr)
+				if discErr != nil {
+					return netip.AddrPort{}, discErr
+				}
+				if discovered.Addr().Unmap() != loopbackIPv4 || discovered.Port() == 0 {
+					return netip.AddrPort{}, fmt.Errorf("local STUN server returned %s, want 127.0.0.1:<port>", discovered)
+				}
+				// Map the local loopback source IP observed by the in-process STUN
+				// server to a public TEST-NET-2 IP while preserving the real STUN
+				// protocol exchange and STUNRefresher's production loopback rejection.
+				return netip.AddrPortFrom(publicUnderlayIP, discovered.Port()), nil
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewSTUNRefresher(%s) error: %v", name, err)
@@ -2773,9 +2799,10 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 			pqd *pqdaemon.Daemon
 		)
 		pqd, err = pqdaemon.New(pqdaemon.Config{
-			SelfWGPub:      wgPub,
-			SelfMLKEM:      mlkemKP,
-			RotateInterval: rotateInterval,
+			SelfWGPub:                    wgPub,
+			AllowInsecureUnauthenticated: true,
+			SelfMLKEM:                    mlkemKP,
+			RotateInterval:               rotateInterval,
 			SendPacket: func(peerWGPub [32]byte, directAddr string, pkt []byte) error {
 				// Simulate symmetric NAT blocking direct peer-to-peer UDP sends.
 				blockedDirect := func(string, []byte) error {
@@ -2858,8 +2885,11 @@ func TestTwoNodeAutomaticSTUNAndRelayFallbackPQPSK(t *testing.T) {
 	if err != nil || !updatedB {
 		t.Fatalf("epB.stunRefresher.RefreshOnce() = (%s, %v, %v), want (valid, true, nil)", underlayB, updatedB, err)
 	}
-	if !strings.HasPrefix(underlayA.String(), "127.0.0.1:") || !strings.HasPrefix(underlayB.String(), "127.0.0.1:") {
-		t.Fatalf("discovered STUN underlays = (%s, %s), want loopback 127.0.0.1:<port>", underlayA, underlayB)
+	if !strings.HasPrefix(underlayA.String(), "198.51.100.1:") || !strings.HasPrefix(underlayB.String(), "198.51.100.1:") {
+		t.Fatalf("discovered STUN underlays = (%s, %s), want mapped TEST-NET-2 198.51.100.1:<port>", underlayA, underlayB)
+	}
+	if got := stunSrv.Responses.Load(); got < 2 {
+		t.Fatalf("stunSrv.Responses = %d, want >= 2", got)
 	}
 
 	// Confirm both discovered STUN underlays are persisted in coord's signed KeyTable.
@@ -3608,10 +3638,11 @@ func TestTwoNodeAutoMLKEMBootstrapAndLivePQPSK(t *testing.T) {
 			pqd *pqdaemon.Daemon
 		)
 		pqd, err = pqdaemon.New(pqdaemon.Config{
-			SelfWGPub:      wgPub,
-			SelfMLKEM:      mlkemKP,
-			RotateInterval: rotateInterval,
-			AddrResolver:   underlayResolver,
+			SelfWGPub:                    wgPub,
+			AllowInsecureUnauthenticated: true,
+			SelfMLKEM:                    mlkemKP,
+			RotateInterval:               rotateInterval,
+			AddrResolver:                 underlayResolver,
 			OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 				// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
 				_ = s.SetPeerPSK(peerWGPub, psk)

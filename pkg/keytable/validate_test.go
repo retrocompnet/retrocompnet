@@ -1,7 +1,10 @@
 package keytable_test
 
 import (
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -140,6 +143,27 @@ func TestValidatePeerRecordUnderlayEndpoints(t *testing.T) {
 			underlays: []*rcnpb.UnderlayEndpoint{{Host: "fe80::1%eth0", Port: 51820}},
 			wantErr:   keytable.ErrInvalidUnderlay,
 		},
+		{
+			name: "max_underlay_endpoints_allowed",
+			underlays: func() []*rcnpb.UnderlayEndpoint {
+				eps := make([]*rcnpb.UnderlayEndpoint, keytable.MaxUnderlayEndpointsPerPeer)
+				for i := range eps {
+					eps[i] = &rcnpb.UnderlayEndpoint{Host: fmt.Sprintf("198.51.100.%d", i+1), Port: 51820}
+				}
+				return eps
+			}(),
+		},
+		{
+			name: "exceeds_max_underlay_endpoints",
+			underlays: func() []*rcnpb.UnderlayEndpoint {
+				eps := make([]*rcnpb.UnderlayEndpoint, keytable.MaxUnderlayEndpointsPerPeer+1)
+				for i := range eps {
+					eps[i] = &rcnpb.UnderlayEndpoint{Host: fmt.Sprintf("198.51.100.%d", i+1), Port: 51820}
+				}
+				return eps
+			}(),
+			wantErr: keytable.ErrInvalidUnderlay,
+		},
 	}
 
 	for _, tc := range tests {
@@ -189,6 +213,161 @@ func TestValidateKeyTableRejectsZeroDurationLease(t *testing.T) {
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("ValidateKeyTable() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateWGPublicKey(t *testing.T) {
+	t.Parallel()
+
+	// All 7 canonical low-order u-coordinates in [0, 2^255), tested with both
+	// bit 255 = 0 and bit 255 = 1 (covering all 12 standard RFC 7748 low-order
+	// points plus the two bit-255-set order-8 variants = 14 total).
+	canonicalLowOrder := []struct {
+		name string
+		key  [keytable.WGKeySize]byte
+	}{
+		{
+			name: "all_zero",
+			key:  [keytable.WGKeySize]byte{},
+		},
+		{
+			name: "order_4_one",
+			key:  [keytable.WGKeySize]byte{0x01},
+		},
+		{
+			name: "order_8_a",
+			key: [keytable.WGKeySize]byte{
+				0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae,
+				0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+				0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd,
+				0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
+			},
+		},
+		{
+			name: "order_8_b",
+			key: [keytable.WGKeySize]byte{
+				0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24,
+				0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+				0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86,
+				0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57,
+			},
+		},
+		{
+			name: "p_minus_1",
+			key: [keytable.WGKeySize]byte{
+				0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+			},
+		},
+		{
+			name: "p_zero_mod_p",
+			key: [keytable.WGKeySize]byte{
+				0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+			},
+		},
+		{
+			name: "p_plus_1_one_mod_p",
+			key: [keytable.WGKeySize]byte{
+				0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+			},
+		},
+	}
+
+	for _, tc := range canonicalLowOrder {
+		t.Run("low_order_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := keytable.ValidateWGPublicKey(tc.key[:]); !errors.Is(err, keytable.ErrInvalidWGKey) {
+				t.Errorf("ValidateWGPublicKey(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidWGKey)
+			}
+			peer := &rcnpb.PeerRecord{
+				NodeId:      1,
+				WgPublicKey: tc.key[:],
+				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+			}
+			if err := keytable.ValidatePeerRecord(peer); !errors.Is(err, keytable.ErrInvalidWGKey) {
+				t.Errorf("ValidatePeerRecord(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidWGKey)
+			}
+
+			msbSet := tc.key
+			msbSet[keytable.WGKeySize-1] |= 0x80
+			if err := keytable.ValidateWGPublicKey(msbSet[:]); !errors.Is(err, keytable.ErrInvalidWGKey) {
+				t.Errorf("ValidateWGPublicKey(%s|msb) error = %v, want %v", tc.name, err, keytable.ErrInvalidWGKey)
+			}
+		})
+	}
+
+	// Wrong lengths rejected.
+	for _, badLen := range []int{0, 1, 31, 33} {
+		if err := keytable.ValidateWGPublicKey(make([]byte, badLen)); !errors.Is(err, keytable.ErrInvalidWGKey) {
+			t.Errorf("ValidateWGPublicKey(len=%d) error = %v, want %v", badLen, err, keytable.ErrInvalidWGKey)
+		}
+	}
+
+	// Synthetic non-low-order keys and real X25519 keys must pass.
+	for _, seed := range []byte{1, 2, 42, 255} {
+		if err := keytable.ValidateWGPublicKey(makeWGKey(seed)); err != nil {
+			t.Errorf("ValidateWGPublicKey(makeWGKey(%d)) unexpected error: %v", seed, err)
+		}
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdh.X25519().GenerateKey() error: %v", err)
+	}
+	if err := keytable.ValidateWGPublicKey(priv.PublicKey().Bytes()); err != nil {
+		t.Errorf("ValidateWGPublicKey(real X25519 pubkey) unexpected error: %v", err)
+	}
+
+	// Non-canonical bit-255 set alias of a valid X25519 key must be rejected.
+	bit255Alias := append([]byte(nil), priv.PublicKey().Bytes()...)
+	bit255Alias[keytable.WGKeySize-1] |= 0x80
+	if err := keytable.ValidateWGPublicKey(bit255Alias); !errors.Is(err, keytable.ErrInvalidWGKey) {
+		t.Errorf("ValidateWGPublicKey(real X25519 pubkey | bit255) error = %v, want %v", err, keytable.ErrInvalidWGKey)
+	}
+	if err := keytable.ValidatePeerRecord(&rcnpb.PeerRecord{
+		NodeId:      1,
+		WgPublicKey: bit255Alias,
+		MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+	}); !errors.Is(err, keytable.ErrInvalidWGKey) {
+		t.Errorf("ValidatePeerRecord(bit255 alias) error = %v, want %v", err, keytable.ErrInvalidWGKey)
+	}
+
+	// Non-canonical u >= 2^255 - 19 encodings (u = p, p+1, p+2, p+18) must be rejected,
+	// while the highest valid canonical non-low-order point u = p - 2 is accepted.
+	makeHighU := func(lsb byte) []byte {
+		k := make([]byte, keytable.WGKeySize)
+		k[0] = lsb
+		for i := 1; i < keytable.WGKeySize-1; i++ {
+			k[i] = 0xff
+		}
+		k[keytable.WGKeySize-1] = 0x7f
+		return k
+	}
+	if err := keytable.ValidateWGPublicKey(makeHighU(0xeb)); err != nil {
+		t.Errorf("ValidateWGPublicKey(u=p-2) unexpected error: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		lsb  byte
+	}{
+		{name: "u_eq_p", lsb: 0xed},
+		{name: "u_eq_p_plus_1", lsb: 0xee},
+		{name: "u_eq_p_plus_2", lsb: 0xef},
+		{name: "u_eq_p_plus_18", lsb: 0xff},
+	} {
+		t.Run("non_canonical_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := keytable.ValidateWGPublicKey(makeHighU(tc.lsb)); !errors.Is(err, keytable.ErrInvalidWGKey) {
+				t.Errorf("ValidateWGPublicKey(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidWGKey)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/mlkem"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -99,8 +100,7 @@ type SQLiteStore struct {
 	raftLastApplied  uint64
 	pendingRaftIndex uint64
 	pendingRaftSaved bool
-	subs             map[uint64]chan *rcnpb.SignedKeyTable
-	nextSubID        uint64
+	subs             *subscriberHub
 }
 
 // NewSQLiteStore opens or creates the SQLite coordination database at dbPath.
@@ -157,7 +157,7 @@ func NewSQLiteStore(dbPath string, signer *keytable.SignerV1, leaseTTL time.Dura
 		revocations: crdt.NewRevocationGSet(),
 		locators:    crdt.NewLocatorLWWMap(),
 		deltas:      newDeltaRing(DefaultDeltaHistorySize),
-		subs:        make(map[uint64]chan *rcnpb.SignedKeyTable),
+		subs:        newSubscriberHub(DefaultMaxSubscribers),
 	}
 
 	if err := s.initSchemaAndLoadMeta(); err != nil {
@@ -177,8 +177,15 @@ func (s *SQLiteStore) SetCompactBroadcast(enabled bool) {
 	s.compactBroadcast = enabled
 }
 
+// SetMaxSubscribers overrides the maximum number of concurrent Subscribe
+// listeners allowed on this SQLiteStore. Non-positive values restore
+// DefaultMaxSubscribers.
+func (s *SQLiteStore) SetMaxSubscribers(limit int) {
+	s.subs.setMax(limit)
+}
+
 func (s *SQLiteStore) initSchemaAndLoadMeta() error {
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return fmt.Errorf("begin schema init tx: %w", err)
 	}
@@ -302,16 +309,29 @@ func (s *SQLiteStore) ReloadIfStale() (reloaded bool, epoch uint64, err error) {
 		return false, memEpoch, nil
 	}
 
+	var broadcastEpoch uint64
+	var broadcastSigned *rcnpb.SignedKeyTable
+	defer func() {
+		if broadcastSigned != nil {
+			s.subs.broadcast(broadcastEpoch, broadcastSigned)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.reloadIfStaleLocked()
+	reloaded, ep, signed, err := s.reloadIfStaleLocked()
+	if reloaded {
+		broadcastEpoch = ep
+		broadcastSigned = signed
+	}
+	return reloaded, ep, err
 }
 
-func (s *SQLiteStore) reloadIfStaleLocked() (bool, uint64, error) {
-	tx, err := s.db.Begin()
+func (s *SQLiteStore) reloadIfStaleLocked() (bool, uint64, *rcnpb.SignedKeyTable, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return false, s.epoch, fmt.Errorf("begin reload tx: %w", err)
+		return false, s.epoch, nil, fmt.Errorf("begin reload tx: %w", err)
 	}
 	committed := false
 	defer rollbackOnError(tx, &committed)
@@ -319,38 +339,38 @@ func (s *SQLiteStore) reloadIfStaleLocked() (bool, uint64, error) {
 	var epochInt int64
 	var latestRaw []byte
 	if err := tx.QueryRow("SELECT epoch, latest_signed_pb FROM meta WHERE id = 1").Scan(&epochInt, &latestRaw); err != nil {
-		return false, s.epoch, fmt.Errorf("load persisted meta row: %w", err)
+		return false, s.epoch, nil, fmt.Errorf("load persisted meta row: %w", err)
 	}
 	if epochInt < 0 {
-		return false, s.epoch, fmt.Errorf("corrupt negative persisted meta epoch %d", epochInt)
+		return false, s.epoch, nil, fmt.Errorf("corrupt negative persisted meta epoch %d", epochInt)
 	}
 	persistedEpoch := uint64(epochInt)
 	if persistedEpoch <= s.epoch {
-		return false, s.epoch, nil
+		return false, s.epoch, nil, nil
 	}
 
 	signed, kt, err := decodePersistedKeyTable(persistedEpoch, latestRaw)
 	if err != nil {
-		return false, s.epoch, err
+		return false, s.epoch, nil, err
 	}
 
 	var signedDelta *rcnpb.SignedKeyTableDelta
 	if s.latestKT != nil {
 		delta, err := keytable.ComputeDelta(s.latestKT, kt)
 		if err != nil {
-			return false, s.epoch, fmt.Errorf("compute reloaded key table delta: %w", err)
+			return false, s.epoch, nil, fmt.Errorf("compute reloaded key table delta: %w", err)
 		}
 		signedDelta, err = s.signer.SignKeyTableDelta(delta)
 		if err != nil {
-			return false, s.epoch, fmt.Errorf("sign reloaded key table delta: %w", err)
+			return false, s.epoch, nil, fmt.Errorf("sign reloaded key table delta: %w", err)
 		}
 	}
 
 	if err := s.loadRevocationCertsTx(tx); err != nil {
-		return false, s.epoch, err
+		return false, s.epoch, nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, s.epoch, fmt.Errorf("commit reload tx: %w", err)
+		return false, s.epoch, nil, fmt.Errorf("commit reload tx: %w", err)
 	}
 	committed = true
 
@@ -361,11 +381,10 @@ func (s *SQLiteStore) reloadIfStaleLocked() (bool, uint64, error) {
 	if signedDelta != nil {
 		s.deltas.put(baseEpoch, signedDelta)
 	}
-	broadcastSubscribers(s.subs, signed)
-	return true, persistedEpoch, nil
+	return true, persistedEpoch, signed, nil
 }
 
-func (s *SQLiteStore) loadRevocationCertsTx(tx *sql.Tx) error {
+func (s *SQLiteStore) loadRevocationCertsTx(tx sqlQuerier) error {
 	rows, err := tx.Query("SELECT wg_public_key, revoked_epoch, revoked_at_unix, key_id, ecdsa_sig, mldsa_sig FROM revocation_certs")
 	if err != nil {
 		return fmt.Errorf("query revocation_certs: %w", err)
@@ -460,8 +479,29 @@ func (s *SQLiteStore) EnrollNode(
 	underlays []*rcnpb.UnderlayEndpoint,
 	relayRegion string,
 ) (*rcnpb.SignedKeyTable, error) {
+	return s.EnrollNodeFull(nodeID, wgPubKey, mgmtIP, underlays, nil, relayRegion, nil, "")
+}
+
+// EnrollNodeFull validates and enrolls a new node together with optional
+// underlays, initial client overlay IPs, ML-KEM-1024 SHA-256 commitment, and
+// DNS username atomically inside a single BEGIN IMMEDIATE SQLite transaction,
+// emitting a single signed KeyTable epoch on commit and zero partial state on
+// error.
+func (s *SQLiteStore) EnrollNodeFull(
+	nodeID uint64,
+	wgPub [keytable.WGKeySize]byte,
+	mgmtIP uint32,
+	underlays []*rcnpb.UnderlayEndpoint,
+	clientIPs []uint32,
+	relayRegion string,
+	mlkemCommit []byte,
+	username string,
+) (*rcnpb.SignedKeyTable, error) {
 	if nodeID == 0 {
 		return nil, ErrInvalidNodeID
+	}
+	if err := keytable.ValidateWGPublicKey(wgPub[:]); err != nil {
+		return nil, err
 	}
 	if !keytable.IsMgmtIP(mgmtIP) {
 		return nil, fmt.Errorf("%w: %s is not in management subnet", ErrInvalidIP, keytable.FormatIPv4(mgmtIP))
@@ -474,11 +514,46 @@ func (s *SQLiteStore) EnrollNode(
 	if err != nil {
 		return nil, err
 	}
+	if len(clientIPs) > 0 {
+		seen := make(map[uint32]struct{}, len(clientIPs))
+		for _, cip := range clientIPs {
+			if !keytable.IsClientIP(cip) {
+				return nil, fmt.Errorf("%w: %s is not in client subnet", ErrInvalidIP, keytable.FormatIPv4(cip))
+			}
+			if _, dup := seen[cip]; dup {
+				return nil, fmt.Errorf("%w: duplicate client IP %s", ErrIPInUse, keytable.FormatIPv4(cip))
+			}
+			seen[cip] = struct{}{}
+		}
+	}
+	commitBlob := []byte{}
+	if len(mlkemCommit) > 0 {
+		if len(mlkemCommit) != keytable.MLKEMCommitmentSize {
+			return nil, fmt.Errorf("%w: mlkem_pubkey_sha256 commitment must be %d bytes, got %d", ErrInvalidInput, keytable.MLKEMCommitmentSize, len(mlkemCommit))
+		}
+		var zeroCommit [keytable.MLKEMCommitmentSize]byte
+		if bytes.Equal(mlkemCommit, zeroCommit[:]) {
+			return nil, fmt.Errorf("%w: mlkem_pubkey_sha256 commitment must be non-zero", ErrInvalidInput)
+		}
+		commitBlob = bytes.Clone(mlkemCommit)
+	}
+	if username != "" {
+		if err := keytable.ValidateUsername(username); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin enroll tx: %w", err)
 	}
@@ -493,7 +568,7 @@ func (s *SQLiteStore) EnrollNode(
 		return nil, fmt.Errorf("%w: %d", ErrNodeExists, nodeID)
 	}
 
-	keyUsed, err := rowExistsTx(tx, "SELECT 1 FROM ever_keys WHERE wg_public_key = ?", wgPubKey[:])
+	keyUsed, err := rowExistsTx(tx, "SELECT 1 FROM ever_keys WHERE wg_public_key = ?", wgPub[:])
 	if err != nil {
 		return nil, fmt.Errorf("check ever_keys: %w", err)
 	}
@@ -509,16 +584,46 @@ func (s *SQLiteStore) EnrollNode(
 		return nil, fmt.Errorf("%w: %s", ErrIPInUse, keytable.FormatIPv4(mgmtIP))
 	}
 
+	for _, cip := range clientIPs {
+		cipUsed, err := rowExistsTx(tx, "SELECT 1 FROM allocations WHERE client_ip = ?", int64(cip))
+		if err != nil {
+			return nil, fmt.Errorf("check client_ip: %w", err)
+		}
+		if cipUsed {
+			return nil, fmt.Errorf("%w: %s", ErrIPInUse, keytable.FormatIPv4(cip))
+		}
+	}
+
+	if len(commitBlob) > 0 {
+		dupCommit, err := rowExistsTx(tx, "SELECT 1 FROM peers WHERE mlkem_pubkey_sha256 = ?", commitBlob)
+		if err != nil {
+			return nil, fmt.Errorf("check duplicate mlkem commitment: %w", err)
+		}
+		if dupCommit {
+			return nil, ErrCommitmentInUse
+		}
+	}
+
+	if username != "" {
+		dupUser, err := rowExistsTx(tx, "SELECT 1 FROM peers WHERE username = ?", username)
+		if err != nil {
+			return nil, fmt.Errorf("check duplicate username: %w", err)
+		}
+		if dupUser {
+			return nil, fmt.Errorf("%w: %q", ErrUsernameInUse, username)
+		}
+	}
+
 	if _, err := tx.Exec(
-		"INSERT INTO peers (node_id, wg_public_key, mgmt_ip, underlays_json, relay_region) VALUES (?, ?, ?, ?, ?)",
-		int64(nodeID), wgPubKey[:], int64(mgmtIP), underlaysRaw, relayRegion,
+		"INSERT INTO peers (node_id, wg_public_key, mgmt_ip, underlays_json, relay_region, mlkem_pubkey_sha256, username) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		int64(nodeID), wgPub[:], int64(mgmtIP), underlaysRaw, relayRegion, commitBlob, username,
 	); err != nil {
 		return nil, fmt.Errorf("insert peer: %w", err)
 	}
 	if _, err := tx.Exec("INSERT INTO ever_nodes (node_id) VALUES (?)", int64(nodeID)); err != nil {
 		return nil, fmt.Errorf("insert ever_nodes: %w", err)
 	}
-	if _, err := tx.Exec("INSERT INTO ever_keys (wg_public_key) VALUES (?)", wgPubKey[:]); err != nil {
+	if _, err := tx.Exec("INSERT INTO ever_keys (wg_public_key) VALUES (?)", wgPub[:]); err != nil {
 		return nil, fmt.Errorf("insert ever_keys: %w", err)
 	}
 
@@ -527,6 +632,15 @@ func (s *SQLiteStore) EnrollNode(
 		return nil, err
 	}
 	ts := s.now().UTC().Truncate(time.Second)
+	for _, cip := range clientIPs {
+		if _, err := tx.Exec(
+			"INSERT INTO allocations (client_ip, node_id, allocated_at_unix, bucket_idx, last_evaluated_unix) VALUES (?, ?, ?, 0, ?)",
+			int64(cip), int64(nodeID), ts.Unix(), ts.Unix(),
+		); err != nil {
+			return nil, fmt.Errorf("insert allocation: %w", err)
+		}
+	}
+
 	cand, err := s.signAndPersistMetaTx(tx, newEpoch, ts)
 	if err != nil {
 		return nil, err
@@ -536,6 +650,7 @@ func (s *SQLiteStore) EnrollNode(
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -545,10 +660,17 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 		return nil, fmt.Errorf("%w: %s is not in client subnet", ErrInvalidIP, keytable.FormatIPv4(clientIP))
 	}
 
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin allocate tx: %w", err)
 	}
@@ -592,6 +714,7 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -599,10 +722,17 @@ func (s *SQLiteStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 // 10.128.0.1, enforces maxPerNode when > 0, persists the allocation atomically,
 // and broadcasts the new signed KeyTable after commit.
 func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (AllocationInfo, *rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return AllocationInfo{}, nil, fmt.Errorf("begin allocate-next tx: %w", err)
 	}
@@ -653,6 +783,7 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 
 	info := AllocationInfo{
 		Address:         nextIP,
@@ -666,10 +797,17 @@ func (s *SQLiteStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 
 // ReleaseClientIP releases clientIP owned by nodeID atomically in SQLite.
 func (s *SQLiteStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin release tx: %w", err)
 	}
@@ -710,6 +848,7 @@ func (s *SQLiteStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.Si
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -719,8 +858,16 @@ func (s *SQLiteStore) ListAllocations(nodeID uint64) ([]AllocationInfo, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin list-allocations tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback() // Read-only snapshot transaction cleanup.
+	}()
+
 	var marker int
-	err := s.db.QueryRow("SELECT 1 FROM peers WHERE node_id = ?", int64(nodeID)).Scan(&marker)
+	err = tx.QueryRow("SELECT 1 FROM peers WHERE node_id = ?", int64(nodeID)).Scan(&marker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %d", ErrNodeNotFound, nodeID)
 	}
@@ -728,7 +875,7 @@ func (s *SQLiteStore) ListAllocations(nodeID uint64) ([]AllocationInfo, error) {
 		return nil, fmt.Errorf("check peer exists: %w", err)
 	}
 
-	rows, err := s.db.Query(
+	rows, err := tx.Query(
 		"SELECT client_ip, node_id, allocated_at_unix, bucket_idx, last_evaluated_unix FROM allocations WHERE node_id = ? ORDER BY client_ip ASC",
 		int64(nodeID),
 	)
@@ -768,10 +915,17 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 	clientIP uint32,
 	pktCount, pingsOK, pingsTotal uint64,
 ) (deallocated bool, nextBucketIdx int, signed *rcnpb.SignedKeyTable, err error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return false, 0, nil, fmt.Errorf("begin ttl evaluation tx: %w", err)
 	}
@@ -825,6 +979,7 @@ func (s *SQLiteStore) EvaluateAllocationTTL(
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return true, 0, cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -839,10 +994,17 @@ func (s *SQLiteStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 		return nil, err
 	}
 
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin update-underlay tx: %w", err)
 	}
@@ -875,6 +1037,7 @@ func (s *SQLiteStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -885,10 +1048,17 @@ func (s *SQLiteStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 		return nil, fmt.Errorf("%w: mlkem_pubkey_sha256 commitment must be non-zero", ErrInvalidInput)
 	}
 
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin set-mlkem-commitment tx: %w", err)
 	}
@@ -947,6 +1117,7 @@ func (s *SQLiteStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -962,10 +1133,17 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 	}
 	sum := sha256.Sum256(mlkemPubKey)
 
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin register-mlkem-key tx: %w", err)
 	}
@@ -1020,6 +1198,7 @@ func (s *SQLiteStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -1032,10 +1211,17 @@ func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 		}
 	}
 
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin set-username tx: %w", err)
 	}
@@ -1085,16 +1271,24 @@ func (s *SQLiteStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RevokeNode removes nodeID (cascading its allocations) and permanently
 // records its WireGuard public key in revoked_keys inside one SQLite tx.
 func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin revoke tx: %w", err)
 	}
@@ -1155,16 +1349,28 @@ func (s *SQLiteStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 		return nil, err
 	}
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RotateKey atomically replaces nodeID's WireGuard public key with a fresh
 // never-before-used key and permanently revokes the previous key.
 func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]byte) (*rcnpb.SignedKeyTable, error) {
+	if err := keytable.ValidateWGPublicKey(newWGPubKey[:]); err != nil {
+		return nil, err
+	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin rotate-key tx: %w", err)
 	}
@@ -1236,15 +1442,23 @@ func (s *SQLiteStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 		return nil, err
 	}
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RefreshLease advances the epoch and persists a freshly signed KeyTable lease.
 func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin refresh-lease tx: %w", err)
 	}
@@ -1265,6 +1479,7 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -1274,10 +1489,17 @@ func (s *SQLiteStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 // that already observed a higher epoch can converge without breaking
 // anti-rollback. Returns ErrInvalidInput if minEpoch <= current epoch.
 func (s *SQLiteStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.Begin()
+	tx, err := s.beginImmediate()
 	if err != nil {
 		return nil, fmt.Errorf("begin bump-epoch tx: %w", err)
 	}
@@ -1302,6 +1524,7 @@ func (s *SQLiteStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) 
 	}
 	committed = true
 	s.publishCommittedLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -1310,6 +1533,14 @@ func (s *SQLiteStore) Latest() *rcnpb.SignedKeyTable {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneSignedKeyTable(s.latest)
+}
+
+// LatestEpoch returns the epoch of the most recently committed KeyTable in O(1)
+// without cloning or unmarshaling the protobuf payload.
+func (s *SQLiteStore) LatestEpoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch
 }
 
 // DeltaSince returns a defensive copy of the signed incremental delta starting
@@ -1387,12 +1618,21 @@ func (s *SQLiteStore) IsRevoked(wgPubKey [keytable.WGKeySize]byte) (epoch uint64
 	return uint64(epInt), time.Unix(revUnix, 0).UTC(), true
 }
 
-// ListPeers returns all currently enrolled peers sorted by NodeId ascending.
+// ListPeers returns all currently enrolled peers sorted by NodeId ascending
+// from a consistent read-only SQLite snapshot transaction.
 func (s *SQLiteStore) ListPeers() ([]*rcnpb.PeerRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return loadPeersQuerier(s.db)
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin list-peers tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback() // Read-only snapshot transaction cleanup.
+	}()
+
+	return loadPeersQuerier(tx)
 }
 
 // ListRevoked returns all permanently revoked keys sorted by epoch ascending.
@@ -1448,41 +1688,34 @@ func (s *SQLiteStore) Locators() *crdt.LocatorLWWMap {
 	return s.locators
 }
 
+// TrySubscribe registers a non-blocking latest-wins snapshot channel notified
+// after every committed KeyTable mutation, returning ErrTooManySubscribers if
+// the store's concurrent subscriber cap has been reached.
+func (s *SQLiteStore) TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error) {
+	return s.subs.trySubscribe()
+}
+
 // Subscribe registers a non-blocking latest-wins snapshot channel notified
 // after every committed KeyTable mutation. Callers MUST invoke the returned
-// unsubscribe function when finished.
+// unsubscribe function when finished. If the subscriber cap is reached, a
+// closed channel and no-op unsubscribe function are returned.
 func (s *SQLiteStore) Subscribe() (<-chan *rcnpb.SignedKeyTable, func()) {
-	ch := make(chan *rcnpb.SignedKeyTable, 1)
+	return s.subs.subscribe()
+}
 
-	s.mu.Lock()
-	id := s.nextSubID
-	s.nextSubID++
-	s.subs[id] = ch
-	s.mu.Unlock()
-
-	var once sync.Once
-	unsubscribe := func() {
-		once.Do(func() {
-			s.mu.Lock()
-			if existing, ok := s.subs[id]; ok {
-				delete(s.subs, id)
-				close(existing)
-			}
-			s.mu.Unlock()
-		})
-	}
-	return ch, unsubscribe
+// SubscribeInternal registers a cap-exempt non-blocking latest-wins snapshot
+// channel for trusted internal subsystems (such as embedded DNS sync) so
+// external watch stream floods cannot starve internal updates. Callers MUST
+// invoke the returned unsubscribe function when finished.
+func (s *SQLiteStore) SubscribeInternal() (<-chan *rcnpb.SignedKeyTable, func()) {
+	return s.subs.subscribeInternal()
 }
 
 // Close closes all active subscriber channels and the underlying SQLite handle.
 func (s *SQLiteStore) Close() error {
+	s.subs.closeAll()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	for id, ch := range s.subs {
-		delete(s.subs, id)
-		close(ch)
-	}
 	return s.db.Close()
 }
 
@@ -1547,7 +1780,7 @@ func (s *SQLiteStore) SaveRaftLastApplied(index uint64) error {
 	return nil
 }
 
-func (s *SQLiteStore) recordPendingRaftIndexTx(tx *sql.Tx) error {
+func (s *SQLiteStore) recordPendingRaftIndexTx(tx sqlTx) error {
 	if s.pendingRaftIndex == 0 {
 		return nil
 	}
@@ -1573,7 +1806,7 @@ func (s *SQLiteStore) markPendingRaftIndexCommittedLocked() {
 // currentEpochAndSyncTx returns max(s.epoch, meta.epoch) inside tx and loads
 // any externally committed revocation certificates when another process (such
 // as rcn-noc) has advanced SQLite since this store last synchronized.
-func (s *SQLiteStore) currentEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
+func (s *SQLiteStore) currentEpochAndSyncTx(tx sqlTx) (uint64, error) {
 	var epochInt int64
 	if err := tx.QueryRow("SELECT epoch FROM meta WHERE id = 1").Scan(&epochInt); err != nil {
 		return 0, fmt.Errorf("load persisted meta epoch: %w", err)
@@ -1591,7 +1824,7 @@ func (s *SQLiteStore) currentEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
 	return s.epoch, nil
 }
 
-func (s *SQLiteStore) nextEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
+func (s *SQLiteStore) nextEpochAndSyncTx(tx sqlTx) (uint64, error) {
 	cur, err := s.currentEpochAndSyncTx(tx)
 	if err != nil {
 		return 0, err
@@ -1599,7 +1832,7 @@ func (s *SQLiteStore) nextEpochAndSyncTx(tx *sql.Tx) (uint64, error) {
 	return cur + 1, nil
 }
 
-func (s *SQLiteStore) signAndPersistMetaTx(tx *sql.Tx, newEpoch uint64, ts time.Time) (signedCandidate, error) {
+func (s *SQLiteStore) signAndPersistMetaTx(tx sqlTx, newEpoch uint64, ts time.Time) (signedCandidate, error) {
 	peers, err := loadPeersQuerier(tx)
 	if err != nil {
 		return signedCandidate{}, err
@@ -1652,11 +1885,78 @@ func (s *SQLiteStore) publishCommittedLocked(c signedCandidate) {
 	s.latest = c.signed
 	s.latestKT = c.kt
 	s.deltas.put(baseEpoch, c.signedDelta)
-	broadcastSubscribers(s.subs, c.signed)
 }
 
 type sqlQuerier interface {
 	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+type sqlTx interface {
+	sqlQuerier
+	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
+	Commit() error
+	Rollback() error
+}
+
+type immediateTx struct {
+	ctx  context.Context
+	conn *sql.Conn
+	done bool
+}
+
+func (s *SQLiteStore) beginImmediate() (*immediateTx, error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = conn.Close() // Best-effort release on BEGIN IMMEDIATE error.
+		return nil, err
+	}
+	return &immediateTx{ctx: ctx, conn: conn}, nil
+}
+
+func (t *immediateTx) Exec(query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(t.ctx, query, args...)
+}
+
+func (t *immediateTx) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.conn.QueryContext(t.ctx, query, args...)
+}
+
+func (t *immediateTx) QueryRow(query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(t.ctx, query, args...)
+}
+
+func (t *immediateTx) Commit() error {
+	if t.done {
+		return sql.ErrTxDone
+	}
+	t.done = true
+	_, err := t.conn.ExecContext(t.ctx, "COMMIT")
+	if err != nil {
+		_, _ = t.conn.ExecContext(t.ctx, "ROLLBACK") // Best-effort cleanup before returning conn to pool.
+	}
+	closeErr := t.conn.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func (t *immediateTx) Rollback() error {
+	if t.done {
+		return sql.ErrTxDone
+	}
+	t.done = true
+	_, err := t.conn.ExecContext(t.ctx, "ROLLBACK")
+	closeErr := t.conn.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
 }
 
 func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
@@ -1733,7 +2033,7 @@ func loadPeersQuerier(q sqlQuerier) ([]*rcnpb.PeerRecord, error) {
 	return peers, nil
 }
 
-func findLowestUnusedClientIPTx(tx *sql.Tx) (uint32, error) {
+func findLowestUnusedClientIPTx(tx sqlQuerier) (uint32, error) {
 	rows, err := tx.Query(
 		"SELECT client_ip FROM allocations WHERE client_ip >= ? AND client_ip <= ? ORDER BY client_ip ASC",
 		int64(firstClientHostIP), int64(lastClientHostIP),
@@ -1769,7 +2069,7 @@ func findLowestUnusedClientIPTx(tx *sql.Tx) (uint32, error) {
 	return candidate, nil
 }
 
-func ensurePeersColumnsTx(tx *sql.Tx) error {
+func ensurePeersColumnsTx(tx sqlTx) error {
 	rows, err := tx.Query("PRAGMA table_info(peers)")
 	if err != nil {
 		return fmt.Errorf("inspect peers columns: %w", err)
@@ -1810,7 +2110,7 @@ func ensurePeersColumnsTx(tx *sql.Tx) error {
 	return nil
 }
 
-func rowExistsTx(tx *sql.Tx, query string, args ...any) (bool, error) {
+func rowExistsTx(tx sqlTx, query string, args ...any) (bool, error) {
 	var marker int
 	err := tx.QueryRow(query, args...).Scan(&marker)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1822,7 +2122,7 @@ func rowExistsTx(tx *sql.Tx, query string, args ...any) (bool, error) {
 	return true, nil
 }
 
-func rollbackOnError(tx *sql.Tx, committed *bool) {
+func rollbackOnError(tx interface{ Rollback() error }, committed *bool) {
 	if !*committed {
 		_ = tx.Rollback() // Best-effort rollback on error path.
 	}

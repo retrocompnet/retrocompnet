@@ -33,6 +33,20 @@ const (
 
 	maxUDPPacketSize     = 2048
 	defaultClientTimeout = 5 * time.Second
+
+	// DefaultPerIPRateLimit is the default sustained STUN Binding Request rate
+	// allowed per source IP address (requests/second).
+	DefaultPerIPRateLimit = 20.0
+	// DefaultPerIPBurst is the default token-bucket burst per source IP.
+	DefaultPerIPBurst = 20
+	// DefaultGlobalRateLimit is the default sustained STUN Binding Request rate
+	// allowed across all source IPs combined (requests/second).
+	DefaultGlobalRateLimit = 1000.0
+	// DefaultGlobalBurst is the default global token-bucket burst.
+	DefaultGlobalBurst = 1000
+	// DefaultMaxTrackedIPs is the fixed bucket count of the keyed hashed
+	// per-source-IP token-bucket table (power of two).
+	DefaultMaxTrackedIPs = 4096
 )
 
 // Sentinel errors returned by STUN message parsers.
@@ -189,11 +203,140 @@ func ParseBindingResponse(pkt []byte, expectedTxID [12]byte) (netip.AddrPort, er
 
 // Server serves RFC 5389 STUN Binding Requests over UDP, responding with the
 // caller's observed XOR-MAPPED-ADDRESS and dropping malformed packets safely.
-// The zero value is ready to use.
+// The zero value is ready to use with default per-IP and global rate limits.
 type Server struct {
 	Requests       atomic.Uint64
 	Responses      atomic.Uint64
 	InvalidPackets atomic.Uint64
+	RateLimited    atomic.Uint64
+
+	// Optional token-bucket rate-limiting configuration. Zero values use
+	// package defaults (DefaultPerIPRateLimit, DefaultPerIPBurst,
+	// DefaultGlobalRateLimit, DefaultGlobalBurst, DefaultMaxTrackedIPs).
+	PerIPRateLimit   float64
+	PerIPBurst       int
+	GlobalRateLimit  float64
+	GlobalBurst      int
+	MaxTrackedIPs    int
+	DisableRateLimit bool
+	// Now optionally overrides time.Now for rate-limiting (primarily for tests).
+	Now func() time.Time
+}
+
+type tokenBucket struct {
+	tokens   float64
+	lastTime time.Time
+}
+
+func (b *tokenBucket) refill(now time.Time, rate, burst float64) {
+	if b.lastTime.IsZero() {
+		b.tokens = burst
+		b.lastTime = now
+		return
+	}
+	if elapsed := now.Sub(b.lastTime).Seconds(); elapsed > 0 {
+		b.tokens = min(burst, b.tokens+elapsed*rate)
+		b.lastTime = now
+	}
+}
+
+type stunRateLimiter struct {
+	perIPRate   float64
+	perIPBurst  float64
+	globalRate  float64
+	globalBurst float64
+	seed        uint64
+
+	global  tokenBucket
+	buckets [DefaultMaxTrackedIPs]tokenBucket
+}
+
+func newSTUNRateLimiter(s *Server) *stunRateLimiter {
+	if s.DisableRateLimit {
+		return nil
+	}
+	perIPRate := s.PerIPRateLimit
+	if perIPRate <= 0 {
+		perIPRate = DefaultPerIPRateLimit
+	}
+	perIPBurst := float64(s.PerIPBurst)
+	if perIPBurst <= 0 {
+		perIPBurst = DefaultPerIPBurst
+	}
+	globalRate := s.GlobalRateLimit
+	if globalRate <= 0 {
+		globalRate = DefaultGlobalRateLimit
+	}
+	globalBurst := float64(s.GlobalBurst)
+	if globalBurst <= 0 {
+		globalBurst = DefaultGlobalBurst
+	}
+	var seedBuf [8]byte
+	if _, err := rand.Read(seedBuf[:]); err != nil {
+		binary.LittleEndian.PutUint64(seedBuf[:], uint64(time.Now().UnixNano()))
+	}
+	return &stunRateLimiter{
+		perIPRate:   perIPRate,
+		perIPBurst:  perIPBurst,
+		globalRate:  globalRate,
+		globalBurst: globalBurst,
+		seed:        binary.LittleEndian.Uint64(seedBuf[:]),
+	}
+}
+
+func (l *stunRateLimiter) bucketIndex(ip netip.Addr) uint64 {
+	ip = ip.Unmap()
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64 ^ l.seed
+	h *= fnvPrime64
+	if ip.Is4() {
+		raw := ip.As4()
+		h ^= 4
+		h *= fnvPrime64
+		for _, b := range raw {
+			h ^= uint64(b)
+			h *= fnvPrime64
+		}
+	} else {
+		raw := ip.As16()
+		h ^= 16
+		h *= fnvPrime64
+		for _, b := range raw {
+			h ^= uint64(b)
+			h *= fnvPrime64
+		}
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h & (DefaultMaxTrackedIPs - 1)
+}
+
+func (l *stunRateLimiter) allow(now time.Time, ip netip.Addr) bool {
+	if l == nil {
+		return true
+	}
+	// Check the global token bucket FIRST so a global flood cannot drain per-IP
+	// buckets.
+	l.global.refill(now, l.globalRate, l.globalBurst)
+	if l.global.tokens < 1.0 {
+		return false
+	}
+
+	b := &l.buckets[l.bucketIndex(ip)]
+	b.refill(now, l.perIPRate, l.perIPBurst)
+	if b.tokens < 1.0 {
+		return false
+	}
+
+	b.tokens -= 1.0
+	l.global.tokens -= 1.0
+	return true
 }
 
 // NewServer constructs a ready-to-use STUN Server.
@@ -247,6 +390,11 @@ func (s *Server) Serve(ctx context.Context, conn *net.UDPConn) error {
 		<-watchDone
 	}()
 
+	limiter := newSTUNRateLimiter(s)
+	nowFn := s.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	buf := make([]byte, maxUDPPacketSize)
 	for {
 		n, remoteAddr, err := conn.ReadFromUDPAddrPort(buf)
@@ -267,6 +415,10 @@ func (s *Server) Serve(ctx context.Context, conn *net.UDPConn) error {
 		txID, parseErr := ParseBindingRequest(buf[:n])
 		if parseErr != nil {
 			s.InvalidPackets.Add(1)
+			continue
+		}
+		if !limiter.allow(nowFn(), remoteAddr.Addr().Unmap()) {
+			s.RateLimited.Add(1)
 			continue
 		}
 		s.Requests.Add(1)

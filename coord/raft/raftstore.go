@@ -10,12 +10,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"retrocomp.network/coord/store"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/crdt"
+	"retrocomp.network/pkg/keytable"
 )
 
-const defaultProposeTimeout = 5 * time.Second
+const (
+	defaultProposeTimeout = 5 * time.Second
+	// maxRaftProposalBytes caps marshaled raftCommand JSON payloads far below
+	// HTTPTransport's 4 MiB maxStepBodyBytes so an oversized command can never
+	// enter the Raft log and wedge peer replication with HTTP 413.
+	maxRaftProposalBytes = 256 << 10 // 256 KiB
+)
 
 // ApplyClock supplies wall-clock timestamps to a backing store while allowing
 // RaftStore to pin the clock to each committed command's deterministic
@@ -280,6 +289,15 @@ func (rs *RaftStore) propose(cmd raftCommand) (applyResult, error) {
 	if err != nil {
 		return applyResult{}, fmt.Errorf("raft: marshal store command %q: %w", cmd.Kind, err)
 	}
+	if len(payload) > maxRaftProposalBytes {
+		return applyResult{}, fmt.Errorf(
+			"%w: raft: store command %q encoded size %d exceeds maximum %d bytes",
+			store.ErrInvalidInput,
+			cmd.Kind,
+			len(payload),
+			maxRaftProposalBytes,
+		)
+	}
 
 	resCh := make(chan applyResult, 1)
 	rs.pendingMu.Lock()
@@ -387,7 +405,25 @@ func isDomainStoreError(err error) bool {
 		errors.Is(err, store.ErrCommitmentInUse) ||
 		errors.Is(err, store.ErrMLKEMKeyInUse) ||
 		errors.Is(err, store.ErrMLKEMKeyNotRegistered) ||
-		errors.Is(err, store.ErrUsernameInUse)
+		errors.Is(err, store.ErrUsernameInUse) ||
+		errors.Is(err, keytable.ErrInvalidNodeID) ||
+		errors.Is(err, keytable.ErrInvalidWGKey) ||
+		errors.Is(err, keytable.ErrInvalidMgmtIP) ||
+		errors.Is(err, keytable.ErrInvalidClientIP) ||
+		errors.Is(err, keytable.ErrDuplicateClientIP) ||
+		errors.Is(err, keytable.ErrInvalidUnderlay) ||
+		errors.Is(err, keytable.ErrInvalidUsername) ||
+		errors.Is(err, keytable.ErrInvalidMLKEMKey) ||
+		errors.Is(err, keytable.ErrInvalidMLKEMCommitment) ||
+		errors.Is(err, keytable.ErrMLKEMCommitmentMissing) ||
+		errors.Is(err, keytable.ErrMLKEMCommitmentMismatch) ||
+		errors.Is(err, keytable.ErrDuplicateWGKey) ||
+		errors.Is(err, keytable.ErrDuplicateNodeID) ||
+		errors.Is(err, keytable.ErrDuplicateMLKEMKey) ||
+		errors.Is(err, keytable.ErrDuplicateMLKEMCommitment) ||
+		errors.Is(err, keytable.ErrDuplicateUsername) ||
+		errors.Is(err, keytable.ErrOverlappingIP) ||
+		errors.Is(err, keytable.ErrInvalidLease)
 }
 
 func (rs *RaftStore) execCommand(cmd raftCommand) applyResult {
@@ -678,6 +714,25 @@ func (rs *RaftStore) Latest() *rcnpb.SignedKeyTable {
 	return rs.backing.Latest()
 }
 
+type latestEpochReader interface {
+	LatestEpoch() uint64
+}
+
+// LatestEpoch returns the local backing store's current KeyTable epoch in O(1)
+// without cloning or unmarshaling when supported.
+func (rs *RaftStore) LatestEpoch() uint64 {
+	if er, ok := rs.backing.(latestEpochReader); ok {
+		return er.LatestEpoch()
+	}
+	if skt := rs.backing.Latest(); skt != nil {
+		kt := &rcnpb.KeyTable{}
+		if err := proto.Unmarshal(skt.CanonicalPayload, kt); err == nil {
+			return kt.Epoch
+		}
+	}
+	return 0
+}
+
 // DeltaSince delegates to the local backing store.
 func (rs *RaftStore) DeltaSince(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool) {
 	return rs.backing.DeltaSince(baseEpoch)
@@ -716,6 +771,34 @@ func (rs *RaftStore) UpdateLocatorCRDT(loc crdt.Locator) bool {
 // Locators delegates to the local backing store.
 func (rs *RaftStore) Locators() *crdt.LocatorLWWMap {
 	return rs.backing.Locators()
+}
+
+type trySubscriber interface {
+	TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error)
+}
+
+type internalSubscriber interface {
+	SubscribeInternal() (<-chan *rcnpb.SignedKeyTable, func())
+}
+
+// TrySubscribe delegates to the local backing store so Raft mode enforces
+// DefaultMaxSubscribers on external watch streams.
+func (rs *RaftStore) TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error) {
+	if ts, ok := rs.backing.(trySubscriber); ok {
+		return ts.TrySubscribe()
+	}
+	ch, unsub := rs.backing.Subscribe()
+	return ch, unsub, nil
+}
+
+// SubscribeInternal delegates to the local backing store's cap-exempt internal
+// subscription so internal consumers (such as dnsync) are never starved by
+// external watch stream floods.
+func (rs *RaftStore) SubscribeInternal() (<-chan *rcnpb.SignedKeyTable, func()) {
+	if is, ok := rs.backing.(internalSubscriber); ok {
+		return is.SubscribeInternal()
+	}
+	return rs.backing.Subscribe()
 }
 
 // Subscribe delegates to the local backing store.

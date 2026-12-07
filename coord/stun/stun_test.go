@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -439,6 +440,241 @@ func TestLoopbackServerAndDiscoverUnderlay(t *testing.T) {
 	if got := srv.InvalidPackets.Load(); got < 2 {
 		t.Errorf("Server.InvalidPackets = %d, want >= 2", got)
 	}
+}
+
+func TestServerRateLimiting(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, srv *stun.Server, sendCount, wantResponses int) {
+		t.Helper()
+		srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("net.ListenUDP() error: %v", err)
+		}
+		t.Cleanup(func() { _ = srvConn.Close() })
+
+		srvCtx, cancelSrv := context.WithCancel(t.Context())
+		defer cancelSrv()
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(srvCtx, srvConn) }()
+
+		clientConn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}, srvConn.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			t.Fatalf("net.DialUDP() error: %v", err)
+		}
+		t.Cleanup(func() { _ = clientConn.Close() })
+
+		for i := range sendCount {
+			var txID [12]byte
+			txID[0] = byte(i + 1)
+			if _, err := clientConn.Write(stun.BuildBindingRequest(txID)); err != nil {
+				t.Fatalf("Write(%d) error: %v", i, err)
+			}
+		}
+
+		// Read responses until the burst is drained and the next read times out.
+		var gotResponses int
+		buf := make([]byte, 512)
+		for {
+			if err := clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline() error: %v", err)
+			}
+			_, err := clientConn.Read(buf)
+			if err != nil {
+				break
+			}
+			gotResponses++
+		}
+
+		cancelSrv()
+		<-done
+
+		if gotResponses != wantResponses {
+			t.Errorf("received %d responses, want %d", gotResponses, wantResponses)
+		}
+		if got := srv.RateLimited.Load(); got < uint64(sendCount-wantResponses) {
+			t.Errorf("Server.RateLimited = %d, want >= %d", got, sendCount-wantResponses)
+		}
+	}
+
+	t.Run("per_ip_bucket", func(t *testing.T) {
+		t.Parallel()
+		srv := stun.NewServer()
+		srv.PerIPRateLimit = 0.1
+		srv.PerIPBurst = 3
+		srv.GlobalRateLimit = 1000
+		srv.GlobalBurst = 1000
+		srv.MaxTrackedIPs = 2
+		runCase(t, srv, 7, 3)
+	})
+
+	t.Run("global_bucket", func(t *testing.T) {
+		t.Parallel()
+		srv := stun.NewServer()
+		srv.PerIPRateLimit = 1000
+		srv.PerIPBurst = 1000
+		srv.GlobalRateLimit = 0.1
+		srv.GlobalBurst = 2
+		runCase(t, srv, 6, 2)
+	})
+
+	t.Run("spoofed_ips_do_not_lock_out_legitimate_clients_and_global_checked_first", func(t *testing.T) {
+		t.Parallel()
+
+		type fakeClock struct {
+			mu  sync.Mutex
+			now time.Time
+		}
+		clk := &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
+		nowFn := func() time.Time {
+			clk.mu.Lock()
+			defer clk.mu.Unlock()
+			return clk.now
+		}
+		advance := func(d time.Duration) {
+			clk.mu.Lock()
+			clk.now = clk.now.Add(d)
+			clk.mu.Unlock()
+		}
+
+		sendOne := func(t *testing.T, conn *net.UDPConn, tag byte) bool {
+			t.Helper()
+			var txID [12]byte
+			txID[0] = tag
+			if _, err := conn.Write(stun.BuildBindingRequest(txID)); err != nil {
+				t.Fatalf("Write(%d) error: %v", tag, err)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline() error: %v", err)
+			}
+			buf := make([]byte, 512)
+			_, err := conn.Read(buf)
+			return err == nil
+		}
+
+		// Sub-case A: 5,000 distinct spoofed source IPs at low rate (~67 pps, <7% of
+		// global 1,000 pps limit) must NEVER lock out legitimate new clients, while
+		// a single noisy IP is still capped at PerIPBurst/PerIPRateLimit.
+		srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("net.ListenUDP() error: %v", err)
+		}
+		t.Cleanup(func() { _ = srvConn.Close() })
+
+		srv := stun.NewServer()
+		srv.PerIPRateLimit = stun.DefaultPerIPRateLimit
+		srv.PerIPBurst = stun.DefaultPerIPBurst
+		srv.GlobalRateLimit = stun.DefaultGlobalRateLimit
+		srv.GlobalBurst = stun.DefaultGlobalBurst
+		srv.Now = nowFn
+
+		srvCtx, cancelSrv := context.WithCancel(t.Context())
+		defer cancelSrv()
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(srvCtx, srvConn) }()
+		t.Cleanup(func() {
+			cancelSrv()
+			<-done
+		})
+
+		srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+		for i := range 5000 {
+			advance(15 * time.Millisecond) // ~66.7 pps (<7% of 1000 pps global limit)
+			srcIP := net.IPv4(127, 0, byte(1+i/250), byte(1+i%250))
+			c, dialErr := net.DialUDP("udp4", &net.UDPAddr{IP: srcIP, Port: 0}, srvAddr)
+			if dialErr != nil {
+				t.Fatalf("net.DialUDP(%s) error: %v", srcIP, dialErr)
+			}
+			ok := sendOne(t, c, byte(i))
+			_ = c.Close()
+			if !ok {
+				t.Fatalf("spoofed packet %d (%s) unexpectedly dropped at low rate", i, srcIP)
+			}
+		}
+
+		// Legitimate new IPs arriving immediately after 5,000 distinct spoofed IPs
+		// must all succeed without being locked out.
+		for j := range 20 {
+			legitIP := net.IPv4(127, 1, 0, byte(1+j))
+			c, dialErr := net.DialUDP("udp4", &net.UDPAddr{IP: legitIP, Port: 0}, srvAddr)
+			if dialErr != nil {
+				t.Fatalf("net.DialUDP(%s) error: %v", legitIP, dialErr)
+			}
+			ok := sendOne(t, c, byte(j))
+			_ = c.Close()
+			if !ok {
+				t.Fatalf("legitimate new IP %s was locked out after 5,000 spoofed IPs", legitIP)
+			}
+		}
+
+		// A single noisy IP is still strictly capped at PerIPBurst at the same timestamp.
+		noisy, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 2, 0, 1), Port: 0}, srvAddr)
+		if err != nil {
+			t.Fatalf("net.DialUDP(noisy) error: %v", err)
+		}
+		t.Cleanup(func() { _ = noisy.Close() })
+		var noisyOK int
+		for k := range stun.DefaultPerIPBurst + 5 {
+			if sendOne(t, noisy, byte(k)) {
+				noisyOK++
+			}
+		}
+		if noisyOK == 0 || noisyOK > stun.DefaultPerIPBurst {
+			t.Fatalf("single noisy IP allowed %d requests at constant clock, want in [1, %d]", noisyOK, stun.DefaultPerIPBurst)
+		}
+
+		// Sub-case B: Exhausted global bucket rejects BEFORE consuming per-IP tokens.
+		srvConn2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("net.ListenUDP(2) error: %v", err)
+		}
+		t.Cleanup(func() { _ = srvConn2.Close() })
+
+		srv2 := stun.NewServer()
+		srv2.PerIPRateLimit = 0.01
+		srv2.PerIPBurst = 2
+		srv2.GlobalRateLimit = 1
+		srv2.GlobalBurst = 1
+		srv2.Now = nowFn
+
+		srvCtx2, cancelSrv2 := context.WithCancel(t.Context())
+		defer cancelSrv2()
+		done2 := make(chan error, 1)
+		go func() { done2 <- srv2.Serve(srvCtx2, srvConn2) }()
+		t.Cleanup(func() {
+			cancelSrv2()
+			<-done2
+		})
+
+		srvAddr2 := srvConn2.LocalAddr().(*net.UDPAddr)
+		dialFrom2 := func(ip net.IP) *net.UDPConn {
+			c, dialErr := net.DialUDP("udp4", &net.UDPAddr{IP: ip, Port: 0}, srvAddr2)
+			if dialErr != nil {
+				t.Fatalf("net.DialUDP(2, %s) error: %v", ip, dialErr)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			return c
+		}
+		g1 := dialFrom2(net.IPv4(127, 3, 0, 1))
+		g2 := dialFrom2(net.IPv4(127, 3, 0, 2))
+
+		// g1 consumes the 1 global token.
+		if !sendOne(t, g1, 10) {
+			t.Fatal("g1 initial request should succeed")
+		}
+		// g2 sends 2 requests while global is exhausted; both are rejected BEFORE
+		// touching g2's per-IP bucket (even if g1 and g2 share a hash bucket,
+		// PerIPBurst=2 still leaves >= 1 token for g2).
+		if sendOne(t, g2, 11) || sendOne(t, g2, 12) {
+			t.Fatal("g2 should be rejected while global bucket is exhausted")
+		}
+		// Advance 1s so global refills to 1 (while g2's per-IP rate 0.01/s would NOT
+		// have refilled if those 2 rejected requests had drained g2's bucket).
+		advance(time.Second)
+		if !sendOne(t, g2, 13) {
+			t.Fatal("g2 should succeed once global refills because global rejection did not drain its per-IP bucket")
+		}
+	})
 }
 
 func TestGenerativeSTUNRoundTrip(t *testing.T) {

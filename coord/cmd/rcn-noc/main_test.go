@@ -169,6 +169,13 @@ func TestNOCErrors(t *testing.T) {
 		{name: "gen_key_bad_flag", args: []string{"gen-key", "--unknown-flag"}},
 		{name: "enroll_bad_key", args: []string{"enroll", "--wg-pubkey-b64", "not-base64!!!"}},
 		{name: "enroll_short_key", args: []string{"enroll", "--wg-pubkey-b64", base64.StdEncoding.EncodeToString([]byte{1, 2, 3})}},
+		{name: "enroll_all_zero_wg_key", args: []string{"enroll", "--wg-pubkey-b64", base64.StdEncoding.EncodeToString(make([]byte, keytable.WGKeySize))}},
+		{name: "enroll_low_order_x25519_wg_key", args: []string{"enroll", "--wg-pubkey-b64", base64.StdEncoding.EncodeToString([]byte{
+			0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		})}},
 		{name: "enroll_bad_ip", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "not-an-ip"}},
 		{name: "enroll_bad_underlay", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "--underlay", "no-port"}},
 		{name: "enroll_bad_underlay_port", args: []string{"enroll", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "--underlay", "198.51.100.1:0"}},
@@ -415,6 +422,141 @@ func TestNOCUsernameEnrollmentAndSubcommand(t *testing.T) {
 	}
 	if len(kt.Peers) != 2 || kt.Peers[0].Username != "" || kt.Peers[1].Username != "bob" {
 		t.Fatalf("verified peers = %+v, want node 1 empty and node 2 bob", kt.Peers)
+	}
+}
+
+func TestNOCEnrollPrevalidatesDuplicateUsernameAndCommitment(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "coord-v1.key.json")
+	pubPath := filepath.Join(dir, "coord-v1.pub.json")
+	dbPath := filepath.Join(dir, "coord.sqlite")
+
+	execCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	execCLI(t, "gen-key", "--key-file", keyPath, "--pub-out", pubPath, "--key-id", "noc-atomic-v1")
+
+	dk1, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(1) error: %v", err)
+	}
+	dk2, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(2) error: %v", err)
+	}
+	commit1 := sha256.Sum256(dk1.EncapsulationKey().Bytes())
+	commit2 := sha256.Sum256(dk2.EncapsulationKey().Bytes())
+	commit1B64 := base64.StdEncoding.EncodeToString(commit1[:])
+	commit2B64 := base64.StdEncoding.EncodeToString(commit2[:])
+
+	// Enroll node 1 with both ML-KEM commitment and username.
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "1",
+		"--wg-pubkey-b64", testWGKeyB64(50),
+		"--mgmt-ip", "10.253.5.1",
+		"--mlkem-sha256-b64", commit1B64,
+		"--username", "alice",
+	)
+
+	inspectState := func(t *testing.T) ([]*rcnpb.PeerRecord, uint64) {
+		t.Helper()
+		signer, err := keytable.LoadSignerV1(keyPath)
+		if err != nil {
+			t.Fatalf("LoadSignerV1() error: %v", err)
+		}
+		st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore() error: %v", err)
+		}
+		defer func() {
+			if closeErr := st.Close(); closeErr != nil {
+				t.Errorf("store.Close() error: %v", closeErr)
+			}
+		}()
+		peers, err := st.ListPeers()
+		if err != nil {
+			t.Fatalf("ListPeers() error: %v", err)
+		}
+		epoch, err := extractSignedEpoch(st.Latest())
+		if err != nil {
+			t.Fatalf("extractSignedEpoch() error: %v", err)
+		}
+		return peers, epoch
+	}
+
+	peersBefore, epochBefore := inspectState(t)
+	if len(peersBefore) != 1 || peersBefore[0].NodeId != 1 || epochBefore != 1 {
+		t.Fatalf("initial state = (peers=%+v, epoch=%d), want only node 1 at single epoch 1", peersBefore, epochBefore)
+	}
+
+	// Attempt to enroll node 2 with duplicate username (and fresh commitment):
+	// must fail cleanly WITHOUT committing node 2 or advancing epoch.
+	err = run([]string{
+		"enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "2",
+		"--wg-pubkey-b64", testWGKeyB64(51),
+		"--mgmt-ip", "10.253.5.2",
+		"--mlkem-sha256-b64", commit2B64,
+		"--username", "alice",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if !errors.Is(err, store.ErrUsernameInUse) {
+		t.Fatalf("enroll(duplicate username) error = %v, want %v", err, store.ErrUsernameInUse)
+	}
+	peersAfterDupUser, epochAfterDupUser := inspectState(t)
+	if len(peersAfterDupUser) != 1 || peersAfterDupUser[0].NodeId != 1 || epochAfterDupUser != epochBefore {
+		t.Fatalf("state after duplicate username = (peers=%d epoch=%d), want unchanged (1, %d)",
+			len(peersAfterDupUser), epochAfterDupUser, epochBefore)
+	}
+
+	// Attempt to enroll node 3 with duplicate ML-KEM commitment (and fresh username):
+	// must fail cleanly WITHOUT committing node 3 or advancing epoch.
+	err = run([]string{
+		"enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "3",
+		"--wg-pubkey-b64", testWGKeyB64(52),
+		"--mgmt-ip", "10.253.5.3",
+		"--mlkem-sha256-b64", commit1B64,
+		"--username", "bob",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if !errors.Is(err, store.ErrCommitmentInUse) {
+		t.Fatalf("enroll(duplicate commitment) error = %v, want %v", err, store.ErrCommitmentInUse)
+	}
+	peersAfterDupCommit, epochAfterDupCommit := inspectState(t)
+	if len(peersAfterDupCommit) != 1 || peersAfterDupCommit[0].NodeId != 1 || epochAfterDupCommit != epochBefore {
+		t.Fatalf("state after duplicate commitment = (peers=%d epoch=%d), want unchanged (1, %d)",
+			len(peersAfterDupCommit), epochAfterDupCommit, epochBefore)
+	}
+
+	// Retrying node 2 with unique username and unique commitment succeeds cleanly in a single epoch.
+	execCLI(t, "enroll",
+		"--db", dbPath,
+		"--key-file", keyPath,
+		"--node-id", "2",
+		"--wg-pubkey-b64", testWGKeyB64(51),
+		"--mgmt-ip", "10.253.5.2",
+		"--mlkem-sha256-b64", commit2B64,
+		"--username", "bob",
+	)
+	peersFinal, epochFinal := inspectState(t)
+	if epochFinal != 2 {
+		t.Fatalf("final epoch = %d, want 2 (single atomic epoch per full enroll)", epochFinal)
+	}
+	if len(peersFinal) != 2 || peersFinal[1].NodeId != 2 || peersFinal[1].Username != "bob" || !bytes.Equal(peersFinal[1].MlkemPubkeySha256, commit2[:]) {
+		t.Fatalf("final peers = %+v, want node 1 and node 2 (bob, commit2)", peersFinal)
 	}
 }
 
@@ -754,6 +896,71 @@ func TestNOCVerifyOTATamperAndWrongKeyFailures(t *testing.T) {
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("verify-ota(%s) error = %v, want errors.Is(_, %v)", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestNOCRejectsPositionalArguments(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "gen_key_extra",
+			args: []string{"gen-key", "--key-file", "/tmp/k.json", "extra"},
+		},
+		{
+			name: "enroll_trailing_extra",
+			args: []string{"enroll", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "--wg-pubkey-b64", testWGKeyB64(1), "--mgmt-ip", "10.253.0.1", "extra"},
+		},
+		{
+			name: "enroll_stray_token_hiding_flags",
+			args: []string{"enroll", "--db", "/tmp/c.db", "-", "--username", "alice"},
+		},
+		{
+			name: "set_mlkem_commit_extra",
+			args: []string{"set-mlkem-commit", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "--mlkem-sha256-b64", testWGKeyB64(1), "extra"},
+		},
+		{
+			name: "set_username_extra",
+			args: []string{"set-username", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "--username", "alice", "extra"},
+		},
+		{
+			name: "revoke_extra",
+			args: []string{"revoke", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "extra"},
+		},
+		{
+			name: "allocate_extra",
+			args: []string{"allocate", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "extra"},
+		},
+		{
+			name: "release_extra",
+			args: []string{"release", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--node-id", "1", "--ip", "10.128.0.1", "extra"},
+		},
+		{
+			name: "bump_epoch_extra",
+			args: []string{"bump-epoch", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "--to", "10", "extra"},
+		},
+		{
+			name: "list_peers_extra",
+			args: []string{"list-peers", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "extra"},
+		},
+		{
+			name: "list_revoked_extra",
+			args: []string{"list-revoked", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "extra"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			err := run(tc.args, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+				t.Fatalf("run(%v) err = %v, want unexpected positional arguments error", tc.args, err)
 			}
 		})
 	}

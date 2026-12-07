@@ -1224,6 +1224,7 @@ func buildSamplePeers(count int) (fullPeers, compactPeers []*rcnpb.PeerRecord, e
 		binary.BigEndian.PutUint64(seedBuf[:], uint64(i))
 		wgHash := sha256.Sum256(append([]byte("rcn-loadmodel-wg-"), seedBuf[:]...))
 		copy(wgPub, wgHash[:])
+		wgPub[keytable.WGKeySize-1] &= 0x7f
 
 		mgmtIP := keytable.IPv4(10, 253, byte(i>>8), byte(i))
 		clientBase := (i - 1) * 2

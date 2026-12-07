@@ -173,6 +173,16 @@ static size_t run_one(const uint8_t *buf, size_t len) {
     return flush_go_counters_to_afl();
 }
 
+#if defined(TARGET_KEYFILE)
+static void register_keyfile_cleanup(void) {
+    static int registered = 0;
+    if (!registered) {
+        atexit(RCNFuzzCleanupKeyFile);
+        registered = 1;
+    }
+}
+#endif
+
 static int replay_file(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (fp == NULL) {
@@ -212,6 +222,7 @@ static int replay_file(const char *path) {
     RCNFuzzInit();
 #if defined(TARGET_KEYFILE)
     RCNFuzzInitKeyFile();
+    register_keyfile_cleanup();
 #endif
     reset_go_counters();
     size_t hits = run_one(data, (size_t)sz);
@@ -239,6 +250,7 @@ int main(int argc, char **argv) {
     RCNFuzzInit();
 #if defined(TARGET_KEYFILE)
     RCNFuzzInitKeyFile();
+    register_keyfile_cleanup();
 #endif
     reset_go_counters();
 

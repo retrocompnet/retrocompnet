@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i*7+1)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -100,14 +102,166 @@ func generateTestTLS13Material(t *testing.T, dir, dnsName string) (caPath string
 	return caPath, serverCert
 }
 
+func TestParseFlags(t *testing.T) {
+	t.Parallel()
+
+	validTests := []struct {
+		name string
+		args []string
+		want config
+	}{
+		{
+			name: "defaults",
+			args: nil,
+			want: config{
+				listenAddr:     ":51820",
+				stunListenAddr: ":3478",
+				peerTTL:        relay.DefaultPeerTTL,
+				maxPeers:       relay.DefaultMaxPeers,
+			},
+		},
+		{
+			name: "coord_tls_flags",
+			args: []string{
+				"--listen", "127.0.0.1:51821",
+				"--stun-listen", "",
+				"--coord-addr", "coord.example:9443",
+				"--coord-pub-file", "/etc/rcn/coord-pub.json",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+				"--coord-tls-server-name", "coord.example",
+				"--peer-ttl", "2m",
+				"--max-peers", "256",
+			},
+			want: config{
+				listenAddr:         "127.0.0.1:51821",
+				stunListenAddr:     "",
+				coordAddr:          "coord.example:9443",
+				coordPubFile:       "/etc/rcn/coord-pub.json",
+				coordTLSCA:         "/etc/rcn-tls/ca.crt",
+				coordTLSServerName: "coord.example",
+				peerTTL:            2 * time.Minute,
+				maxPeers:           256,
+			},
+		},
+		{
+			name: "bool_flags",
+			args: []string{
+				"--allow-unauthenticated-peers",
+				"--coord-insecure=true",
+			},
+			want: config{
+				listenAddr:                ":51820",
+				stunListenAddr:            ":3478",
+				allowUnauthenticatedPeers: true,
+				coordInsecure:             true,
+				peerTTL:                   relay.DefaultPeerTTL,
+				maxPeers:                  relay.DefaultMaxPeers,
+			},
+		},
+	}
+
+	for _, tc := range validTests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseFlags(tc.args)
+			if err != nil {
+				t.Fatalf("parseFlags(%q) error = %v, want nil", tc.args, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseFlags(%q) = %+v, want %+v", tc.args, got, tc.want)
+			}
+		})
+	}
+
+	invalidTests := []struct {
+		name           string
+		args           []string
+		wantErrContain []string
+	}{
+		{
+			name: "positional_before_coord_tls_ca",
+			args: []string{
+				"--coord-addr", "coord.example:9443",
+				"--coord-pub-file", "/etc/rcn/coord-pub.json",
+				"unexpected-token",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+			},
+			wantErrContain: []string{"unexpected-token", "--coord-tls-ca"},
+		},
+		{
+			name: "value_flag_swallows_next_flag",
+			args: []string{
+				"--coord-addr",
+				"--coord-pub-file", "/etc/rcn/coord-pub.json",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+			},
+			wantErrContain: []string{"/etc/rcn/coord-pub.json", "--coord-tls-ca"},
+		},
+		{
+			name: "bool_flag_space_value_before_coord_tls_ca",
+			args: []string{
+				"--coord-insecure", "false",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+			},
+			wantErrContain: []string{"false", "--coord-tls-ca"},
+		},
+		{
+			name: "double_dash_before_coord_tls_ca",
+			args: []string{
+				"--coord-addr", "coord.example:9443",
+				"--",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+			},
+			wantErrContain: []string{"--coord-tls-ca"},
+		},
+		{
+			name: "empty_positional_token_before_coord_tls_ca",
+			args: []string{
+				"",
+				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
+			},
+			wantErrContain: []string{`""`, "--coord-tls-ca"},
+		},
+		{
+			name:           "trailing_positional_argument",
+			args:           []string{"--allow-unauthenticated-peers", "extra-arg"},
+			wantErrContain: []string{"extra-arg"},
+		},
+		{
+			name: "unknown_flag",
+			args: []string{"--no-such-flag"},
+		},
+		{
+			name: "invalid_duration",
+			args: []string{"--peer-ttl=notaduration"},
+		},
+	}
+
+	for _, tc := range invalidTests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseFlags(tc.args)
+			if err == nil {
+				t.Fatalf("parseFlags(%q) = %+v, nil; want error", tc.args, got)
+			}
+			for _, sub := range tc.wantErrContain {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("parseFlags(%q) error = %q, want substring %q", tc.args, err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateConfig(t *testing.T) {
 	t.Parallel()
 
 	base := config{
-		listenAddr:     "127.0.0.1:0",
-		stunListenAddr: "127.0.0.1:0",
-		peerTTL:        relay.DefaultPeerTTL,
-		maxPeers:       relay.DefaultMaxPeers,
+		listenAddr:                "127.0.0.1:0",
+		stunListenAddr:            "127.0.0.1:0",
+		allowUnauthenticatedPeers: true,
+		peerTTL:                   relay.DefaultPeerTTL,
+		maxPeers:                  relay.DefaultMaxPeers,
 	}
 
 	tests := []struct {
@@ -116,7 +270,7 @@ func TestValidateConfig(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:   "valid_defaults",
+			name:   "valid_allow_unauthenticated_peers",
 			mutate: func(*config) {},
 		},
 		{
@@ -128,6 +282,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "valid_with_coord_allowlist",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "127.0.0.1:9443"
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 			},
@@ -135,6 +290,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "valid_with_coord_tls_ca_and_sni",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "coord-public.rcn.svc.cluster.local:9443"
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 				c.coordTLSCA = "/etc/rcn-tls/ca.crt"
@@ -144,10 +300,27 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "valid_with_coord_insecure",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "127.0.0.1:9443"
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 				c.coordInsecure = true
 			},
+		},
+		{
+			name: "missing_coord_without_allow_unauthenticated_peers",
+			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
+			},
+			wantErr: true,
+		},
+		{
+			name: "allow_unauthenticated_peers_with_coord",
+			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = true
+				c.coordAddr = "127.0.0.1:9443"
+				c.coordPubFile = "/etc/rcn/coord-pub.json"
+			},
+			wantErr: true,
 		},
 		{
 			name: "empty_listen_addr",
@@ -173,6 +346,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "coord_addr_without_pub_file",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "127.0.0.1:9443"
 			},
 			wantErr: true,
@@ -180,6 +354,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "coord_pub_file_without_addr",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 			},
 			wantErr: true,
@@ -187,6 +362,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "coord_insecure_with_tls_ca",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "127.0.0.1:9443"
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 				c.coordInsecure = true
@@ -197,6 +373,7 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "coord_insecure_with_tls_server_name",
 			mutate: func(c *config) {
+				c.allowUnauthenticatedPeers = false
 				c.coordAddr = "127.0.0.1:9443"
 				c.coordPubFile = "/etc/rcn/coord-pub.json"
 				c.coordInsecure = true
@@ -489,13 +666,14 @@ func TestRunGracefulShutdown(t *testing.T) {
 		stunAddrCh := make(chan string, 1)
 		serverCh := make(chan *relay.Server, 1)
 		cfg := config{
-			listenAddr:     "127.0.0.1:0",
-			stunListenAddr: "127.0.0.1:0",
-			peerTTL:        relay.DefaultPeerTTL,
-			maxPeers:       relay.DefaultMaxPeers,
-			relayAddrReady: relayAddrCh,
-			stunReady:      stunAddrCh,
-			serverReady:    serverCh,
+			listenAddr:                "127.0.0.1:0",
+			stunListenAddr:            "127.0.0.1:0",
+			allowUnauthenticatedPeers: true,
+			peerTTL:                   relay.DefaultPeerTTL,
+			maxPeers:                  relay.DefaultMaxPeers,
+			relayAddrReady:            relayAddrCh,
+			stunReady:                 stunAddrCh,
+			serverReady:               serverCh,
 		}
 
 		errCh := make(chan error, 1)

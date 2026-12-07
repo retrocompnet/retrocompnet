@@ -41,6 +41,7 @@ func testWGKey(seed uint64) [keytable.WGKeySize]byte {
 	}
 	k[0] = byte(seed)
 	k[1] = byte(seed >> 8)
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -335,5 +336,248 @@ func TestGenerativeDynamicDNSDelegationSync(t *testing.T) {
 				t.Fatalf("seed=%d step=%d FindDelegation(%q) = %+v, want %+v", seed, step, qname, gotDel, wantDel)
 			}
 		}
+	}
+}
+
+type stubPeerStore struct {
+	store.Store
+	mu     sync.Mutex
+	peers  []*rcnpb.PeerRecord
+	err    error
+	subCh  chan *rcnpb.SignedKeyTable
+	closed bool
+}
+
+func (s *stubPeerStore) ListPeers() ([]*rcnpb.PeerRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.peers, nil
+}
+
+func (s *stubPeerStore) Subscribe() (<-chan *rcnpb.SignedKeyTable, func()) {
+	return s.subCh, func() {}
+}
+
+func TestSyncOnceFiltersInvalidUsernameAndNonMgmtIP(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubPeerStore{
+		peers: []*rcnpb.PeerRecord{
+			{NodeId: 1, Username: "alice", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+			{NodeId: 2, Username: "Bad_Upper", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)}},
+			{NodeId: 3, Username: "evil.sub", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 3)}},
+			{NodeId: 4, Username: "bob", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 128, 0, 4)}},
+			{NodeId: 5, Username: "charlie", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(192, 168, 1, 5)}},
+		},
+		subCh: make(chan *rcnpb.SignedKeyTable, 4),
+	}
+	zone := rcndns.NewCentralRCNZone()
+	s, err := dnsync.New(dnsync.Config{Store: stub, Zone: zone})
+	if err != nil {
+		t.Fatalf("dnsync.New() error: %v", err)
+	}
+
+	count, err := s.SyncOnce()
+	if err != nil {
+		t.Fatalf("SyncOnce() error: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("SyncOnce() count = %d, want 1 (only valid alice)", count)
+	}
+	if _, ok := zone.FindDelegation("host.alice.user.i.retrocomp.network."); !ok {
+		t.Fatal("expected valid delegation for alice")
+	}
+	for _, bad := range []string{
+		"host.bob.user.i.retrocomp.network.",
+		"host.charlie.user.i.retrocomp.network.",
+		"host.evil.sub.user.i.retrocomp.network.",
+	} {
+		if _, ok := zone.FindDelegation(bad); ok {
+			t.Errorf("unexpected delegation installed for %q", bad)
+		}
+	}
+}
+
+func TestRunContinuesOnTransientSyncErrors(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubPeerStore{
+		err:   errors.New("transient sqlite busy"),
+		subCh: make(chan *rcnpb.SignedKeyTable, 4),
+	}
+	zone := rcndns.NewCentralRCNZone()
+	s, err := dnsync.New(dnsync.Config{Store: stub, Zone: zone})
+	if err != nil {
+		t.Fatalf("dnsync.New() error: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- s.Run(runCtx) }()
+
+	// Trigger a second transient error on update and verify Run stays alive.
+	stub.subCh <- &rcnpb.SignedKeyTable{}
+	deadline := time.Now().Add(2 * time.Second)
+	for s.SyncErrors.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := s.SyncErrors.Load(); got < 2 {
+		t.Fatalf("SyncErrors = %d, want >= 2", got)
+	}
+	select {
+	case runErr := <-runErrCh:
+		t.Fatalf("Run() exited prematurely on transient error: %v", runErr)
+	default:
+	}
+
+	// Recover store and publish an update; Run must sync cleanly without restarting.
+	stub.mu.Lock()
+	stub.err = nil
+	stub.peers = []*rcnpb.PeerRecord{
+		{NodeId: 1, Username: "alice", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+	}
+	stub.mu.Unlock()
+	stub.subCh <- &rcnpb.SignedKeyTable{}
+
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer waitCancel()
+	if err := s.WaitForZone(waitCtx, "alice.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(alice) after recovery error: %v", err)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() exit error = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunAutoRetriesTransientErrorsWithoutNewUpdates(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubPeerStore{
+		err:   errors.New("transient sqlite busy"),
+		subCh: make(chan *rcnpb.SignedKeyTable, 4),
+	}
+	zone := rcndns.NewCentralRCNZone()
+	s, err := dnsync.New(dnsync.Config{
+		Store:         stub,
+		Zone:          zone,
+		RetryInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("dnsync.New() error: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- s.Run(runCtx) }()
+
+	// Wait for initial failure + at least one automatic timer retry (no store update sent).
+	deadline := time.Now().Add(2 * time.Second)
+	for s.SyncErrors.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := s.SyncErrors.Load(); got < 2 {
+		t.Fatalf("SyncErrors = %d, want >= 2 from automatic retry timer", got)
+	}
+
+	// Clear the transient error WITHOUT publishing any new store update.
+	// The retry timer must automatically re-run SyncOnce and install alice.
+	stub.mu.Lock()
+	stub.err = nil
+	stub.peers = []*rcnpb.PeerRecord{
+		{NodeId: 1, Username: "alice", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+	}
+	stub.mu.Unlock()
+
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer waitCancel()
+	if err := s.WaitForZone(waitCtx, "alice.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(alice) via automatic retry error: %v", err)
+	}
+
+	// Verify a subsequent transient error on an update also auto-retries without another update.
+	stub.mu.Lock()
+	stub.err = errors.New("transient busy on update")
+	stub.mu.Unlock()
+	errorsBefore := s.SyncErrors.Load()
+	stub.subCh <- &rcnpb.SignedKeyTable{}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for s.SyncErrors.Load() < errorsBefore+2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := s.SyncErrors.Load(); got < errorsBefore+2 {
+		t.Fatalf("SyncErrors after update error = %d, want >= %d", got, errorsBefore+2)
+	}
+
+	stub.mu.Lock()
+	stub.err = nil
+	stub.peers = []*rcnpb.PeerRecord{
+		{NodeId: 1, Username: "bob", MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+	}
+	stub.mu.Unlock()
+
+	waitCtx2, waitCancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+	defer waitCancel2()
+	if err := s.WaitForZone(waitCtx2, "bob.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(bob) via automatic retry error: %v", err)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() exit error = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunUsesInternalSubscriptionWhenPublicCapSaturated(t *testing.T) {
+	t.Parallel()
+
+	st := newTestMemoryStore(t)
+	st.SetMaxSubscribers(1)
+
+	// Saturate the public subscriber cap.
+	_, unsubPublic, err := st.TrySubscribe()
+	if err != nil {
+		t.Fatalf("TrySubscribe(1) error: %v", err)
+	}
+	defer unsubPublic()
+	if _, _, err := st.TrySubscribe(); !errors.Is(err, store.ErrTooManySubscribers) {
+		t.Fatalf("TrySubscribe(2) error = %v, want %v", err, store.ErrTooManySubscribers)
+	}
+
+	zone := rcndns.NewCentralRCNZone()
+	s, err := dnsync.New(dnsync.Config{Store: st, Zone: zone})
+	if err != nil {
+		t.Fatalf("dnsync.New() error: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- s.Run(runCtx) }()
+
+	// Enroll a named peer while public watch cap is saturated; dnsync must still receive it.
+	if _, err := st.EnrollNode(1, testWGKey(99), keytable.IPv4(10, 253, 9, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.SetUsername(1, "alice"); err != nil {
+		t.Fatalf("SetUsername(1, alice) error: %v", err)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer waitCancel()
+	if err := s.WaitForZone(waitCtx, "alice.user.i.retrocomp.network.", true); err != nil {
+		t.Fatalf("WaitForZone(alice) under saturated public subscriber cap error: %v", err)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() exit error = %v, want context.Canceled", err)
 	}
 }

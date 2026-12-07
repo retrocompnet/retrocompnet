@@ -13,9 +13,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -28,6 +30,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
 	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/dnsync"
@@ -45,118 +48,128 @@ const (
 	authModeWGIP       = "wg-ip"
 	authModeMTLS       = "mtls"
 	authModeWGIPOrMTLS = "wg-ip-or-mtls"
-)
 
-var (
-	listenAddr             = flag.String("listen", ":9443", "gRPC listen address")
-	stunListenAddr         = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
-	dnsListenAddr          = flag.String("dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
-	endpointDNSPort        = flag.Uint("endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
-	dbPath                 = flag.String("db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
-	sqlitePollInterval     = flag.Duration("sqlite-poll-interval", time.Second, "interval to poll SQLite for external writes such as rcn-noc (<= 0 disables polling; SIGHUP always triggers reload)")
-	keyFile                = flag.String("key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
-	autoGenKey             = flag.Bool("auto-gen-key", true, "generate and save --key-file if it does not yet exist")
-	pubOut                 = flag.String("pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
-	leaseTTL               = flag.Duration("lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
-	keyID                  = flag.String("key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
-	maxIPsPerNode          = flag.Int("max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
-	tlsCert                = flag.String("tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
-	tlsKey                 = flag.String("tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
-	tlsClientCA            = flag.String("tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
-	authMode               = flag.String("auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
-	enableReaper           = flag.Bool("enable-reaper", false, "enable automated client IP allocation TTL and 30-day peer neglect reaper")
-	reaperInterval         = flag.Duration("reaper-interval", reaper.DefaultInterval, "interval between allocation TTL and neglect reaper sweeps")
-	neglectTTL             = flag.Duration("neglect-ttl", reaper.DefaultNeglectTTL, "duration an unreachable peer may remain active before neglect revocation")
-	endpointMetricsPort    = flag.Int("endpoint-metrics-port", reaper.DefaultEndpointMetricsPort, "TCP port where enrolled endpoints serve /metrics for the reaper")
-	compactBroadcast       = flag.Bool("compact-broadcast", false, "omit 1,568-byte ML-KEM-1024 public keys from broadcast KeyTables and deltas (peers fetch on demand via GetPeerMLKEMKey)")
-	maxConcurrentFullSyncs = flag.Int("max-concurrent-full-syncs", server.DefaultMaxConcurrentFullSyncs, "maximum concurrent full KeyTable snapshot syncs served simultaneously")
-	reaperConcurrency      = flag.Int("reaper-concurrency", reaper.DefaultMaxConcurrency, "maximum concurrent endpoint metrics scrapes during a reaper sweep")
-	raftID                 = flag.Uint64("raft-id", 0, "Raft cluster node ID (0 disables Raft and runs in standalone single-node mode)")
-	raftListen             = flag.String("raft-listen", "", "HTTP/TLS listen address for Raft peer RPCs (e.g. :9444)")
-	raftPeers              = flag.String("raft-peers", "", "comma-separated id=url list of Raft cluster peers (e.g. 1=https://c1:9444,2=https://c2:9444,3=https://c3:9444)")
-	raftWALPath            = flag.String("raft-wal-path", "", "optional SQLite Raft WAL database path (empty uses ephemeral in-memory Raft log)")
-	raftTLSCA              = flag.String("raft-tls-ca", "", "optional dedicated PEM CA bundle for Raft peer mTLS verification (defaults to --tls-client-ca when TLS is enabled)")
+	defaultMaxConnsPerIP           = 8
+	defaultMaxConnsGlobal          = 512
+	defaultTCPUserTimeout          = 10 * time.Second
+	defaultGRPCGracefulStopTimeout = 5 * time.Second
 )
 
 type config struct {
-	listenAddr             string
-	stunListenAddr         string
-	dnsListenAddr          string
-	endpointDNSPort        uint
-	dnsAddrResolver        func(peer *rcnpb.PeerRecord) string
-	dnsReady               chan<- string
-	dnsZoneReady           chan<- *rcndns.ZoneStore
-	dnsSyncerReady         chan<- *dnsync.Syncer
-	storeReady             chan<- store.Store
-	dbPath                 string
-	sqlitePollInterval     time.Duration
-	sighupCh               <-chan os.Signal
-	keyFile                string
-	autoGenKey             bool
-	pubOut                 string
-	leaseTTL               time.Duration
-	keyID                  string
-	maxIPsPerNode          int
-	compactBroadcast       bool
-	maxConcurrentFullSyncs int
-	reaperConcurrency      int
-	tlsCert                string
-	tlsKey                 string
-	tlsClientCA            string
-	authMode               string
-	enableReaper           bool
-	reaperInterval         time.Duration
-	neglectTTL             time.Duration
-	endpointMetricsPort    int
-	reaperScrape           reaper.ScrapeFunc
-	reaperReady            chan<- *reaper.Reaper
-	raftID                 uint64
-	raftListen             string
-	raftPeers              string
-	raftWALPath            string
-	raftTLSCA              string
-	raftAddrReady          chan<- string
-	grpcReady              chan<- string
-	stunReady              chan<- string
+	listenAddr              string
+	stunListenAddr          string
+	dnsListenAddr           string
+	endpointDNSPort         uint
+	dnsAddrResolver         func(peer *rcnpb.PeerRecord) string
+	dnsReady                chan<- string
+	dnsZoneReady            chan<- *rcndns.ZoneStore
+	dnsSyncerReady          chan<- *dnsync.Syncer
+	storeReady              chan<- store.Store
+	dbPath                  string
+	sqlitePollInterval      time.Duration
+	sighupCh                <-chan os.Signal
+	keyFile                 string
+	autoGenKey              bool
+	pubOut                  string
+	leaseTTL                time.Duration
+	keyID                   string
+	maxIPsPerNode           int
+	compactBroadcast        bool
+	maxConcurrentFullSyncs  int
+	fullSyncHoldTimeout     time.Duration
+	maxConnsPerIP           int
+	maxConnsGlobal          int
+	grpcGracefulStopTimeout time.Duration
+	reaperConcurrency       int
+	tlsCert                 string
+	tlsKey                  string
+	tlsClientCA             string
+	authMode                string
+	enableReaper            bool
+	reaperInterval          time.Duration
+	neglectTTL              time.Duration
+	endpointMetricsPort     int
+	reaperScrape            reaper.ScrapeFunc
+	reaperReady             chan<- *reaper.Reaper
+	raftID                  uint64
+	raftListen              string
+	raftPeers               string
+	raftWALPath             string
+	raftTLSCA               string
+	raftAddrReady           chan<- string
+	grpcReady               chan<- string
+	stunReady               chan<- string
+}
+
+func parseFlags(args []string, errOut io.Writer) (config, error) {
+	fs := flag.NewFlagSet("coord", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	var cfg config
+	fs.StringVar(&cfg.listenAddr, "listen", ":9443", "gRPC listen address")
+	fs.StringVar(&cfg.stunListenAddr, "stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	fs.StringVar(&cfg.dnsListenAddr, "dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
+	fs.UintVar(&cfg.endpointDNSPort, "endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
+	fs.StringVar(&cfg.dbPath, "db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
+	fs.DurationVar(&cfg.sqlitePollInterval, "sqlite-poll-interval", time.Second, "interval to poll SQLite for external writes such as rcn-noc (<= 0 disables polling; SIGHUP always triggers reload)")
+	fs.StringVar(&cfg.keyFile, "key-file", "", "persistent CRYPTO_SUITE_VERSION_V1 signing key file (empty generates an ephemeral key)")
+	fs.BoolVar(&cfg.autoGenKey, "auto-gen-key", true, "generate and save --key-file if it does not yet exist")
+	fs.StringVar(&cfg.pubOut, "pub-out", "", "optional path to export the pinned CRYPTO_SUITE_VERSION_V1 public key bundle")
+	fs.DurationVar(&cfg.leaseTTL, "lease-ttl", 24*time.Hour, "KeyTable lease validity duration")
+	fs.StringVar(&cfg.keyID, "key-id", "coord-v1", "CRYPTO_SUITE_VERSION_V1 signing key identifier")
+	fs.IntVar(&cfg.maxIPsPerNode, "max-ips-per-node", server.DefaultMaxAllocationsPerNode, "maximum client overlay IPs per enrolled node")
+	fs.StringVar(&cfg.tlsCert, "tls-cert", "", "optional PEM server certificate file for gRPC TLS/mTLS")
+	fs.StringVar(&cfg.tlsKey, "tls-key", "", "optional PEM server private key file for gRPC TLS/mTLS")
+	fs.StringVar(&cfg.tlsClientCA, "tls-client-ca", "", "optional PEM client CA bundle for gRPC mTLS verification")
+	fs.StringVar(&cfg.authMode, "auth-mode", authModeWGIP, "node authentication mode: wg-ip, mtls, or wg-ip-or-mtls")
+	fs.BoolVar(&cfg.enableReaper, "enable-reaper", false, "enable automated client IP allocation TTL and 30-day peer neglect reaper")
+	fs.DurationVar(&cfg.reaperInterval, "reaper-interval", reaper.DefaultInterval, "interval between allocation TTL and neglect reaper sweeps")
+	fs.DurationVar(&cfg.neglectTTL, "neglect-ttl", reaper.DefaultNeglectTTL, "duration an unreachable peer may remain active before neglect revocation")
+	fs.IntVar(&cfg.endpointMetricsPort, "endpoint-metrics-port", reaper.DefaultEndpointMetricsPort, "TCP port where enrolled endpoints serve /metrics for the reaper")
+	fs.BoolVar(&cfg.compactBroadcast, "compact-broadcast", false, "omit 1,568-byte ML-KEM-1024 public keys from broadcast KeyTables and deltas (peers fetch on demand via GetPeerMLKEMKey)")
+	fs.IntVar(&cfg.maxConcurrentFullSyncs, "max-concurrent-full-syncs", server.DefaultMaxConcurrentFullSyncs, "maximum concurrent full KeyTable snapshot syncs served simultaneously")
+	fs.IntVar(&cfg.maxConnsPerIP, "max-conns-per-ip", defaultMaxConnsPerIP, "maximum concurrent TCP connections per client IP (IPv4 /32 or IPv6 /64)")
+	fs.IntVar(&cfg.maxConnsGlobal, "max-conns-global", defaultMaxConnsGlobal, "maximum total concurrent TCP connections")
+	fs.IntVar(&cfg.reaperConcurrency, "reaper-concurrency", reaper.DefaultMaxConcurrency, "maximum concurrent endpoint metrics scrapes during a reaper sweep")
+	fs.Uint64Var(&cfg.raftID, "raft-id", 0, "Raft cluster node ID (0 disables Raft and runs in standalone single-node mode)")
+	fs.StringVar(&cfg.raftListen, "raft-listen", "", "HTTP/TLS listen address for Raft peer RPCs (e.g. :9444)")
+	fs.StringVar(&cfg.raftPeers, "raft-peers", "", "comma-separated id=url list of Raft cluster peers (e.g. 1=https://c1:9444,2=https://c2:9444,3=https://c3:9444)")
+	fs.StringVar(&cfg.raftWALPath, "raft-wal-path", "", "optional SQLite Raft WAL database path (empty uses ephemeral in-memory Raft log)")
+	fs.StringVar(&cfg.raftTLSCA, "raft-tls-ca", "", "optional dedicated PEM CA bundle for Raft peer mTLS verification (defaults to --tls-client-ca when TLS is enabled)")
+
+	if err := fs.Parse(args); err != nil {
+		return config{}, err
+	}
+	if fs.NArg() > 0 {
+		return config{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if cfg.maxConnsPerIP <= 0 {
+		return config{}, fmt.Errorf("max-conns-per-ip must be positive, got %d", cfg.maxConnsPerIP)
+	}
+	if cfg.maxConnsGlobal <= 0 {
+		return config{}, fmt.Errorf("max-conns-global must be positive, got %d", cfg.maxConnsGlobal)
+	}
+	if cfg.maxConnsPerIP > cfg.maxConnsGlobal {
+		return config{}, fmt.Errorf("max-conns-per-ip (%d) must be <= max-conns-global (%d)", cfg.maxConnsPerIP, cfg.maxConnsGlobal)
+	}
+	return cfg, nil
 }
 
 func main() {
-	flag.Parse()
-
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg, err := parseFlags(os.Args[1:], os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		logger.Error("invalid command-line flags", "err", err)
+		os.Exit(2)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	cfg := config{
-		listenAddr:             *listenAddr,
-		stunListenAddr:         *stunListenAddr,
-		dnsListenAddr:          *dnsListenAddr,
-		endpointDNSPort:        *endpointDNSPort,
-		dbPath:                 *dbPath,
-		sqlitePollInterval:     *sqlitePollInterval,
-		keyFile:                *keyFile,
-		autoGenKey:             *autoGenKey,
-		pubOut:                 *pubOut,
-		leaseTTL:               *leaseTTL,
-		keyID:                  *keyID,
-		maxIPsPerNode:          *maxIPsPerNode,
-		tlsCert:                *tlsCert,
-		tlsKey:                 *tlsKey,
-		tlsClientCA:            *tlsClientCA,
-		authMode:               *authMode,
-		enableReaper:           *enableReaper,
-		reaperInterval:         *reaperInterval,
-		neglectTTL:             *neglectTTL,
-		endpointMetricsPort:    *endpointMetricsPort,
-		compactBroadcast:       *compactBroadcast,
-		maxConcurrentFullSyncs: *maxConcurrentFullSyncs,
-		reaperConcurrency:      *reaperConcurrency,
-		raftID:                 *raftID,
-		raftListen:             *raftListen,
-		raftPeers:              *raftPeers,
-		raftWALPath:            *raftWALPath,
-		raftTLSCA:              *raftTLSCA,
-	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("coordination server exited with error", "err", err)
 		os.Exit(1)
@@ -172,6 +185,23 @@ func validateConfig(cfg config) error {
 	}
 	if cfg.maxConcurrentFullSyncs < 0 {
 		return fmt.Errorf("max-concurrent-full-syncs must be non-negative, got %d", cfg.maxConcurrentFullSyncs)
+	}
+	if cfg.maxConnsPerIP < 0 {
+		return fmt.Errorf("max-conns-per-ip must be positive, got %d", cfg.maxConnsPerIP)
+	}
+	if cfg.maxConnsGlobal < 0 {
+		return fmt.Errorf("max-conns-global must be positive, got %d", cfg.maxConnsGlobal)
+	}
+	effMaxConnsPerIP := cfg.maxConnsPerIP
+	if effMaxConnsPerIP == 0 {
+		effMaxConnsPerIP = defaultMaxConnsPerIP
+	}
+	effMaxConnsGlobal := cfg.maxConnsGlobal
+	if effMaxConnsGlobal == 0 {
+		effMaxConnsGlobal = defaultMaxConnsGlobal
+	}
+	if effMaxConnsPerIP > effMaxConnsGlobal {
+		return fmt.Errorf("max-conns-per-ip (%d) must be <= max-conns-global (%d)", effMaxConnsPerIP, effMaxConnsGlobal)
 	}
 	if cfg.reaperConcurrency < 0 {
 		return fmt.Errorf("reaper-concurrency must be non-negative, got %d", cfg.reaperConcurrency)
@@ -234,6 +264,13 @@ func validateConfig(cfg config) error {
 		}
 		if _, ok := peerMap[raft.NodeID(cfg.raftID)]; !ok {
 			return fmt.Errorf("raft-peers must include self raft-id %d", cfg.raftID)
+		}
+		if cfg.tlsCert != "" {
+			for id, addr := range peerMap {
+				if !strings.HasPrefix(addr, "https://") {
+					return fmt.Errorf("raft peer %d URL %q must use https:// when TLS is enabled", id, addr)
+				}
+			}
 		}
 	}
 	return nil
@@ -394,10 +431,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			}
 		}
 
+		var verifyServerCert func(*x509.Certificate, raft.NodeID) error
+		if raftClientTLS != nil {
+			verifyServerCert = raft.VerifyCoordPeerCert
+		}
 		raftTransport, err = raft.NewHTTPTransport(raft.HTTPTransportConfig{
-			PeerAddrs:       peerMap,
-			ClientTLS:       raftClientTLS,
-			RequirePeerCert: raftServerTLS != nil,
+			PeerAddrs:        peerMap,
+			ClientTLS:        raftClientTLS,
+			RequirePeerCert:  raftServerTLS != nil,
+			VerifyServerCert: verifyServerCert,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize raft HTTP transport: %w", err)
@@ -437,6 +479,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		raftHTTPServer = &http.Server{
 			Handler:           raftTransport.Handler(raftStore.Node()),
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		}
 		logger.Info("initialized Raft consensus store",
 			"raft_id", cfg.raftID,
@@ -461,39 +506,62 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		return fmt.Errorf("initialize node authenticator: %w", err)
 	}
 
+	rawLis, err := net.Listen("tcp", cfg.listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %q: %w", cfg.listenAddr, err)
+	}
+	connTracker := newConnTrackingListenerWithLimits(rawLis, cfg.maxConnsPerIP, cfg.maxConnsGlobal)
+	lis := connTracker
+	defer func() {
+		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			logger.Warn("close listener", "err", closeErr)
+		}
+	}()
+
 	srvOpts := []server.Option{
 		server.WithMaxAllocationsPerNode(cfg.maxIPsPerNode),
 		server.WithShutdownCh(runCtx.Done()),
+		server.WithAbortSlowClient(connTracker.ClosePeer),
 	}
 	if cfg.maxConcurrentFullSyncs > 0 {
 		srvOpts = append(srvOpts, server.WithMaxConcurrentFullSyncs(cfg.maxConcurrentFullSyncs))
+	}
+	if cfg.fullSyncHoldTimeout > 0 {
+		srvOpts = append(srvOpts, server.WithFullSyncHoldTimeout(cfg.fullSyncHoldTimeout))
 	}
 	coordSrv, err := server.New(st, authn, srvOpts...)
 	if err != nil {
 		return fmt.Errorf("initialize coordination server: %w", err)
 	}
 
-	var grpcOpts []grpc.ServerOption
+	grpcOpts := []grpc.ServerOption{
+		grpc.MaxConcurrentStreams(8),
+		grpc.MaxHeaderListSize(16 << 10),
+		grpc.MaxRecvMsgSize(64 << 10),
+		grpc.ConnectionTimeout(10 * time.Second),
+		grpc.WriteBufferSize(32 << 10),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionIdle:     5 * time.Minute,
+			MaxConnectionAge:      15 * time.Minute,
+			MaxConnectionAgeGrace: 10 * time.Second,
+			Time:                  30 * time.Second,
+			Timeout:               defaultTCPUserTimeout,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             15 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
 	if cfg.tlsCert != "" {
 		tlsCfg, err := auth.NewServerTLSConfig(cfg.tlsCert, cfg.tlsKey, cfg.tlsClientCA)
 		if err != nil {
 			return fmt.Errorf("initialize gRPC TLS config: %w", err)
 		}
-		if cfg.tlsClientCA != "" && cfg.authMode == authModeWGIPOrMTLS {
+		if cfg.tlsClientCA != "" && (cfg.authMode == authModeMTLS || cfg.authMode == authModeWGIPOrMTLS) {
 			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 		}
 		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(tlsCfg)))
 	}
-
-	lis, err := net.Listen("tcp", cfg.listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen on %q: %w", cfg.listenAddr, err)
-	}
-	defer func() {
-		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			logger.Warn("close listener", "err", closeErr)
-		}
-	}()
 
 	var stunSrv *stun.Server
 	var stunConn *net.UDPConn
@@ -538,6 +606,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			Zone:            centralZone,
 			EndpointDNSPort: dnsPort,
 			AddrResolver:    cfg.dnsAddrResolver,
+			Logger:          logger,
 		})
 		if err != nil {
 			_ = dnsConn.Close() // Best-effort cleanup on syncer init failure.
@@ -749,18 +818,23 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			logger.Warn("shutdown raft HTTP server", "err", err)
 		}
 	}
+	gracefulStopTimeout := cfg.grpcGracefulStopTimeout
+	if gracefulStopTimeout <= 0 {
+		gracefulStopTimeout = defaultGRPCGracefulStopTimeout
+	}
 	stopGRPC := func() {
 		done := make(chan struct{})
 		go func() {
 			grpcServer.GracefulStop()
 			close(done)
 		}()
-		timer := time.NewTimer(5 * time.Second)
+		timer := time.NewTimer(gracefulStopTimeout)
 		defer timer.Stop()
 		select {
 		case <-done:
 		case <-timer.C:
 			logger.Warn("gRPC GracefulStop timed out; forcing immediate Stop")
+			connTracker.CloseAll()
 			grpcServer.Stop()
 			<-done
 		}
@@ -975,4 +1049,221 @@ func publicKeyFingerprints(pk *keytable.PublicKeyV1) (ecdsaFP, mldsaFP string, e
 	ecdsaSum := sha256.Sum256(ecdsaDER)
 	mldsaSum := sha256.Sum256(pk.MLDSA.Bytes())
 	return hex.EncodeToString(ecdsaSum[:]), hex.EncodeToString(mldsaSum[:]), nil
+}
+
+// connTrackingListener wraps a net.Listener and indexes active connections by
+// RemoteAddr().String() so stalled slowloris peers can be forcibly disconnected
+// by peer address without touching gRPC ServerStream concurrently. It also
+// enforces per-IP and global concurrent TCP connection limits inside Accept
+// before gRPC allocates HTTP/2 transport state or subscriber slots.
+type connTrackingListener struct {
+	net.Listener
+
+	maxPerIP  int
+	maxGlobal int
+
+	mu          sync.Mutex
+	closed      bool
+	conns       map[string]map[*trackedConn]struct{}
+	countByIP   map[string]int
+	totalActive int
+}
+
+func newConnTrackingListener(inner net.Listener) *connTrackingListener {
+	return newConnTrackingListenerWithLimits(inner, defaultMaxConnsPerIP, defaultMaxConnsGlobal)
+}
+
+func newConnTrackingListenerWithLimits(inner net.Listener, maxPerIP, maxGlobal int) *connTrackingListener {
+	if maxPerIP <= 0 {
+		maxPerIP = defaultMaxConnsPerIP
+	}
+	if maxGlobal <= 0 {
+		maxGlobal = defaultMaxConnsGlobal
+	}
+	return &connTrackingListener{
+		Listener:  inner,
+		maxPerIP:  maxPerIP,
+		maxGlobal: maxGlobal,
+		conns:     make(map[string]map[*trackedConn]struct{}),
+		countByIP: make(map[string]int),
+	}
+}
+
+func peerIPBucket(addr netip.Addr) string {
+	addr = addr.Unmap()
+	if addr.Is6() && !addr.IsLoopback() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
+func extractPeerIP(ra net.Addr) string {
+	if ra == nil {
+		return ""
+	}
+	if tcpAddr, ok := ra.(*net.TCPAddr); ok && len(tcpAddr.IP) > 0 {
+		if addr, ok := netip.AddrFromSlice(tcpAddr.IP); ok {
+			return peerIPBucket(addr)
+		}
+		return tcpAddr.IP.String()
+	}
+	raw := ra.String()
+	if raw == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		host = raw
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return peerIPBucket(addr)
+	}
+	return host
+}
+
+func (l *connTrackingListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	return l.Listener.Close()
+}
+
+func (l *connTrackingListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		var peerAddr, peerIP string
+		if ra := conn.RemoteAddr(); ra != nil {
+			peerAddr = ra.String()
+			peerIP = extractPeerIP(ra)
+		}
+		tc := &trackedConn{
+			Conn:     conn,
+			listener: l,
+			peerAddr: peerAddr,
+			peerIP:   peerIP,
+		}
+		if !l.tryRegister(tc) {
+			_ = conn.Close()
+			continue
+		}
+		_ = setTCPUserTimeout(conn, defaultTCPUserTimeout)
+		return tc, nil
+	}
+}
+
+func (l *connTrackingListener) tryRegister(tc *trackedConn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.closed {
+		return false
+	}
+	if l.maxGlobal > 0 && l.totalActive >= l.maxGlobal {
+		return false
+	}
+	if tc.peerIP != "" && l.maxPerIP > 0 && l.countByIP[tc.peerIP] >= l.maxPerIP {
+		return false
+	}
+	l.totalActive++
+	if tc.peerIP != "" {
+		l.countByIP[tc.peerIP]++
+	}
+	set := l.conns[tc.peerAddr]
+	if set == nil {
+		set = make(map[*trackedConn]struct{}, 1)
+		l.conns[tc.peerAddr] = set
+	}
+	set[tc] = struct{}{}
+	tc.tracked = true
+	return true
+}
+
+func (l *connTrackingListener) removeLocked(tc *trackedConn) {
+	if !tc.tracked {
+		return
+	}
+	tc.tracked = false
+	l.totalActive--
+	if tc.peerIP != "" {
+		l.countByIP[tc.peerIP]--
+		if l.countByIP[tc.peerIP] <= 0 {
+			delete(l.countByIP, tc.peerIP)
+		}
+	}
+	if set := l.conns[tc.peerAddr]; set != nil {
+		delete(set, tc)
+		if len(set) == 0 {
+			delete(l.conns, tc.peerAddr)
+		}
+	}
+}
+
+func (l *connTrackingListener) remove(tc *trackedConn) {
+	l.mu.Lock()
+	l.removeLocked(tc)
+	l.mu.Unlock()
+}
+
+// CloseAll atomically removes all tracked active connections and forcibly
+// closes each underlying connection so pre-handshake sockets unblock shutdown.
+func (l *connTrackingListener) CloseAll() {
+	l.mu.Lock()
+	var toClose []*trackedConn
+	if l.totalActive > 0 {
+		toClose = make([]*trackedConn, 0, l.totalActive)
+		for _, set := range l.conns {
+			for tc := range set {
+				toClose = append(toClose, tc)
+				l.removeLocked(tc)
+			}
+		}
+	}
+	l.mu.Unlock()
+
+	for _, tc := range toClose {
+		_ = tc.Close()
+	}
+}
+
+// ClosePeer forcibly closes all active connections currently tracked for addr.
+func (l *connTrackingListener) ClosePeer(addr string) {
+	if addr == "" {
+		return
+	}
+	l.mu.Lock()
+	set := l.conns[addr]
+	var toClose []*trackedConn
+	if len(set) > 0 {
+		toClose = make([]*trackedConn, 0, len(set))
+		for tc := range set {
+			toClose = append(toClose, tc)
+			l.removeLocked(tc)
+		}
+	}
+	l.mu.Unlock()
+
+	for _, tc := range toClose {
+		_ = tc.Close()
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	listener *connTrackingListener
+	peerAddr string
+	peerIP   string
+	tracked  bool
+	once     sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		if c.listener != nil {
+			c.listener.remove(c)
+		}
+	})
+	return c.Conn.Close()
 }

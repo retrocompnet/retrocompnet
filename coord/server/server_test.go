@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -73,6 +74,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -101,7 +103,8 @@ func startTestServerWithOpts(
 		st = wrapStore(st)
 	}
 
-	srv, err := server.New(st, metadataNodeAuth{}, opts...)
+	allOpts := append([]server.Option{server.WithClock(clk.Now)}, opts...)
+	srv, err := server.New(st, metadataNodeAuth{}, allOpts...)
 	if err != nil {
 		t.Fatalf("server.New() error: %v", err)
 	}
@@ -283,7 +286,15 @@ func TestCoordinationEndToEnd(t *testing.T) {
 		t.Fatalf("after RotateKey: epoch = %d, want 4", kt.Epoch)
 	}
 
-	// Re-rotating to the revoked key must fail with AlreadyExists.
+	// Immediate second RotateKey on the same node is rate-limited.
+	key1TooSoon := testWGKey(78)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1TooSoon[:]}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("RotateKey(within min interval) code = %v, want ResourceExhausted", status.Code(err))
+	}
+
+	// After advancing past the rotation interval, re-rotating to the revoked key
+	// must fail with AlreadyExists.
+	clk.Advance(server.DefaultRotateKeyMinInterval)
 	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1[:]}); status.Code(err) != codes.AlreadyExists {
 		t.Errorf("RotateKey(revoked key) code = %v, want AlreadyExists", status.Code(err))
 	}
@@ -949,5 +960,987 @@ func TestWatchKeyTableUpdatesExternalSQLiteReload(t *testing.T) {
 	}
 	if curKT.Epoch != 5 || len(curKT.Peers) != 2 || curKT.Peers[1].NodeId != 3 || curKT.Peers[1].Username != "alice" {
 		t.Fatalf("after multi-epoch reload: epoch=%d peers=%+v, want epoch 5 with node 3 (alice)", curKT.Epoch, curKT.Peers)
+	}
+}
+
+func TestRotateKeyRateLimitPerNode(t *testing.T) {
+	t.Parallel()
+
+	client, _, st, _, clk := startTestServerWithOpts(t, nil, server.WithRotateKeyMinInterval(time.Minute))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	key1 := testWGKey(1)
+	key2 := testWGKey(2)
+	if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 15, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, key2, keytable.IPv4(10, 253, 15, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	node1Ctx := withNodeID(ctx, 1)
+	node2Ctx := withNodeID(ctx, 2)
+
+	// Deterministic domain rejection (ErrKeyAlreadyUsed -> AlreadyExists) MUST
+	// consume node 1's rate-limit slot so a compromised node cannot spam Raft
+	// WAL with rejected cmdRotateKey proposals.
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: key1[:]}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("RotateKey(reused) code = %v, want AlreadyExists", status.Code(err))
+	}
+	rot1a := testWGKey(10)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: rot1a[:]}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("RotateKey(node 1 after domain error) code = %v, want ResourceExhausted", status.Code(err))
+	}
+
+	// After 1m cooldown elapses, node 1's valid rotation succeeds.
+	clk.Advance(time.Minute)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: rot1a[:]}); err != nil {
+		t.Fatalf("RotateKey(node 1 #1) error: %v", err)
+	}
+
+	// Second rotation on node 1 within 1m is rejected with ResourceExhausted.
+	rot1b := testWGKey(11)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: rot1b[:]}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("RotateKey(node 1 #2 too soon) code = %v, want ResourceExhausted", status.Code(err))
+	}
+
+	// Node 2 has an independent rate-limit bucket and succeeds immediately.
+	rot2a := testWGKey(20)
+	if _, err := client.RotateKey(node2Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: rot2a[:]}); err != nil {
+		t.Fatalf("RotateKey(node 2 #1) error: %v", err)
+	}
+
+	// After 1m elapses, node 1 can rotate again.
+	clk.Advance(time.Minute)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: rot1b[:]}); err != nil {
+		t.Fatalf("RotateKey(node 1 after cooldown) error: %v", err)
+	}
+}
+
+type failingRotateStore struct {
+	store.Store
+	mu  sync.Mutex
+	err error
+}
+
+func (f *failingRotateStore) RotateKey(nodeID uint64, newWGPubKey [32]byte) (*rcnpb.SignedKeyTable, error) {
+	f.mu.Lock()
+	err := f.err
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return f.Store.RotateKey(nodeID, newWGPubKey)
+}
+
+type fakeNotLeaderErr struct{}
+
+func (fakeNotLeaderErr) Error() string { return "raft: node is not leader (leader hint: 2)" }
+func (fakeNotLeaderErr) Unwrap() error { return errors.New("raft: node is not leader") }
+
+func TestRotateKeyRateLimitRollbackOnlyOnTransientErrors(t *testing.T) {
+	t.Parallel()
+
+	inject := &failingRotateStore{}
+	client, _, st, _, clk := startTestServerWithOpts(
+		t,
+		func(s store.Store) store.Store {
+			inject.Store = s
+			return inject
+		},
+		server.WithRotateKeyMinInterval(time.Minute),
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := st.EnrollNode(1, testWGKey(31), keytable.IPv4(10, 253, 18, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	node1Ctx := withNodeID(ctx, 1)
+
+	// Transient/uncommitted errors MUST roll back the rate-limit slot so an immediate retry succeeds.
+	transientErrs := []struct {
+		name string
+		err  error
+	}{
+		{name: "not_leader", err: fakeNotLeaderErr{}},
+		{name: "context_canceled", err: context.Canceled},
+		{name: "context_deadline_exceeded", err: context.DeadlineExceeded},
+	}
+	for i, tc := range transientErrs {
+		inject.mu.Lock()
+		inject.err = tc.err
+		inject.mu.Unlock()
+
+		cand := testWGKey(byte(40 + i))
+		if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: cand[:]}); status.Code(err) != codes.Internal {
+			t.Fatalf("RotateKey(%s) code = %v, want Internal", tc.name, status.Code(err))
+		}
+
+		// Clear transient error and immediately retry without advancing clock -> must succeed.
+		inject.mu.Lock()
+		inject.err = nil
+		inject.mu.Unlock()
+		if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: cand[:]}); err != nil {
+			t.Fatalf("RotateKey(immediate retry after %s) error: %v", tc.name, err)
+		}
+		clk.Advance(time.Minute)
+	}
+
+	// Deterministic domain error (ErrNodeNotFound) MUST NOT roll back the slot.
+	inject.mu.Lock()
+	inject.err = store.ErrNodeNotFound
+	inject.mu.Unlock()
+	cand := testWGKey(70)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: cand[:]}); status.Code(err) != codes.NotFound {
+		t.Fatalf("RotateKey(ErrNodeNotFound) code = %v, want NotFound", status.Code(err))
+	}
+	inject.mu.Lock()
+	inject.err = nil
+	inject.mu.Unlock()
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: cand[:]}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("RotateKey(after ErrNodeNotFound) code = %v, want ResourceExhausted", status.Code(err))
+	}
+}
+
+type blockingWatchStream[T any] struct {
+	grpc.ServerStream
+	ctx      context.Context
+	entered  chan struct{}
+	release  chan struct{}
+	sendDone chan struct{}
+	once     sync.Once
+}
+
+func (b *blockingWatchStream[T]) Context() context.Context { return b.ctx }
+
+func (b *blockingWatchStream[T]) Send(*T) error {
+	defer func() {
+		if b.sendDone != nil {
+			close(b.sendDone)
+		}
+	}()
+	b.once.Do(func() { close(b.entered) })
+	select {
+	case <-b.release:
+		return nil
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	}
+}
+
+type countingLatestStore struct {
+	*store.MemoryStore
+	latestCalls atomic.Int64
+}
+
+func (c *countingLatestStore) Latest() *rcnpb.SignedKeyTable {
+	c.latestCalls.Add(1)
+	return c.MemoryStore.Latest()
+}
+
+func TestFullSyncSemaphoreSubsequentWatchAndBoundedHold(t *testing.T) {
+	t.Parallel()
+
+	// Part 1: Subsequent full snapshots on WatchKeyTable enforce fullSyncSem.
+	blocker := &blockingLatestStore{
+		entered: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseBlocker := func() {
+		releaseOnce.Do(func() {
+			blocker.block.Store(false)
+			close(blocker.release)
+		})
+	}
+	client, srv, st, _, _ := startTestServerWithOpts(
+		t,
+		func(s store.Store) store.Store {
+			blocker.Store = s
+			return blocker
+		},
+		server.WithMaxConcurrentFullSyncs(1),
+		server.WithFullSyncWaitTimeout(30*time.Millisecond),
+	)
+	t.Cleanup(releaseBlocker)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := st.EnrollNode(1, testWGKey(40), keytable.IPv4(10, 253, 16, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	stream, err := client.WatchKeyTable(watchCtx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTable() error: %v", err)
+	}
+	// Receive initial epoch 1 snapshot so WatchKeyTable is parked in its subsequent
+	// update loop before we arm the blocker.
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("WatchKeyTable initial Recv() error: %v", err)
+	}
+
+	// Saturate the single full-sync slot with a blocked GetKeyTable call.
+	blocker.block.Store(true)
+	getDone := make(chan error, 1)
+	go func() {
+		_, getErr := client.GetKeyTable(ctx, &rcnpb.SyncRequest{})
+		getDone <- getErr
+	}()
+	select {
+	case <-blocker.entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for GetKeyTable to hold fullSyncSem")
+	}
+
+	// Trigger a subsequent snapshot on WatchKeyTable; it must hit fullSyncSem
+	// backpressure and terminate with codes.ResourceExhausted.
+	if _, err := st.RefreshLease(); err != nil {
+		t.Fatalf("RefreshLease() error: %v", err)
+	}
+	if _, recvErr := stream.Recv(); status.Code(recvErr) != codes.ResourceExhausted {
+		t.Fatalf("WatchKeyTable subsequent snapshot code = %v (err=%v), want ResourceExhausted", status.Code(recvErr), recvErr)
+	}
+	if drops := srv.Stats().FullSyncBackpressureDrops; drops == 0 {
+		t.Error("expected FullSyncBackpressureDrops > 0 on saturated subsequent WatchKeyTable snapshot")
+	}
+
+	releaseBlocker()
+	if getErr := <-getDone; getErr != nil {
+		t.Fatalf("GetKeyTable() error: %v", getErr)
+	}
+
+	// Part 2: stream.Send runs synchronously on the handler goroutine while
+	// holding fullSyncSem (no detached goroutine), releasing cleanly on both
+	// completion and context cancellation.
+	signer2, err := keytable.GenerateSignerV1("coord-sync-send-test")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	st2, err := store.NewMemoryStore(signer2, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	if _, err := st2.EnrollNode(1, testWGKey(41), keytable.IPv4(10, 253, 16, 2), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	countedStore := &countingLatestStore{MemoryStore: st2}
+	srv2, err := server.New(
+		countedStore,
+		metadataNodeAuth{},
+		server.WithMaxConcurrentFullSyncs(1),
+		server.WithFullSyncWaitTimeout(0),
+	)
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+
+	t.Run("watch_key_table_synchronous_send_and_release_on_cancel", func(t *testing.T) {
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		stalled := &blockingWatchStream[rcnpb.SignedKeyTable]{
+			ctx:      streamCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		callsBefore := countedStore.latestCalls.Load()
+		watchErrCh := make(chan error, 1)
+		go func() {
+			watchErrCh <- srv2.WatchKeyTable(&rcnpb.SyncRequest{LastSeenEpoch: 0}, stalled)
+		}()
+
+		select {
+		case <-stalled.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for WatchKeyTable to enter stream.Send")
+		}
+
+		// Handler must NOT have returned while stream.Send is still executing (synchronous).
+		select {
+		case err := <-watchErrCh:
+			t.Fatalf("WatchKeyTable returned early (%v) while stream.Send was still executing", err)
+		default:
+		}
+
+		// Only one Latest() clone should have occurred (after acquiring fullSyncSem).
+		if got := countedStore.latestCalls.Load() - callsBefore; got != 1 {
+			t.Fatalf("Latest() calls for initial WatchKeyTable = %d, want 1", got)
+		}
+
+		// While stream.Send holds fullSyncSem, saturated callers fail closed WITHOUT calling Latest().
+		callsSaturated := countedStore.latestCalls.Load()
+		if _, err := srv2.GetKeyTable(ctx, &rcnpb.SyncRequest{}); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("GetKeyTable(while send blocked) code = %v, want ResourceExhausted", status.Code(err))
+		}
+		if err := srv2.WatchKeyTable(&rcnpb.SyncRequest{LastSeenEpoch: 0}, &blockingWatchStream[rcnpb.SignedKeyTable]{
+			ctx:     ctx,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("WatchKeyTable(saturated) code = %v, want ResourceExhausted", status.Code(err))
+		}
+		if err := srv2.WatchKeyTableUpdates(&rcnpb.SyncRequest{LastSeenEpoch: 0}, &blockingWatchStream[rcnpb.KeyTableUpdate]{
+			ctx:     ctx,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("WatchKeyTableUpdates(saturated) code = %v, want ResourceExhausted", status.Code(err))
+		}
+		if got := countedStore.latestCalls.Load() - callsSaturated; got != 0 {
+			t.Fatalf("saturated full-sync rejections invoked Latest() %d times, want 0", got)
+		}
+
+		// Canceling stream context unblocks synchronous stream.Send; handler returns
+		// only AFTER stream.Send has finished and releases fullSyncSem immediately.
+		streamCancel()
+		select {
+		case watchErr := <-watchErrCh:
+			if !errors.Is(watchErr, context.Canceled) {
+				t.Fatalf("WatchKeyTable(canceled) err = %v, want context.Canceled", watchErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchKeyTable did not exit after context cancellation")
+		}
+		select {
+		case <-stalled.sendDone:
+		default:
+			t.Fatal("WatchKeyTable returned before stream.Send finished (detached goroutine detected)")
+		}
+		if _, err := srv2.GetKeyTable(ctx, &rcnpb.SyncRequest{}); err != nil {
+			t.Fatalf("GetKeyTable(after WatchKeyTable cancel) error = %v, want nil (sem released)", err)
+		}
+	})
+
+	t.Run("watch_key_table_updates_synchronous_send_and_release_on_completion", func(t *testing.T) {
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		stalled := &blockingWatchStream[rcnpb.KeyTableUpdate]{
+			ctx:      streamCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		callsBefore := countedStore.latestCalls.Load()
+		watchErrCh := make(chan error, 1)
+		go func() {
+			watchErrCh <- srv2.WatchKeyTableUpdates(&rcnpb.SyncRequest{LastSeenEpoch: 0}, stalled)
+		}()
+
+		select {
+		case <-stalled.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for WatchKeyTableUpdates to enter stream.Send")
+		}
+
+		select {
+		case err := <-watchErrCh:
+			t.Fatalf("WatchKeyTableUpdates returned early (%v) while stream.Send was still executing", err)
+		default:
+		}
+
+		if got := countedStore.latestCalls.Load() - callsBefore; got != 1 {
+			t.Fatalf("Latest() calls for initial WatchKeyTableUpdates = %d, want 1", got)
+		}
+
+		if _, err := srv2.GetKeyTable(ctx, &rcnpb.SyncRequest{}); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("GetKeyTable(while WatchKeyTableUpdates send blocked) code = %v, want ResourceExhausted", status.Code(err))
+		}
+
+		// Completing stream.Send releases fullSyncSem cleanly while the watch stream stays open.
+		close(stalled.release)
+		select {
+		case <-stalled.sendDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stream.Send did not finish after release")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, err := srv2.GetKeyTable(ctx, &rcnpb.SyncRequest{}); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("fullSyncSem was not released after WatchKeyTableUpdates stream.Send completed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		streamCancel()
+		select {
+		case watchErr := <-watchErrCh:
+			if !errors.Is(watchErr, context.Canceled) {
+				t.Fatalf("WatchKeyTableUpdates(canceled) err = %v, want context.Canceled", watchErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchKeyTableUpdates did not exit after context cancellation")
+		}
+	})
+}
+
+func TestWatchSubscriberCapReturnsResourceExhausted(t *testing.T) {
+	t.Parallel()
+
+	client, _, st, _, _ := startTestServerWithOpts(t, nil)
+	st.SetMaxSubscribers(1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := st.EnrollNode(1, testWGKey(50), keytable.IPv4(10, 253, 17, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	w1Ctx, w1Cancel := context.WithCancel(ctx)
+	defer w1Cancel()
+	s1, err := client.WatchKeyTable(w1Ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTable(1) error: %v", err)
+	}
+	if _, err := s1.Recv(); err != nil {
+		t.Fatalf("s1.Recv() error: %v", err)
+	}
+
+	s2, err := client.WatchKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTable(2) dial error: %v", err)
+	}
+	if _, err := s2.Recv(); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("WatchKeyTable(over subscriber cap) code = %v (err=%v), want ResourceExhausted", status.Code(err), err)
+	}
+
+	s3, err := client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{LastSeenEpoch: 0})
+	if err != nil {
+		t.Fatalf("WatchKeyTableUpdates(over cap) dial error: %v", err)
+	}
+	if _, err := s3.Recv(); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("WatchKeyTableUpdates(over subscriber cap) code = %v (err=%v), want ResourceExhausted", status.Code(err), err)
+	}
+}
+
+func TestRotateKeyRejectsInvalidX25519KeysBeforeStore(t *testing.T) {
+	t.Parallel()
+
+	client, _, st, _, _ := startTestServerWithOpts(t, nil, server.WithRotateKeyMinInterval(time.Minute))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := st.EnrollNode(1, testWGKey(90), keytable.IPv4(10, 253, 19, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	node1Ctx := withNodeID(ctx, 1)
+
+	allZero := make([]byte, keytable.WGKeySize)
+	lowOrder := make([]byte, keytable.WGKeySize)
+	lowOrder[0] = 0x01
+	nonCanonical := testWGKey(91)
+	nonCanonical[keytable.WGKeySize-1] |= 0x80
+
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{name: "all_zero", key: allZero},
+		{name: "low_order_one", key: lowOrder},
+		{name: "non_canonical_bit255", key: nonCanonical[:]},
+	} {
+		if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: tc.key}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("RotateKey(%s) code = %v, want InvalidArgument", tc.name, status.Code(err))
+		}
+	}
+
+	// Invalid key rejections happen up front before rate-limit reservation, so a
+	// subsequent valid rotation succeeds immediately without advancing the clock.
+	validNext := testWGKey(92)
+	if _, err := client.RotateKey(node1Ctx, &rcnpb.RotateKeyRequest{NewWgPublicKey: validNext[:]}); err != nil {
+		t.Fatalf("RotateKey(valid after invalid keys) error: %v", err)
+	}
+}
+
+func TestFullSyncAbortSlowClientUnblocksSynchronousSend(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-abort-slow-test")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	st, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.EnrollNode(1, testWGKey(61), keytable.IPv4(10, 253, 22, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	const holdTimeout = 40 * time.Millisecond
+
+	t.Run("watch_key_table_initial_snapshot_aborts_slow_peer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		peerAddr := "127.0.0.1:41001"
+		peerCtx := peer.NewContext(streamCtx, &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41001},
+		})
+
+		abortedCh := make(chan string, 1)
+		srv, err := server.New(
+			st,
+			metadataNodeAuth{},
+			server.WithMaxConcurrentFullSyncs(1),
+			server.WithFullSyncWaitTimeout(0),
+			server.WithFullSyncHoldTimeout(holdTimeout),
+			server.WithAbortSlowClient(func(addr string) {
+				abortedCh <- addr
+				// Simulate connTrackingListener.ClosePeer closing the socket,
+				// which cancels the stream context and unblocks synchronous Send.
+				streamCancel()
+			}),
+		)
+		if err != nil {
+			t.Fatalf("server.New() error: %v", err)
+		}
+
+		stalled := &blockingWatchStream[rcnpb.SignedKeyTable]{
+			ctx:      peerCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.WatchKeyTable(&rcnpb.SyncRequest{LastSeenEpoch: 0}, stalled)
+		}()
+
+		select {
+		case <-stalled.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for WatchKeyTable to enter stream.Send")
+		}
+
+		select {
+		case gotAddr := <-abortedCh:
+			if gotAddr != peerAddr {
+				t.Fatalf("abortSlowClient addr = %q, want %q", gotAddr, peerAddr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("abortSlowClient was not triggered after fullSyncHoldTimeout")
+		}
+
+		select {
+		case watchErr := <-errCh:
+			if !errors.Is(watchErr, context.Canceled) {
+				t.Fatalf("WatchKeyTable err = %v, want context.Canceled", watchErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchKeyTable did not exit after abortSlowClient")
+		}
+		select {
+		case <-stalled.sendDone:
+		default:
+			t.Fatal("WatchKeyTable returned before synchronous stream.Send completed")
+		}
+		if _, err := srv.GetKeyTable(ctx, &rcnpb.SyncRequest{}); err != nil {
+			t.Fatalf("GetKeyTable after slow client abort error = %v, want nil (fullSyncSem released)", err)
+		}
+	})
+
+	t.Run("watch_key_table_updates_initial_snapshot_aborts_slow_peer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		peerAddr := "127.0.0.1:41002"
+		peerCtx := peer.NewContext(streamCtx, &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41002},
+		})
+
+		abortedCh := make(chan string, 1)
+		srv, err := server.New(
+			st,
+			metadataNodeAuth{},
+			server.WithMaxConcurrentFullSyncs(1),
+			server.WithFullSyncWaitTimeout(0),
+			server.WithFullSyncHoldTimeout(holdTimeout),
+			server.WithAbortSlowClient(func(addr string) {
+				abortedCh <- addr
+				streamCancel()
+			}),
+		)
+		if err != nil {
+			t.Fatalf("server.New() error: %v", err)
+		}
+
+		stalled := &blockingWatchStream[rcnpb.KeyTableUpdate]{
+			ctx:      peerCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.WatchKeyTableUpdates(&rcnpb.SyncRequest{LastSeenEpoch: 0}, stalled)
+		}()
+
+		select {
+		case <-stalled.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for WatchKeyTableUpdates to enter stream.Send")
+		}
+
+		select {
+		case gotAddr := <-abortedCh:
+			if gotAddr != peerAddr {
+				t.Fatalf("abortSlowClient addr = %q, want %q", gotAddr, peerAddr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("abortSlowClient was not triggered after fullSyncHoldTimeout")
+		}
+
+		select {
+		case watchErr := <-errCh:
+			if !errors.Is(watchErr, context.Canceled) {
+				t.Fatalf("WatchKeyTableUpdates err = %v, want context.Canceled", watchErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchKeyTableUpdates did not exit after abortSlowClient")
+		}
+		select {
+		case <-stalled.sendDone:
+		default:
+			t.Fatal("WatchKeyTableUpdates returned before synchronous stream.Send completed")
+		}
+		if _, err := srv.GetKeyTable(ctx, &rcnpb.SyncRequest{}); err != nil {
+			t.Fatalf("GetKeyTable after slow client abort error = %v, want nil (fullSyncSem released)", err)
+		}
+	})
+
+	t.Run("fast_send_disarms_abort_timer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		peerCtx := peer.NewContext(streamCtx, &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41003},
+		})
+
+		var abortCalls atomic.Int32
+		srv, err := server.New(
+			st,
+			metadataNodeAuth{},
+			server.WithMaxConcurrentFullSyncs(1),
+			server.WithFullSyncWaitTimeout(0),
+			server.WithFullSyncHoldTimeout(holdTimeout),
+			server.WithAbortSlowClient(func(string) {
+				abortCalls.Add(1)
+			}),
+		)
+		if err != nil {
+			t.Fatalf("server.New() error: %v", err)
+		}
+
+		fast := &blockingWatchStream[rcnpb.KeyTableUpdate]{
+			ctx:      peerCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		close(fast.release)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.WatchKeyTableUpdates(&rcnpb.SyncRequest{LastSeenEpoch: 0}, fast)
+		}()
+
+		select {
+		case <-fast.sendDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fast stream.Send did not finish")
+		}
+
+		// Wait past holdTimeout; stopped timer must never invoke abortSlowClient.
+		time.Sleep(holdTimeout * 3)
+		if got := abortCalls.Load(); got != 0 {
+			t.Fatalf("abortSlowClient called %d times after fast send, want 0", got)
+		}
+
+		streamCancel()
+		if watchErr := <-errCh; !errors.Is(watchErr, context.Canceled) {
+			t.Fatalf("WatchKeyTableUpdates err = %v, want context.Canceled", watchErr)
+		}
+	})
+
+	t.Run("watch_key_table_updates_delta_chain_aborts_slow_peer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		deltaStore, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewMemoryStore() error: %v", err)
+		}
+		t.Cleanup(func() { _ = deltaStore.Close() })
+		if _, err := deltaStore.EnrollNode(1, testWGKey(62), keytable.IPv4(10, 253, 22, 2), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := deltaStore.UpdateUnderlay(1, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}); err != nil {
+			t.Fatalf("UpdateUnderlay(1) error: %v", err)
+		}
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		defer streamCancel()
+
+		peerAddr := "127.0.0.1:41004"
+		peerCtx := peer.NewContext(streamCtx, &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41004},
+		})
+
+		abortedCh := make(chan string, 1)
+		srv, err := server.New(
+			deltaStore,
+			metadataNodeAuth{},
+			server.WithMaxConcurrentFullSyncs(1),
+			server.WithFullSyncWaitTimeout(0),
+			server.WithFullSyncHoldTimeout(holdTimeout),
+			server.WithAbortSlowClient(func(addr string) {
+				abortedCh <- addr
+				streamCancel()
+			}),
+		)
+		if err != nil {
+			t.Fatalf("server.New() error: %v", err)
+		}
+
+		stalled := &blockingWatchStream[rcnpb.KeyTableUpdate]{
+			ctx:      peerCtx,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			sendDone: make(chan struct{}),
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			// LastSeenEpoch=1 with store at epoch 2 delivers via sendDeltaChain.
+			errCh <- srv.WatchKeyTableUpdates(&rcnpb.SyncRequest{LastSeenEpoch: 1}, stalled)
+		}()
+
+		select {
+		case <-stalled.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for WatchKeyTableUpdates delta send to enter stream.Send")
+		}
+
+		select {
+		case gotAddr := <-abortedCh:
+			if gotAddr != peerAddr {
+				t.Fatalf("abortSlowClient addr = %q, want %q", gotAddr, peerAddr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("abortSlowClient was not triggered during stalled sendDeltaChain")
+		}
+
+		select {
+		case watchErr := <-errCh:
+			if !errors.Is(watchErr, context.Canceled) {
+				t.Fatalf("WatchKeyTableUpdates err = %v, want context.Canceled", watchErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchKeyTableUpdates did not exit after delta abortSlowClient")
+		}
+		select {
+		case <-stalled.sendDone:
+		default:
+			t.Fatal("WatchKeyTableUpdates returned before synchronous delta stream.Send completed")
+		}
+	})
+}
+
+type boundaryDelayStream struct {
+	grpc.ServerStreamingServer[rcnpb.SignedKeyTable]
+	ctx   context.Context
+	delay time.Duration
+	err   error
+}
+
+func (s *boundaryDelayStream) Context() context.Context { return s.ctx }
+
+func (s *boundaryDelayStream) Send(*rcnpb.SignedKeyTable) error {
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	return s.err
+}
+
+func TestFullSyncAbortDisarmRace(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-disarm-race-test")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	st, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.EnrollNode(1, testWGKey(65), keytable.IPv4(10, 253, 23, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	const (
+		holdTimeout = 400 * time.Microsecond
+		workers     = 8
+		iters       = 30
+	)
+	sentinelErr := errors.New("send-done")
+	var postDisarmFires atomic.Int32
+
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range iters {
+				// Non-atomic bool intentionally written after WatchKeyTable (and its
+				// deferred disarm) returns: any concurrent or late abortSlowClient
+				// invocation after disarm() violates happens-before and is caught
+				// both by -race and by postDisarmFires.
+				exited := false
+				srv, srvErr := server.New(
+					st,
+					metadataNodeAuth{},
+					server.WithMaxConcurrentFullSyncs(1),
+					server.WithFullSyncWaitTimeout(0),
+					server.WithFullSyncHoldTimeout(holdTimeout),
+					server.WithAbortSlowClient(func(string) {
+						if exited {
+							postDisarmFires.Add(1)
+						}
+					}),
+				)
+				if srvErr != nil {
+					t.Errorf("server.New() error: %v", srvErr)
+					return
+				}
+
+				peerCtx := peer.NewContext(t.Context(), &peer.Peer{
+					Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42000 + workerID*iters + i},
+				})
+				// Vary delay right across the holdTimeout boundary (0..600us).
+				delay := time.Duration((i%5)*150) * time.Microsecond
+				stream := &boundaryDelayStream{
+					ctx:   peerCtx,
+					delay: delay,
+					err:   sentinelErr,
+				}
+				if err := srv.WatchKeyTable(&rcnpb.SyncRequest{LastSeenEpoch: 0}, stream); !errors.Is(err, sentinelErr) {
+					t.Errorf("WatchKeyTable() err = %v, want %v", err, sentinelErr)
+					return
+				}
+				exited = true
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Allow any stray late timer callbacks to fire if disarm failed to synchronize.
+	time.Sleep(5 * time.Millisecond)
+	if got := postDisarmFires.Load(); got != 0 {
+		t.Fatalf("abortSlowClient fired %d times after disarm() returned, want 0", got)
+	}
+}
+
+type spyValidationStore struct {
+	store.Store
+	updateUnderlayCalls   atomic.Int32
+	registerMLKEMKeyCalls atomic.Int32
+}
+
+func (s *spyValidationStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayEndpoint) (*rcnpb.SignedKeyTable, error) {
+	s.updateUnderlayCalls.Add(1)
+	return s.Store.UpdateUnderlay(nodeID, underlays)
+}
+
+func (s *spyValidationStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnpb.SignedKeyTable, error) {
+	s.registerMLKEMKeyCalls.Add(1)
+	return s.Store.RegisterMLKEMKey(nodeID, mlkemPubKey)
+}
+
+func TestMutationInputValidationRejectsBeforeStore(t *testing.T) {
+	t.Parallel()
+
+	var spy *spyValidationStore
+	client, _, memStore, _, _ := startTestServerWithOpts(t, func(st store.Store) store.Store {
+		spy = &spyValidationStore{Store: st}
+		return spy
+	})
+
+	if _, err := memStore.EnrollNode(1, testWGKey(77), keytable.IPv4(10, 253, 25, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	node1Ctx := withNodeID(ctx, 1)
+
+	// Invalid RegisterMLKEMKey payloads (short, oversized ~3.2 MiB, and malformed 1568-byte)
+	// must be rejected at the gRPC boundary before touching the store/Raft layer.
+	mlkemCases := []struct {
+		name string
+		key  []byte
+	}{
+		{name: "empty", key: nil},
+		{name: "too_short", key: []byte{1, 2, 3}},
+		{name: "oversized_3_2_mib", key: bytes.Repeat([]byte{0x42}, 3200<<10)},
+		{name: "invalid_encoding_1568b", key: bytes.Repeat([]byte{0xff}, keytable.MLKEMPublicKeySize)},
+	}
+	for _, tc := range mlkemCases {
+		_, err := client.RegisterMLKEMKey(node1Ctx, &rcnpb.RegisterMLKEMKeyRequest{MlkemPublicKey: tc.key})
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("RegisterMLKEMKey(%s) code = %v (err=%v), want InvalidArgument", tc.name, got, err)
+		}
+	}
+	if calls := spy.registerMLKEMKeyCalls.Load(); calls != 0 {
+		t.Fatalf("store.RegisterMLKEMKey called %d times for invalid inputs, want 0", calls)
+	}
+
+	// Invalid UpdateUnderlay payloads (>16 endpoints, nil entry, oversized \x00 host,
+	// port 0, port > 65535) must be rejected before touching the store/Raft layer.
+	tooMany := make([]*rcnpb.UnderlayEndpoint, keytable.MaxUnderlayEndpointsPerPeer+1)
+	for i := range tooMany {
+		tooMany[i] = &rcnpb.UnderlayEndpoint{Host: "198.51.100.1", Port: uint32(51820 + i)}
+	}
+	underlayCases := []struct {
+		name      string
+		endpoints []*rcnpb.UnderlayEndpoint
+	}{
+		{name: "too_many_endpoints", endpoints: tooMany},
+		{name: "nil_entry", endpoints: []*rcnpb.UnderlayEndpoint{nil}},
+		{name: "empty_host", endpoints: []*rcnpb.UnderlayEndpoint{{Host: "", Port: 51820}}},
+		{name: "oversized_nul_host", endpoints: []*rcnpb.UnderlayEndpoint{{Host: string(bytes.Repeat([]byte{0x00}, 700<<10)), Port: 51820}}},
+		{name: "port_zero", endpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 0}}},
+		{name: "port_over_65535", endpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 65536}}},
+	}
+	for _, tc := range underlayCases {
+		_, err := client.UpdateUnderlay(node1Ctx, &rcnpb.UpdateUnderlayRequest{UnderlayEndpoints: tc.endpoints})
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("UpdateUnderlay(%s) code = %v (err=%v), want InvalidArgument", tc.name, got, err)
+		}
+	}
+	if calls := spy.updateUnderlayCalls.Load(); calls != 0 {
+		t.Fatalf("store.UpdateUnderlay called %d times for invalid inputs, want 0", calls)
 	}
 }

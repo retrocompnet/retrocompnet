@@ -1189,3 +1189,40 @@ func TestReaperMergeLivenessNoFalseNeglect(t *testing.T) {
 		t.Fatalf("reaperA day-60 NeglectRevoked = %v, want [1]", res.NeglectRevoked)
 	}
 }
+
+func TestHTTPScraperDisablesRedirects(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = fmt.Fprint(w, "rcn_up 1\n")
+	}))
+	t.Cleanup(targetSrv.Close)
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/metrics", http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	_, portStr, err := net.SplitHostPort(redirectSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort() error: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi(%q) error: %v", portStr, err)
+	}
+
+	scraper := reaper.HTTPScraper(redirectSrv.Client(), port)
+	peer := &rcnpb.PeerRecord{
+		NodeId: 42,
+		MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(127, 0, 0, 1)},
+	}
+	if _, err := scraper(t.Context(), peer); err == nil {
+		t.Fatal("HTTPScraper(302 redirect) = nil error, want error")
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d hits, want 0 (SSRF redirect followed)", hits)
+	}
+}

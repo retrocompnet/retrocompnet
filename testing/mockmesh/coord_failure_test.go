@@ -107,11 +107,12 @@ func startFailureSimEndpoint(
 		pqd *pqdaemon.Daemon
 	)
 	pqd, err = pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:      wgPub,
-		SelfMLKEM:      mlkemKP,
-		RotateInterval: 10 * time.Second,
-		Now:            nowFn,
-		AddrResolver:   directResolver,
+		SelfWGPub:                    wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    mlkemKP,
+		RotateInterval:               10 * time.Second,
+		Now:                          nowFn,
+		AddrResolver:                 directResolver,
 		OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 			// Best-effort sync; SetPeerPSK fails closed on revoked/expired peers.
 			_ = s.SetPeerPSK(peerWGPub, psk)

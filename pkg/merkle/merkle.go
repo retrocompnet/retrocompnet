@@ -27,7 +27,7 @@ const MerkleRootDomainContext = "rcn-merkle-root-v1"
 const (
 	leafDomainByte     byte = 0x00
 	internalDomainByte byte = 0x01
-	emptyDomainByte    byte = 0x02
+	rootDomainByte     byte = 0x02
 
 	signedRootPayloadSize = 8 + 8 + 8 + sha512.Size384 + 4
 )
@@ -83,8 +83,21 @@ type Tree struct {
 	indexByID   map[uint64]int
 }
 
+func finalizeRoot(treeHash [sha512.Size384]byte, leafCount uint32) [sha512.Size384]byte {
+	h := sha512.New384()
+	var countBuf [4]byte
+	binary.BigEndian.PutUint32(countBuf[:], leafCount)
+	// hash.Hash.Write never returns an error.
+	_, _ = h.Write([]byte{rootDomainByte})
+	_, _ = h.Write(countBuf[:])
+	_, _ = h.Write(treeHash[:])
+	var out [sha512.Size384]byte
+	h.Sum(out[:0])
+	return out
+}
+
 func emptyTreeHash() [sha512.Size384]byte {
-	return sha512.Sum384([]byte{emptyDomainByte})
+	return finalizeRoot([sha512.Size384]byte{}, 0)
 }
 
 func hashLeafBytes(canonicalPeerBytes []byte) [sha512.Size384]byte {
@@ -138,6 +151,9 @@ func buildNode(nodeIDs []uint64, leafHashes [][sha512.Size384]byte, lo, hi int) 
 }
 
 func buildTreeFromSortedPeers(epoch uint64, peers []*rcnpb.PeerRecord) (*Tree, error) {
+	if len(peers) > math.MaxUint32 {
+		return nil, ErrTooManyLeaves
+	}
 	t := &Tree{
 		epoch:     epoch,
 		indexByID: make(map[uint64]int, len(peers)),
@@ -159,7 +175,7 @@ func buildTreeFromSortedPeers(epoch uint64, peers []*rcnpb.PeerRecord) (*Tree, e
 		t.indexByID[p.NodeId] = i
 	}
 	t.root = buildNode(t.leafNodeIDs, t.leafHashes, 0, len(peers))
-	t.rootHash = t.root.hash
+	t.rootHash = finalizeRoot(t.root.hash, uint32(len(peers)))
 	return t, nil
 }
 
@@ -264,6 +280,19 @@ func canonicalPathFrames(leafIndex, leafCount int) []pathFrame {
 	return frames
 }
 
+// VerifyInclusionProofWithLeafCount verifies that peer is committed at
+// proof.LeafIndex in the canonical Merkle tree with root hash root and exact
+// leaf count expectedLeafCount.
+func VerifyInclusionProofWithLeafCount(root [sha512.Size384]byte, expectedLeafCount uint32, peer *rcnpb.PeerRecord, proof *Proof) error {
+	if proof == nil {
+		return ErrNilProof
+	}
+	if proof.LeafCount <= 0 || uint64(proof.LeafCount) != uint64(expectedLeafCount) {
+		return fmt.Errorf("%w: %w (proof=%d, expected=%d)", ErrInvalidProof, ErrLeafCountMismatch, proof.LeafCount, expectedLeafCount)
+	}
+	return VerifyInclusionProof(root, peer, proof)
+}
+
 // VerifyInclusionProof verifies that peer is committed at proof.LeafIndex in
 // the canonical Merkle tree with root hash root.
 func VerifyInclusionProof(root [sha512.Size384]byte, peer *rcnpb.PeerRecord, proof *Proof) error {
@@ -276,7 +305,7 @@ func VerifyInclusionProof(root [sha512.Size384]byte, peer *rcnpb.PeerRecord, pro
 	if peer.NodeId != proof.NodeID {
 		return fmt.Errorf("%w: peer node_id %d != proof node_id %d", ErrInvalidProof, peer.NodeId, proof.NodeID)
 	}
-	if proof.LeafCount <= 0 || proof.LeafIndex < 0 || proof.LeafIndex >= proof.LeafCount {
+	if proof.LeafCount <= 0 || proof.LeafCount > math.MaxUint32 || proof.LeafIndex < 0 || proof.LeafIndex >= proof.LeafCount {
 		return fmt.Errorf("%w: invalid leaf index %d for leaf count %d", ErrInvalidProof, proof.LeafIndex, proof.LeafCount)
 	}
 
@@ -303,7 +332,8 @@ func VerifyInclusionProof(root [sha512.Size384]byte, peer *rcnpb.PeerRecord, pro
 		}
 	}
 
-	if subtle.ConstantTimeCompare(cur[:], root[:]) != 1 {
+	gotRoot := finalizeRoot(cur, uint32(proof.LeafCount))
+	if subtle.ConstantTimeCompare(gotRoot[:], root[:]) != 1 {
 		return ErrInvalidProof
 	}
 	return nil
@@ -326,7 +356,11 @@ func (t *Tree) SubtreeHashes(depth int) map[string][sha512.Size384]byte {
 		if n == nil || d > depth {
 			return
 		}
-		out[path] = n.hash
+		if path == "" {
+			out[path] = t.rootHash
+		} else {
+			out[path] = n.hash
+		}
 		if d == depth || n.left == nil {
 			return
 		}
@@ -728,11 +762,8 @@ func reconcileFullPeerIDs(
 		if peer.NodeId != id {
 			return fmt.Errorf("%w: fetched peer node_id %d != requested %d", ErrInvalidProof, peer.NodeId, id)
 		}
-		if err := VerifyInclusionProof(smr.Root, peer, proof); err != nil {
+		if err := VerifyInclusionProofWithLeafCount(smr.Root, smr.LeafCount, peer, proof); err != nil {
 			return err
-		}
-		if proof.LeafCount != n {
-			return fmt.Errorf("%w: proof leaf count %d != expected %d", ErrInvalidProof, proof.LeafCount, n)
 		}
 		if proof.LeafIndex != idx {
 			// A cryptographically valid inclusion proof for smr.Root at a
@@ -770,16 +801,20 @@ func reconcileFullPeerIDs(
 	}
 
 	// Step 2: If root already matches, we fetched only the newly added peers.
-	if computeRangeHash(leafHashes, 0, n) == smr.Root {
+	if finalizeRoot(computeRangeHash(leafHashes, 0, n), uint32(n)) == smr.Root {
 		kt, _, err := buildKeyTableFromMap(smr, peersByID)
 		return kt, false, err
 	}
 
 	// Step 3: Top-down subtree reconciliation using verified Merkle proof
 	// sibling hashes to prune unchanged subtrees.
-	var reconcileRange func(lo, hi int, wantHash [sha512.Size384]byte) error
-	reconcileRange = func(lo, hi int, wantHash [sha512.Size384]byte) error {
-		if computeRangeHash(leafHashes, lo, hi) == wantHash {
+	var reconcileRange func(lo, hi int, wantHash [sha512.Size384]byte, finalized bool) error
+	reconcileRange = func(lo, hi int, wantHash [sha512.Size384]byte, finalized bool) error {
+		got := computeRangeHash(leafHashes, lo, hi)
+		if finalized {
+			got = finalizeRoot(got, uint32(n))
+		}
+		if got == wantHash {
 			return nil
 		}
 		if hi-lo == 1 {
@@ -808,13 +843,13 @@ func reconcileFullPeerIDs(
 			}
 		}
 
-		if err := reconcileRange(lo, mid, leftWant); err != nil {
+		if err := reconcileRange(lo, mid, leftWant, false); err != nil {
 			return err
 		}
-		return reconcileRange(mid, hi, rightWant)
+		return reconcileRange(mid, hi, rightWant, false)
 	}
 
-	if err := reconcileRange(0, n, smr.Root); err != nil {
+	if err := reconcileRange(0, n, smr.Root, true); err != nil {
 		if errors.Is(err, errFallbackToDiff) {
 			return nil, true, nil
 		}
@@ -848,7 +883,7 @@ func reconcileDiffPeerIDs(
 		if peer.NodeId != id {
 			return nil, fmt.Errorf("%w: fetched peer node_id %d != requested %d", ErrInvalidProof, peer.NodeId, id)
 		}
-		if err := VerifyInclusionProof(smr.Root, peer, proof); err != nil {
+		if err := VerifyInclusionProofWithLeafCount(smr.Root, smr.LeafCount, peer, proof); err != nil {
 			return nil, err
 		}
 		peersByID[id] = proto.Clone(peer).(*rcnpb.PeerRecord)

@@ -32,6 +32,14 @@ const (
 	// WatchKeyTableUpdates catchup before falling back to a full snapshot.
 	DefaultDeltaHistorySize = 64
 
+	// MaxUnderlayEndpointsPerPeer caps the number of underlay UDP endpoints a
+	// single peer may advertise, preventing oversized KeyTable payloads.
+	MaxUnderlayEndpointsPerPeer = keytable.MaxUnderlayEndpointsPerPeer
+
+	// DefaultMaxSubscribers bounds the number of concurrent Subscribe listeners
+	// per Store to protect against watch-stream fan-out exhaustion.
+	DefaultMaxSubscribers = 4096
+
 	firstClientHostIP uint32 = 10<<24 | 128<<16 | 0<<8 | 1
 	lastClientHostIP  uint32 = 10<<24 | 191<<16 | 255<<8 | 254
 )
@@ -57,6 +65,7 @@ var (
 	ErrMLKEMKeyInUse         = errors.New("store: mlkem_public_key is already registered by another peer")
 	ErrMLKEMKeyNotRegistered = errors.New("store: peer has not registered an ML-KEM-1024 public key")
 	ErrUsernameInUse         = errors.New("store: username is already assigned to another peer")
+	ErrTooManySubscribers    = errors.New("store: maximum concurrent subscribers reached")
 )
 
 // AllocationInfo records metadata for a single client overlay IP allocation.
@@ -134,8 +143,7 @@ type MemoryStore struct {
 	latestKT         *rcnpb.KeyTable
 	deltas           *deltaRing
 	compactBroadcast bool
-	subs             map[uint64]chan *rcnpb.SignedKeyTable
-	nextSubID        uint64
+	subs             *subscriberHub
 }
 
 // NewMemoryStore initializes a MemoryStore at epoch 0 with an empty signed
@@ -169,7 +177,7 @@ func NewMemoryStore(signer *keytable.SignerV1, leaseTTL time.Duration, now func(
 		everKeys:    make(map[[keytable.WGKeySize]byte]struct{}),
 		revoked:     make(map[[keytable.WGKeySize]byte]revocationEntry),
 		deltas:      newDeltaRing(DefaultDeltaHistorySize),
-		subs:        make(map[uint64]chan *rcnpb.SignedKeyTable),
+		subs:        newSubscriberHub(DefaultMaxSubscribers),
 	}
 
 	ts := s.now().UTC().Truncate(time.Second)
@@ -198,6 +206,13 @@ func (s *MemoryStore) SetCompactBroadcast(enabled bool) {
 	s.compactBroadcast = enabled
 }
 
+// SetMaxSubscribers overrides the maximum number of concurrent Subscribe
+// listeners allowed on this MemoryStore. Non-positive values restore
+// DefaultMaxSubscribers.
+func (s *MemoryStore) SetMaxSubscribers(limit int) {
+	s.subs.setMax(limit)
+}
+
 // EnrollNode enrolls a new node with a fresh nodeID, a never-before-used
 // WireGuard public key, and an unused management overlay IP (Step_EnrollNode).
 func (s *MemoryStore) EnrollNode(
@@ -210,6 +225,9 @@ func (s *MemoryStore) EnrollNode(
 	if nodeID == 0 {
 		return nil, ErrInvalidNodeID
 	}
+	if err := keytable.ValidateWGPublicKey(wgPubKey[:]); err != nil {
+		return nil, err
+	}
 	if !keytable.IsMgmtIP(mgmtIP) {
 		return nil, fmt.Errorf("%w: %s is not in management subnet", ErrInvalidIP, keytable.FormatIPv4(mgmtIP))
 	}
@@ -217,6 +235,13 @@ func (s *MemoryStore) EnrollNode(
 	if err != nil {
 		return nil, err
 	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,6 +275,7 @@ func (s *MemoryStore) EnrollNode(
 	s.everNodes[nodeID] = struct{}{}
 	s.everKeys[wgPubKey] = struct{}{}
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -259,6 +285,13 @@ func (s *MemoryStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 	if !keytable.IsClientIP(clientIP) {
 		return nil, fmt.Errorf("%w: %s is not in client subnet", ErrInvalidIP, keytable.FormatIPv4(clientIP))
 	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -290,6 +323,7 @@ func (s *MemoryStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 		LastEvaluatedAt: cand.ts,
 	}
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -297,6 +331,13 @@ func (s *MemoryStore) AllocateClientIP(nodeID uint64, clientIP uint32) (*rcnpb.S
 // 10.128.0.1 and assigns it to nodeID. If maxPerNode > 0 and nodeID already
 // holds at least maxPerNode client IPs, ErrQuotaExceeded is returned.
 func (s *MemoryStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (AllocationInfo, *rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -341,12 +382,20 @@ func (s *MemoryStore) AllocateNextClientIP(nodeID uint64, maxPerNode int) (Alloc
 	s.peers[nodeID] = updated
 	s.allocations[nextIP] = info
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return info, cloneSignedKeyTable(cand.signed), nil
 }
 
 // ReleaseClientIP releases a client overlay IP currently owned by nodeID
 // (Step_ReleaseClientIP).
 func (s *MemoryStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -378,6 +427,7 @@ func (s *MemoryStore) ReleaseClientIP(nodeID uint64, clientIP uint32) (*rcnpb.Si
 	s.peers[nodeID] = updated
 	delete(s.allocations, clientIP)
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -412,6 +462,13 @@ func (s *MemoryStore) EvaluateAllocationTTL(
 	clientIP uint32,
 	pktCount, pingsOK, pingsTotal uint64,
 ) (deallocated bool, nextBucketIdx int, signed *rcnpb.SignedKeyTable, err error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -447,6 +504,7 @@ func (s *MemoryStore) EvaluateAllocationTTL(
 	s.peers[info.NodeID] = updated
 	delete(s.allocations, clientIP)
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return true, 0, cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -457,6 +515,13 @@ func (s *MemoryStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 	if err != nil {
 		return nil, err
 	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -477,6 +542,7 @@ func (s *MemoryStore) UpdateUnderlay(nodeID uint64, underlays []*rcnpb.UnderlayE
 
 	s.peers[nodeID] = updated
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -488,6 +554,13 @@ func (s *MemoryStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 	if commitment == ([32]byte{}) {
 		return nil, fmt.Errorf("%w: mlkem_pubkey_sha256 commitment must be non-zero", ErrInvalidInput)
 	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -520,6 +593,7 @@ func (s *MemoryStore) SetMLKEMCommitment(nodeID uint64, commitment [32]byte) (*r
 
 	s.peers[nodeID] = updated
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -534,6 +608,13 @@ func (s *MemoryStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 		return nil, fmt.Errorf("%w: invalid ML-KEM-1024 encapsulation key: %v", ErrInvalidInput, err)
 	}
 	sum := sha256.Sum256(mlkemPubKey)
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -566,6 +647,7 @@ func (s *MemoryStore) RegisterMLKEMKey(nodeID uint64, mlkemPubKey []byte) (*rcnp
 
 	s.peers[nodeID] = updated
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -577,6 +659,13 @@ func (s *MemoryStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 			return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
 	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -604,6 +693,7 @@ func (s *MemoryStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 
 	s.peers[nodeID] = updated
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -611,6 +701,13 @@ func (s *MemoryStore) SetUsername(nodeID uint64, username string) (*rcnpb.Signed
 // IP allocations, and permanently records its WireGuard public key as revoked
 // (Step_RevokeNode).
 func (s *MemoryStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -641,12 +738,24 @@ func (s *MemoryStore) RevokeNode(nodeID uint64) (*rcnpb.SignedKeyTable, error) {
 	delete(s.peers, nodeID)
 	s.revoked[oldKey] = revocationEntry{epoch: cand.epoch, revokedAt: cand.ts}
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RotateKey atomically replaces nodeID's WireGuard public key with a fresh
 // never-before-used key and permanently revokes the previous key (Step_KeyRotate).
 func (s *MemoryStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]byte) (*rcnpb.SignedKeyTable, error) {
+	if err := keytable.ValidateWGPublicKey(newWGPubKey[:]); err != nil {
+		return nil, err
+	}
+
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -681,12 +790,20 @@ func (s *MemoryStore) RotateKey(nodeID uint64, newWGPubKey [keytable.WGKeySize]b
 	s.everKeys[newWGPubKey] = struct{}{}
 	s.revoked[oldKey] = revocationEntry{epoch: cand.epoch, revokedAt: cand.ts}
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
 // RefreshLease advances the epoch and re-signs the current peer set with a
 // fresh [now, now+leaseTTL] lease window (Step_RefreshLease).
 func (s *MemoryStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -697,6 +814,7 @@ func (s *MemoryStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 	}
 
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -706,6 +824,13 @@ func (s *MemoryStore) RefreshLease() (*rcnpb.SignedKeyTable, error) {
 // higher persisted last_seen_epoch can converge without relaxing anti-rollback.
 // Returns ErrInvalidInput if minEpoch does not strictly exceed the current epoch.
 func (s *MemoryStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) {
+	var broadcastCand *signedCandidate
+	defer func() {
+		if broadcastCand != nil {
+			s.subs.broadcast(broadcastCand.epoch, broadcastCand.signed)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -720,6 +845,7 @@ func (s *MemoryStore) BumpEpoch(minEpoch uint64) (*rcnpb.SignedKeyTable, error) 
 	}
 
 	s.commitLocked(cand)
+	broadcastCand = &cand
 	return cloneSignedKeyTable(cand.signed), nil
 }
 
@@ -728,6 +854,14 @@ func (s *MemoryStore) Latest() *rcnpb.SignedKeyTable {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneSignedKeyTable(s.latest)
+}
+
+// LatestEpoch returns the epoch of the most recently signed KeyTable in O(1)
+// without cloning or unmarshaling the protobuf payload.
+func (s *MemoryStore) LatestEpoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch
 }
 
 // DeltaSince returns a defensive copy of the signed incremental delta starting
@@ -837,42 +971,33 @@ func (s *MemoryStore) Locators() *crdt.LocatorLWWMap {
 	return s.locators
 }
 
+// TrySubscribe registers a latest-wins snapshot channel that receives newly
+// signed KeyTables on every mutation, returning ErrTooManySubscribers if the
+// store's concurrent subscriber cap has been reached.
+func (s *MemoryStore) TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error) {
+	return s.subs.trySubscribe()
+}
+
 // Subscribe registers a latest-wins snapshot channel that receives newly signed
 // KeyTables on every mutation. Callers MUST invoke the returned unsubscribe
-// function when finished to release resources.
+// function when finished to release resources. If the store's subscriber cap is
+// reached, a closed channel and no-op unsubscribe function are returned.
 func (s *MemoryStore) Subscribe() (<-chan *rcnpb.SignedKeyTable, func()) {
-	ch := make(chan *rcnpb.SignedKeyTable, 1)
+	return s.subs.subscribe()
+}
 
-	s.mu.Lock()
-	id := s.nextSubID
-	s.nextSubID++
-	s.subs[id] = ch
-	s.mu.Unlock()
-
-	var once sync.Once
-	unsubscribe := func() {
-		once.Do(func() {
-			s.mu.Lock()
-			if existing, ok := s.subs[id]; ok {
-				delete(s.subs, id)
-				close(existing)
-			}
-			s.mu.Unlock()
-		})
-	}
-	return ch, unsubscribe
+// SubscribeInternal registers a cap-exempt latest-wins snapshot channel for
+// trusted internal subsystems (such as embedded DNS sync) so external watch
+// stream floods cannot starve internal updates. Callers MUST invoke the
+// returned unsubscribe function when finished to release resources.
+func (s *MemoryStore) SubscribeInternal() (<-chan *rcnpb.SignedKeyTable, func()) {
+	return s.subs.subscribeInternal()
 }
 
 // Close closes all active subscriber channels and releases in-memory watch
 // registrations.
 func (s *MemoryStore) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for id, ch := range s.subs {
-		delete(s.subs, id)
-		close(ch)
-	}
+	s.subs.closeAll()
 	return nil
 }
 
@@ -978,7 +1103,6 @@ func (s *MemoryStore) commitLocked(c signedCandidate) {
 	s.latest = c.signed
 	s.latestKT = c.kt
 	s.deltas.put(baseEpoch, c.signedDelta)
-	broadcastSubscribers(s.subs, c.signed)
 }
 
 func validatePeerMLKEMLookupArgs(nodeID uint64, wgPubKey []byte) error {
@@ -1039,21 +1163,175 @@ func (r *deltaRing) get(baseEpoch uint64) (*rcnpb.SignedKeyTableDelta, bool) {
 	return proto.Clone(d).(*rcnpb.SignedKeyTableDelta), true
 }
 
-func broadcastSubscribers(subs map[uint64]chan *rcnpb.SignedKeyTable, signed *rcnpb.SignedKeyTable) {
-	for _, ch := range subs {
-		// Non-blocking latest-wins fan-out: replace any unread older snapshot.
+type subscriber struct {
+	mu        sync.Mutex
+	closed    bool
+	lastEpoch uint64
+	ch        chan *rcnpb.SignedKeyTable
+}
+
+func (sub *subscriber) deliver(epoch uint64, cloned *rcnpb.SignedKeyTable) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed || epoch <= sub.lastEpoch {
+		return
+	}
+	sub.lastEpoch = epoch
+	// Non-blocking latest-wins fan-out: replace any unread older snapshot
+	// without re-cloning.
+	select {
+	case sub.ch <- cloned:
+	default:
 		select {
-		case ch <- cloneSignedKeyTable(signed):
+		case <-sub.ch:
 		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- cloneSignedKeyTable(signed):
-			default:
-			}
 		}
+		select {
+		case sub.ch <- cloned:
+		default:
+		}
+	}
+}
+
+func (sub *subscriber) close() {
+	sub.mu.Lock()
+	if !sub.closed {
+		sub.closed = true
+		close(sub.ch)
+	}
+	sub.mu.Unlock()
+}
+
+type subscriberHub struct {
+	mu           sync.RWMutex
+	maxSubs      int
+	closed       bool
+	nextID       uint64
+	subs         map[uint64]*subscriber
+	internalSubs map[uint64]*subscriber
+}
+
+func newSubscriberHub(maxSubs int) *subscriberHub {
+	if maxSubs <= 0 {
+		maxSubs = DefaultMaxSubscribers
+	}
+	return &subscriberHub{
+		maxSubs:      maxSubs,
+		subs:         make(map[uint64]*subscriber),
+		internalSubs: make(map[uint64]*subscriber),
+	}
+}
+
+func (h *subscriberHub) setMax(limit int) {
+	if limit <= 0 {
+		limit = DefaultMaxSubscribers
+	}
+	h.mu.Lock()
+	h.maxSubs = limit
+	h.mu.Unlock()
+}
+
+func (h *subscriberHub) trySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		ch := make(chan *rcnpb.SignedKeyTable)
+		close(ch)
+		return ch, func() {}, nil
+	}
+	if len(h.subs) >= h.maxSubs {
+		h.mu.Unlock()
+		return nil, nil, ErrTooManySubscribers
+	}
+	id := h.nextID
+	h.nextID++
+	sub := &subscriber{ch: make(chan *rcnpb.SignedKeyTable, 1)}
+	h.subs[id] = sub
+	h.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			delete(h.subs, id)
+			h.mu.Unlock()
+			sub.close()
+		})
+	}
+	return sub.ch, unsubscribe, nil
+}
+
+func (h *subscriberHub) subscribe() (<-chan *rcnpb.SignedKeyTable, func()) {
+	ch, unsub, err := h.trySubscribe()
+	if err != nil {
+		closedCh := make(chan *rcnpb.SignedKeyTable)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	return ch, unsub
+}
+
+func (h *subscriberHub) subscribeInternal() (<-chan *rcnpb.SignedKeyTable, func()) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		ch := make(chan *rcnpb.SignedKeyTable)
+		close(ch)
+		return ch, func() {}
+	}
+	id := h.nextID
+	h.nextID++
+	sub := &subscriber{ch: make(chan *rcnpb.SignedKeyTable, 1)}
+	h.internalSubs[id] = sub
+	h.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			delete(h.internalSubs, id)
+			h.mu.Unlock()
+			sub.close()
+		})
+	}
+	return sub.ch, unsubscribe
+}
+
+func (h *subscriberHub) broadcast(epoch uint64, signed *rcnpb.SignedKeyTable) {
+	h.mu.RLock()
+	total := len(h.subs) + len(h.internalSubs)
+	if total == 0 {
+		h.mu.RUnlock()
+		return
+	}
+	targets := make([]*subscriber, 0, total)
+	for _, sub := range h.subs {
+		targets = append(targets, sub)
+	}
+	for _, sub := range h.internalSubs {
+		targets = append(targets, sub)
+	}
+	h.mu.RUnlock()
+
+	for _, sub := range targets {
+		sub.deliver(epoch, cloneSignedKeyTable(signed))
+	}
+}
+
+func (h *subscriberHub) closeAll() {
+	h.mu.Lock()
+	h.closed = true
+	subs := h.subs
+	internalSubs := h.internalSubs
+	h.subs = nil
+	h.internalSubs = nil
+	h.mu.Unlock()
+
+	for _, sub := range subs {
+		sub.close()
+	}
+	for _, sub := range internalSubs {
+		sub.close()
 	}
 }
 
@@ -1085,6 +1363,9 @@ func sortRevocations(recs []RevocationRecord) {
 func cloneUnderlays(in []*rcnpb.UnderlayEndpoint) ([]*rcnpb.UnderlayEndpoint, error) {
 	if len(in) == 0 {
 		return nil, nil
+	}
+	if len(in) > MaxUnderlayEndpointsPerPeer {
+		return nil, fmt.Errorf("%w: too many underlay endpoints (%d > %d)", ErrInvalidUnderlay, len(in), MaxUnderlayEndpointsPerPeer)
 	}
 	out := make([]*rcnpb.UnderlayEndpoint, len(in))
 	for i, u := range in {

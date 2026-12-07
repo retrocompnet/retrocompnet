@@ -372,8 +372,8 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 
 	// Execute a full suite of mutations through the leader's RaftStore.
 	var keyA, keyB [32]byte
-	keyA[0], keyA[31] = 0x11, 0xA1
-	keyB[0], keyB[31] = 0x22, 0xB2
+	keyA[0], keyA[31] = 0x11, 0x21
+	keyB[0], keyB[31] = 0x22, 0x32
 
 	if _, err := leader.raftStore.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
 		t.Fatalf("EnrollNode(101) error = %v", err)
@@ -432,7 +432,7 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 
 	// Commit additional mutations while the old leader is down.
 	var keyC [32]byte
-	keyC[0], keyC[31] = 0x33, 0xC3
+	keyC[0], keyC[31] = 0x33, 0x43
 	if _, err := newLeader.raftStore.EnrollNode(103, keyC, keytable.IPv4(10, 253, 1, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "eu-central"); err != nil {
 		t.Fatalf("EnrollNode(103) after failover error = %v", err)
 	}

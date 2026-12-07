@@ -60,7 +60,9 @@ func wgKeyForNode(nodeID uint64) [keytable.WGKeySize]byte {
 	var buf [16]byte
 	copy(buf[:8], "rcn-node")
 	binary.BigEndian.PutUint64(buf[8:], nodeID)
-	return sha256.Sum256(buf[:])
+	sum := sha256.Sum256(buf[:])
+	sum[keytable.WGKeySize-1] &= 0x7f
+	return sum
 }
 
 func mgmtIPForNode(nodeID uint64) uint32 {
@@ -947,12 +949,13 @@ func TestPQDaemonStaggeredRotationAntiHerd(t *testing.T) {
 		rotatedPeers = make(map[[keytable.WGKeySize]byte]int, peerCount)
 	)
 	daemon, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:              selfWGPub,
-		SelfMLKEM:              selfMLKEM,
-		RotateInterval:         rotateInterval,
-		StaggeredRotation:      true,
-		RotationJitterFraction: 0.15,
-		Now:                    clk.Now,
+		SelfWGPub:                    selfWGPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    selfMLKEM,
+		RotateInterval:               rotateInterval,
+		StaggeredRotation:            true,
+		RotationJitterFraction:       0.15,
+		Now:                          clk.Now,
 		SendPacket: func(peerWGPub [keytable.WGKeySize]byte, _ string, _ []byte) error {
 			rotMu.Lock()
 			rotatedPeers[peerWGPub]++

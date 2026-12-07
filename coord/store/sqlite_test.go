@@ -1691,6 +1691,304 @@ func TestUnderlayHostValidationBothBackends(t *testing.T) {
 					t.Errorf("UpdateUnderlay(invalid %+v) error = %v, want %v", ep, err, store.ErrInvalidUnderlay)
 				}
 			}
+
+			// Exactly MaxUnderlayEndpointsPerPeer (16) succeeds; 17 fails with ErrInvalidUnderlay.
+			maxUnderlays := make([]*rcnpb.UnderlayEndpoint, store.MaxUnderlayEndpointsPerPeer)
+			for i := range maxUnderlays {
+				maxUnderlays[i] = &rcnpb.UnderlayEndpoint{Host: "198.51.100.1", Port: uint32(51820 + i)}
+			}
+			if _, err := st.UpdateUnderlay(1, maxUnderlays); err != nil {
+				t.Errorf("UpdateUnderlay(%d endpoints) error = %v, want nil", len(maxUnderlays), err)
+			}
+			tooManyUnderlays := append(maxUnderlays, &rcnpb.UnderlayEndpoint{Host: "198.51.100.1", Port: 52000})
+			if _, err := st.UpdateUnderlay(1, tooManyUnderlays); !errors.Is(err, store.ErrInvalidUnderlay) {
+				t.Errorf("UpdateUnderlay(%d endpoints) error = %v, want %v", len(tooManyUnderlays), err, store.ErrInvalidUnderlay)
+			}
+			if _, err := st.EnrollNode(2, testWGKey(78), keytable.IPv4(10, 253, 7, 2), tooManyUnderlays, "us-east"); !errors.Is(err, store.ErrInvalidUnderlay) {
+				t.Errorf("EnrollNode(%d endpoints) error = %v, want %v", len(tooManyUnderlays), err, store.ErrInvalidUnderlay)
+			}
 		})
+	}
+}
+
+func TestSubscriberCapAndConcurrentBroadcastBothBackends(t *testing.T) {
+	t.Parallel()
+
+	type subCapStore interface {
+		store.Store
+		SetMaxSubscribers(limit int)
+		TrySubscribe() (<-chan *rcnpb.SignedKeyTable, func(), error)
+	}
+
+	backends := []struct {
+		name string
+		make func(t *testing.T) subCapStore
+	}{
+		{
+			name: "memory",
+			make: func(t *testing.T) subCapStore {
+				st, _, _ := newTestStore(t)
+				t.Cleanup(func() { _ = st.Close() })
+				return st
+			},
+		},
+		{
+			name: "sqlite",
+			make: func(t *testing.T) subCapStore {
+				st, _, _, _, _ := newTestSQLiteStore(t)
+				return st
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			st := b.make(t)
+			st.SetMaxSubscribers(2)
+
+			ch1, unsub1, err := st.TrySubscribe()
+			if err != nil {
+				t.Fatalf("TrySubscribe(1) error: %v", err)
+			}
+			ch2, unsub2, err := st.TrySubscribe()
+			if err != nil {
+				t.Fatalf("TrySubscribe(2) error: %v", err)
+			}
+			if _, _, err := st.TrySubscribe(); !errors.Is(err, store.ErrTooManySubscribers) {
+				t.Fatalf("TrySubscribe(3) error = %v, want %v", err, store.ErrTooManySubscribers)
+			}
+
+			// Subscribe() rejects cleanly by returning an immediately closed channel.
+			rejectedCh, rejectedUnsub := st.Subscribe()
+			if _, ok := <-rejectedCh; ok {
+				t.Fatal("Subscribe() over cap returned open channel, want closed")
+			}
+			rejectedUnsub()
+
+			// Unsubscribing frees a slot.
+			unsub1()
+			if _, ok := <-ch1; ok {
+				t.Fatal("unsubscribed ch1 still open")
+			}
+			ch3, unsub3, err := st.TrySubscribe()
+			if err != nil {
+				t.Fatalf("TrySubscribe(after unsub) error: %v", err)
+			}
+
+			// Concurrent broadcasts + unsubscribes must remain race-free and panic-free.
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					if _, err := st.RefreshLease(); err != nil {
+						t.Errorf("RefreshLease() error: %v", err)
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Millisecond)
+				unsub2()
+				for range ch3 {
+					// Drain until closed.
+					break
+				}
+				unsub3()
+			}()
+			wg.Wait()
+			_ = ch2
+		})
+	}
+}
+
+func TestSQLiteBeginImmediateConcurrentWritersAndReadOnlySnapshots(t *testing.T) {
+	t.Parallel()
+
+	st1, dbPath, signer, _, clk := newTestSQLiteStore(t)
+	st2, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, clk.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(second handle) error: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	// Enroll one node so concurrent ListAllocations and ListPeers have data.
+	if _, err := st1.EnrollNode(1, testWGKey(91), keytable.IPv4(10, 253, 9, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := uint64(2); i <= 6; i++ {
+			if _, err := st1.EnrollNode(i, testWGKey(byte(100+i)), keytable.IPv4(10, 253, 9, byte(i)), nil, "us-east"); err != nil {
+				t.Errorf("st1.EnrollNode(%d) error: %v", i, err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			if _, _, err := st2.AllocateNextClientIP(1, 32); err != nil {
+				t.Errorf("st2.AllocateNextClientIP(1) error: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			if _, err := st1.ListPeers(); err != nil {
+				t.Errorf("st1.ListPeers() error: %v", err)
+				return
+			}
+			if _, err := st2.ListAllocations(1); err != nil {
+				t.Errorf("st2.ListAllocations(1) error: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	allocs, err := st1.ListAllocations(1)
+	if err != nil {
+		t.Fatalf("ListAllocations(1) error: %v", err)
+	}
+	if len(allocs) != 5 {
+		t.Fatalf("ListAllocations(1) len = %d, want 5", len(allocs))
+	}
+}
+
+func TestSQLiteEnrollNodeFullAtomicSingleEpochAndRollback(t *testing.T) {
+	t.Parallel()
+
+	st, _, _, verifier, clk := newTestSQLiteStore(t)
+
+	dk1, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(1) error: %v", err)
+	}
+	dk2, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024(2) error: %v", err)
+	}
+	commit1 := sha256.Sum256(dk1.EncapsulationKey().Bytes())
+	commit2 := sha256.Sum256(dk2.EncapsulationKey().Bytes())
+
+	clientIP1 := keytable.IPv4(10, 128, 10, 1)
+	clientIP2 := keytable.IPv4(10, 128, 10, 2)
+
+	// Atomic full enrollment advances epoch by exactly 1 and persists all fields.
+	skt1, err := st.EnrollNodeFull(
+		1,
+		testWGKey(61),
+		keytable.IPv4(10, 253, 20, 1),
+		[]*rcnpb.UnderlayEndpoint{{Host: "198.51.100.21", Port: 51820}},
+		[]uint32{clientIP1, clientIP2},
+		"us-east",
+		commit1[:],
+		"alice",
+	)
+	if err != nil {
+		t.Fatalf("EnrollNodeFull(1) error: %v", err)
+	}
+	if got := st.LatestEpoch(); got != 1 {
+		t.Fatalf("LatestEpoch() after EnrollNodeFull(1) = %d, want 1", got)
+	}
+	kt1, err := verifier.VerifySignedKeyTable(skt1, clk.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(1) error: %v", err)
+	}
+	if kt1.Epoch != 1 || len(kt1.Peers) != 1 {
+		t.Fatalf("kt1 = (epoch=%d peers=%d), want (1, 1)", kt1.Epoch, len(kt1.Peers))
+	}
+	p1 := kt1.Peers[0]
+	if p1.NodeId != 1 || p1.Username != "alice" || !bytes.Equal(p1.MlkemPubkeySha256, commit1[:]) || len(p1.ClientIps) != 2 {
+		t.Fatalf("peer 1 mismatch: %+v", p1)
+	}
+
+	// Duplicate ML-KEM commitment must roll back completely (zero partial state, epoch stays 1).
+	clientIP3 := keytable.IPv4(10, 128, 10, 3)
+	if _, err := st.EnrollNodeFull(
+		2,
+		testWGKey(62),
+		keytable.IPv4(10, 253, 20, 2),
+		nil,
+		[]uint32{clientIP3},
+		"us-west",
+		commit1[:],
+		"bob",
+	); !errors.Is(err, store.ErrCommitmentInUse) {
+		t.Fatalf("EnrollNodeFull(dup commit) err = %v, want %v", err, store.ErrCommitmentInUse)
+	}
+
+	// Duplicate username must roll back completely (zero partial state, epoch stays 1).
+	if _, err := st.EnrollNodeFull(
+		2,
+		testWGKey(62),
+		keytable.IPv4(10, 253, 20, 2),
+		nil,
+		[]uint32{clientIP3},
+		"us-west",
+		commit2[:],
+		"alice",
+	); !errors.Is(err, store.ErrUsernameInUse) {
+		t.Fatalf("EnrollNodeFull(dup username) err = %v, want %v", err, store.ErrUsernameInUse)
+	}
+
+	// Duplicate in-use client IP must roll back completely.
+	if _, err := st.EnrollNodeFull(
+		2,
+		testWGKey(62),
+		keytable.IPv4(10, 253, 20, 2),
+		nil,
+		[]uint32{clientIP1},
+		"us-west",
+		commit2[:],
+		"bob",
+	); !errors.Is(err, store.ErrIPInUse) {
+		t.Fatalf("EnrollNodeFull(dup client IP) err = %v, want %v", err, store.ErrIPInUse)
+	}
+
+	if got := st.LatestEpoch(); got != 1 {
+		t.Fatalf("LatestEpoch() after rejected EnrollNodeFull calls = %d, want 1", got)
+	}
+	peers, err := st.ListPeers()
+	if err != nil {
+		t.Fatalf("ListPeers() error: %v", err)
+	}
+	if len(peers) != 1 || peers[0].NodeId != 1 {
+		t.Fatalf("peers after rejected EnrollNodeFull = %+v, want only node 1", peers)
+	}
+
+	// Retrying node 2 with the SAME nodeID, WG key, mgmtIP, and clientIP3 must
+	// succeed in a single epoch (proving ever_nodes, ever_keys, and allocations
+	// were not polluted by the rolled-back attempts).
+	skt2, err := st.EnrollNodeFull(
+		2,
+		testWGKey(62),
+		keytable.IPv4(10, 253, 20, 2),
+		nil,
+		[]uint32{clientIP3},
+		"us-west",
+		commit2[:],
+		"bob",
+	)
+	if err != nil {
+		t.Fatalf("EnrollNodeFull(2 retry) error: %v", err)
+	}
+	if got := st.LatestEpoch(); got != 2 {
+		t.Fatalf("LatestEpoch() after EnrollNodeFull(2) = %d, want 2", got)
+	}
+	kt2, err := verifier.VerifySignedKeyTable(skt2, clk.Now(), 1)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(2) error: %v", err)
+	}
+	if kt2.Epoch != 2 || len(kt2.Peers) != 2 || kt2.Peers[1].Username != "bob" || !bytes.Equal(kt2.Peers[1].MlkemPubkeySha256, commit2[:]) {
+		t.Fatalf("kt2 mismatch: epoch=%d peers=%+v", kt2.Epoch, kt2.Peers)
 	}
 }

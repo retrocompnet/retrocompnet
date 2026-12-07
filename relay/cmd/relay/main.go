@@ -30,28 +30,17 @@ import (
 	"retrocomp.network/relay"
 )
 
-var (
-	listenAddr         = flag.String("listen", ":51820", "UDP listen address for blind encrypted WireGuard relay")
-	stunListenAddr     = flag.String("stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
-	coordAddr          = flag.String("coord-addr", "", "optional coordination server gRPC address for public-key allowlist sync")
-	coordPubFile       = flag.String("coord-pub-file", "", "optional pinned CRYPTO_SUITE_VERSION_V1 public key file for allowlist verification")
-	coordTLSCA         = flag.String("coord-tls-ca", "", "optional PEM CA certificate file for verifying the coordination server over TLS 1.3")
-	coordTLSServerName = flag.String("coord-tls-server-name", "", "optional TLS SNI server name override when dialing the coordination server")
-	coordInsecure      = flag.Bool("coord-insecure", false, "use plaintext gRPC instead of TLS 1.3 when dialing the coordination server (local dev/testing only)")
-	peerTTL            = flag.Duration("peer-ttl", relay.DefaultPeerTTL, "idle expiration TTL for registered peer UDP mappings")
-	maxPeers           = flag.Int("max-peers", relay.DefaultMaxPeers, "maximum number of simultaneously registered peer mappings")
-)
-
 type config struct {
-	listenAddr         string
-	stunListenAddr     string
-	coordAddr          string
-	coordPubFile       string
-	coordTLSCA         string
-	coordTLSServerName string
-	coordInsecure      bool
-	peerTTL            time.Duration
-	maxPeers           int
+	listenAddr                string
+	stunListenAddr            string
+	coordAddr                 string
+	coordPubFile              string
+	allowUnauthenticatedPeers bool
+	coordTLSCA                string
+	coordTLSServerName        string
+	coordInsecure             bool
+	peerTTL                   time.Duration
+	maxPeers                  int
 
 	// Optional hooks for in-process testing.
 	relayAddrReady chan<- string
@@ -60,24 +49,43 @@ type config struct {
 	filterReady    chan<- *relay.KeyTableFilter
 }
 
-func main() {
-	flag.Parse()
+func parseFlags(args []string) (config, error) {
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	var cfg config
+	fs.StringVar(&cfg.listenAddr, "listen", ":51820", "UDP listen address for blind encrypted WireGuard relay")
+	fs.StringVar(&cfg.stunListenAddr, "stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	fs.StringVar(&cfg.coordAddr, "coord-addr", "", "coordination server gRPC address for public-key allowlist sync (required unless --allow-unauthenticated-peers is set)")
+	fs.StringVar(&cfg.coordPubFile, "coord-pub-file", "", "pinned CRYPTO_SUITE_VERSION_V1 public key file for allowlist verification (required with --coord-addr)")
+	fs.BoolVar(&cfg.allowUnauthenticatedPeers, "allow-unauthenticated-peers", false, "disable coordination allowlist enforcement and accept any WireGuard public key (local dev/testing only)")
+	fs.StringVar(&cfg.coordTLSCA, "coord-tls-ca", "", "optional PEM CA certificate file for verifying the coordination server over TLS 1.3")
+	fs.StringVar(&cfg.coordTLSServerName, "coord-tls-server-name", "", "optional TLS SNI server name override when dialing the coordination server")
+	fs.BoolVar(&cfg.coordInsecure, "coord-insecure", false, "use plaintext gRPC instead of TLS 1.3 when dialing the coordination server (local dev/testing only)")
+	fs.DurationVar(&cfg.peerTTL, "peer-ttl", relay.DefaultPeerTTL, "idle expiration TTL for registered peer UDP mappings")
+	fs.IntVar(&cfg.maxPeers, "max-peers", relay.DefaultMaxPeers, "maximum number of simultaneously registered peer mappings")
 
+	if err := fs.Parse(args); err != nil {
+		return config{}, err
+	}
+	if fs.NArg() != 0 {
+		return config{}, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
+	}
+	return cfg, nil
+}
+
+func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg, err := parseFlags(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		logger.Error("invalid command-line flags", "err", err)
+		os.Exit(2)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	cfg := config{
-		listenAddr:         *listenAddr,
-		stunListenAddr:     *stunListenAddr,
-		coordAddr:          *coordAddr,
-		coordPubFile:       *coordPubFile,
-		coordTLSCA:         *coordTLSCA,
-		coordTLSServerName: *coordTLSServerName,
-		coordInsecure:      *coordInsecure,
-		peerTTL:            *peerTTL,
-		maxPeers:           *maxPeers,
-	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("blind relay exited with error", "err", err)
 		os.Exit(1)
@@ -94,8 +102,14 @@ func validateConfig(cfg config) error {
 	if cfg.maxPeers <= 0 {
 		return fmt.Errorf("max-peers must be positive, got %d", cfg.maxPeers)
 	}
+	if cfg.allowUnauthenticatedPeers && (cfg.coordAddr != "" || cfg.coordPubFile != "") {
+		return errors.New("allow-unauthenticated-peers cannot be combined with coord-addr or coord-pub-file")
+	}
 	if (cfg.coordAddr == "") != (cfg.coordPubFile == "") {
 		return errors.New("coord-addr and coord-pub-file must both be set or both be empty")
+	}
+	if cfg.coordAddr == "" && !cfg.allowUnauthenticatedPeers {
+		return errors.New("coord-addr and coord-pub-file are required unless --allow-unauthenticated-peers is set")
 	}
 	if cfg.coordInsecure && (cfg.coordTLSCA != "" || cfg.coordTLSServerName != "") {
 		return errors.New("coord-insecure cannot be combined with coord-tls-ca or coord-tls-server-name")
@@ -233,6 +247,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			"coord_pub_file", cfg.coordPubFile,
 			"coord_insecure", cfg.coordInsecure,
 		)
+	} else {
+		logger.Warn("running blind relay without peer allowlist enforcement (--allow-unauthenticated-peers)")
 	}
 
 	watchWG.Add(1)
@@ -299,6 +315,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		"dropped_unauthorized", stats.DroppedUnauthorized,
 		"dropped_unknown_dest", stats.DroppedUnknownDest,
 		"dropped_peer_limit", stats.DroppedPeerLimit,
+		"dropped_rate_limited", stats.DroppedRateLimited,
 	)
 	if stunSrv != nil {
 		logger.Info("embedded STUN server stopped",

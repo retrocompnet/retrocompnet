@@ -89,7 +89,9 @@ func NewKeyPairFromSeed(seed []byte) (*KeyPair, error) {
 // Seed returns the 64-byte secret decapsulation seed in FIPS 203 "d || z" form.
 func (k *KeyPair) Seed() [MLKEM1024SeedSize]byte {
 	var out [MLKEM1024SeedSize]byte
-	copy(out[:], k.dk.Bytes())
+	dkBytes := k.dk.Bytes()
+	defer clear(dkBytes)
+	copy(out[:], dkBytes)
 	return out
 }
 
@@ -181,7 +183,9 @@ func Respond(
 	if err != nil {
 		return nil, [PSKSize]byte{}, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
 	}
+	defer clear(ssFromPeer)
 	ssToPeer, ct := peerEK.Encapsulate()
+	defer clear(ssToPeer)
 	psk, err = DerivePairwisePSK(selfID, peerID, ssToPeer, ssFromPeer, epoch)
 	if err != nil {
 		return nil, [PSKSize]byte{}, err
@@ -212,6 +216,7 @@ func Finalize(
 	if err != nil {
 		return [PSKSize]byte{}, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
 	}
+	defer clear(ssFromPeer)
 	return DerivePairwisePSK(selfID, peerID, initiatorSS, ssFromPeer, epoch)
 }
 
@@ -248,6 +253,7 @@ func DerivePairwisePSK(
 	}
 
 	var ikm [2 * mlkem.SharedKeySize]byte
+	defer clear(ikm[:])
 	copy(ikm[:mlkem.SharedKeySize], ssLowToHigh)
 	copy(ikm[mlkem.SharedKeySize:], ssHighToLow)
 
@@ -264,6 +270,7 @@ func DerivePairwisePSK(
 	if err != nil {
 		return [PSKSize]byte{}, fmt.Errorf("derive pairwise PSK: %w", err)
 	}
+	defer clear(derived)
 	var psk [PSKSize]byte
 	copy(psk[:], derived)
 	return psk, nil

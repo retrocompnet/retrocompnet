@@ -44,34 +44,45 @@ import (
 )
 
 var (
-	fuzzSigner      *keytable.SignerV1
-	fuzzVerifier    *keytable.Verifier
-	fuzzSampleKT    *rcnpb.KeyTable
-	fuzzKeyFileFD   int = -1
-	fuzzKeyFilePath string
-	fuzzKeyRTPath   string
+	fuzzSigner        *keytable.SignerV1
+	fuzzVerifier      *keytable.Verifier
+	fuzzSampleKT      *rcnpb.KeyTable
+	fuzzKeyFileFD     int = -1
+	keyFileScratchDir string
+	fuzzKeyFilePath   string
+	fuzzKeyRTPath     string
 )
 
 func initKeyFileScratch() {
-	tmpDir := os.TempDir()
+	var scratchDir string
 	if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
-		// Prefer tmpfs /dev/shm for zero-disk-I/O round-trip tests.
-		probe := filepath.Join("/dev/shm", fmt.Sprintf(".rcn-afl-probe-%d", os.Getpid()))
-		if f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600); err == nil {
-			_ = f.Close()
-			_ = os.Remove(probe)
-			tmpDir = "/dev/shm"
+		// Prefer a private 0700 directory in tmpfs /dev/shm for zero-disk-I/O
+		// round-trip tests without predictable filenames.
+		if dir, err := os.MkdirTemp("/dev/shm", "rcn-afl-*"); err == nil {
+			scratchDir = dir
 		}
 	}
+	if scratchDir == "" {
+		dir, err := os.MkdirTemp(os.TempDir(), "rcn-afl-*")
+		if err != nil {
+			panic(fmt.Sprintf("create private AFL scratch directory: %v", err))
+		}
+		scratchDir = dir
+	}
+	if err := os.Chmod(scratchDir, 0o700); err != nil {
+		_ = os.RemoveAll(scratchDir)
+		panic(fmt.Sprintf("chmod private AFL scratch directory %q: %v", scratchDir, err))
+	}
 
-	fuzzKeyRTPath = filepath.Join(tmpDir, fmt.Sprintf(".rcn-afl-keyrt-%d.json", os.Getpid()))
+	keyFileScratchDir = scratchDir
+	fuzzKeyRTPath = filepath.Join(scratchDir, "keyrt.json")
 
 	if fd := int(C.rcn_create_memfd()); fd >= 0 {
 		fuzzKeyFileFD = fd
 		fuzzKeyFilePath = fmt.Sprintf("/proc/self/fd/%d", fd)
 		return
 	}
-	fuzzKeyFilePath = filepath.Join(tmpDir, fmt.Sprintf(".rcn-afl-keyin-%d.json", os.Getpid()))
+	fuzzKeyFilePath = filepath.Join(scratchDir, "keyin.json")
 }
 
 func writeFuzzKeyFileInput(raw []byte) error {
@@ -101,6 +112,8 @@ func init() {
 	// Warm up one-time protobuf descriptor/reflection and crypto sync.Once
 	// initialization before AFL++ calibration begins, so AFL++ does not mark
 	// lazy-init blocks as unstable coverage bytes.
+	sampleWGKey := make([]byte, keytable.WGKeySize)
+	sampleWGKey[0] = 9 // canonical X25519 basepoint (non-low-order)
 	fuzzSampleKT = &rcnpb.KeyTable{
 		Epoch:         fuzzLastSeenEpoch + 1,
 		IssuedAtUnix:  fuzzFixedNowUnix,
@@ -109,7 +122,7 @@ func init() {
 		Peers: []*rcnpb.PeerRecord{
 			{
 				NodeId:      1,
-				WgPublicKey: make([]byte, keytable.WGKeySize),
+				WgPublicKey: sampleWGKey,
 				MgmtIp:      &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
 				ClientIps:   []*rcnpb.Ipv4Address{{Address: keytable.IPv4(10, 128, 0, 1)}},
 				UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{
@@ -156,6 +169,20 @@ func RCNFuzzInitKeyFile() {
 		_, _ = keytable.LoadPublicKeyV1(fuzzKeyRTPath)
 		_ = os.Remove(fuzzKeyRTPath)
 	}
+}
+
+//export RCNFuzzCleanupKeyFile
+func RCNFuzzCleanupKeyFile() {
+	if fuzzKeyFileFD >= 0 {
+		_ = syscall.Close(fuzzKeyFileFD)
+		fuzzKeyFileFD = -1
+	}
+	if keyFileScratchDir != "" {
+		_ = os.RemoveAll(keyFileScratchDir)
+		keyFileScratchDir = ""
+	}
+	fuzzKeyFilePath = ""
+	fuzzKeyRTPath = ""
 }
 
 func abortOnPanic() {

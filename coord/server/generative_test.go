@@ -92,6 +92,7 @@ func TestGenerativeGRPCMultiClient(t *testing.T) {
 		metadataNodeAuth{},
 		server.WithMaxAllocationsPerNode(quota),
 		server.WithClock(clk.Now),
+		server.WithRotateKeyMinInterval(0),
 	)
 	if err != nil {
 		t.Fatalf("seed=%d server.New() error: %v", seed, err)

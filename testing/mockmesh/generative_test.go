@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"retrocomp.network/coord/server"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/testing/mockmesh"
@@ -35,12 +38,14 @@ func genSeed(t *testing.T) uint64 {
 }
 
 type meshModelNode struct {
-	node      *mockmesh.MockNode
-	nodeID    uint64
-	mgmtIP    uint32
-	clientIPs []uint32
-	active    bool
-	connected bool
+	node          *mockmesh.MockNode
+	nodeID        uint64
+	mgmtIP        uint32
+	clientIPs     []uint32
+	active        bool
+	connected     bool
+	hasRotated    bool
+	lastRotatedAt time.Time
 }
 
 type revokedKeyRecord struct {
@@ -384,10 +389,20 @@ func TestGenerativeMultiNodeMockMesh(t *testing.T) {
 			newKey := freshMeshKey(seed, nextKeySeq)
 			nextKeySeq++
 			revTime := mesh.Now()
+			rateLimited := target.hasRotated && revTime.Sub(target.lastRotatedAt) < server.DefaultRotateKeyMinInterval
 			skt, err := target.node.RotateKey(ctx, newKey)
+			if rateLimited {
+				if status.Code(err) != codes.ResourceExhausted {
+					t.Fatalf("seed=%d step=%d node %d rate-limited RotateKey() code = %v (err=%v), want ResourceExhausted",
+						seed, step, target.nodeID, status.Code(err), err)
+				}
+				break
+			}
 			if err != nil {
 				t.Fatalf("seed=%d step=%d node %d RotateKey() error: %v", seed, step, target.nodeID, err)
 			}
+			target.hasRotated = true
+			target.lastRotatedAt = revTime
 			revEp := recordTable(step, skt)
 			revokedKeys = append(revokedKeys, revokedKeyRecord{
 				pubKey:    oldKey,

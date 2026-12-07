@@ -9,9 +9,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"math"
+	"math/big"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -735,17 +742,9 @@ func TestSignAndVerifyRoundTripAndAttacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal badSuiteKT: %v", err)
 	}
-	h := sha512.New384()
-	_, _ = h.Write([]byte(keytable.V1DomainContext)) // hash.Hash.Write never fails
-	_, _ = h.Write([]byte{0x00})                     // hash.Hash.Write never fails
-	_, _ = h.Write(innerMismatchPayload)             // hash.Hash.Write never fails
-	ecdsaRawSig, err := ecdsa.SignASN1(rand.Reader, ecdsaPriv, h.Sum(nil))
+	ecdsaRawSig, mldsaRawSig, err := rawSigner.SignPayloadV1(keytable.V1DomainContext, innerMismatchPayload)
 	if err != nil {
-		t.Fatalf("sign raw ECDSA: %v", err)
-	}
-	mldsaRawSig, err := mldsaPriv.Sign(rand.Reader, innerMismatchPayload, &mldsa.Options{Context: keytable.V1DomainContext})
-	if err != nil {
-		t.Fatalf("sign raw ML-DSA: %v", err)
+		t.Fatalf("sign raw payload: %v", err)
 	}
 	innerMismatchEnv := &rcnpb.SignedKeyTable{
 		CanonicalPayload: innerMismatchPayload,
@@ -1194,5 +1193,381 @@ func TestSignAndVerifyPayloadV1_DomainSeparation(t *testing.T) {
 	}
 	if _, err := verifier.VerifySignedKeyTable(forgedSKT, baseTime, 0); !errors.Is(err, keytable.ErrInvalidSignature) {
 		t.Errorf("VerifySignedKeyTable(ota-domain sigs) error = %v, want %v", err, keytable.ErrInvalidSignature)
+	}
+}
+
+func TestSignAndVerifyPayloadV1_CanonicalLowSAndDER(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("authority-lows-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	const domain = "rcn-lows-test-v1"
+	payload := []byte("canonical-low-s-payload")
+	p384N := elliptic.P384().Params().N
+	p384HalfN := new(big.Int).Rsh(p384N, 1)
+
+	type asn1Sig struct {
+		R, S *big.Int
+	}
+
+	// Sign repeatedly to verify SignPayloadV1 always emits canonical low-S DER.
+	var validECDSA, validMLDSA []byte
+	for i := range 20 {
+		ecdsaSig, mldsaSig, err := signer.SignPayloadV1(domain, payload)
+		if err != nil {
+			t.Fatalf("SignPayloadV1(iter=%d) error: %v", i, err)
+		}
+		var parsed asn1Sig
+		rest, err := asn1.Unmarshal(ecdsaSig, &parsed)
+		if err != nil || len(rest) != 0 {
+			t.Fatalf("iter=%d asn1.Unmarshal() failed: err=%v rest=%d", i, err, len(rest))
+		}
+		if parsed.S.Sign() <= 0 || parsed.S.Cmp(p384HalfN) > 0 {
+			t.Fatalf("iter=%d SignPayloadV1 emitted high-S signature: s=%x > halfN=%x", i, parsed.S, p384HalfN)
+		}
+		if err := verifier.VerifyPayloadV1(domain, signer.KeyID(), payload, ecdsaSig, mldsaSig); err != nil {
+			t.Fatalf("iter=%d VerifyPayloadV1(valid) error: %v", i, err)
+		}
+		validECDSA, validMLDSA = ecdsaSig, mldsaSig
+	}
+
+	var parsed asn1Sig
+	if _, err := asn1.Unmarshal(validECDSA, &parsed); err != nil {
+		t.Fatalf("asn1.Unmarshal(validECDSA) error: %v", err)
+	}
+
+	// Malleate (r, s) -> (r, n - s): cryptographically valid to raw ecdsa.VerifyASN1,
+	// but MUST be rejected by VerifyPayloadV1.
+	highS := new(big.Int).Sub(p384N, parsed.S)
+	malleatedSig, err := asn1.Marshal(asn1Sig{R: parsed.R, S: highS})
+	if err != nil {
+		t.Fatalf("asn1.Marshal(high-S) error: %v", err)
+	}
+
+	h := sha512.New384()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write([]byte{0x00})
+	_, _ = h.Write(payload)
+	if !ecdsa.VerifyASN1(signer.PublicKeyV1().ECDSA, h.Sum(nil), malleatedSig) {
+		t.Fatal("sanity check failed: raw ecdsa.VerifyASN1 did not accept malleated (r, n-s) signature")
+	}
+	if err := verifier.VerifyPayloadV1(domain, signer.KeyID(), payload, malleatedSig, validMLDSA); !errors.Is(err, keytable.ErrInvalidSignature) {
+		t.Errorf("VerifyPayloadV1(malleated high-S) error = %v, want %v", err, keytable.ErrInvalidSignature)
+	}
+
+	// Zero and out-of-range r/s values must be rejected.
+	zeroR, _ := asn1.Marshal(asn1Sig{R: big.NewInt(0), S: parsed.S})
+	zeroS, _ := asn1.Marshal(asn1Sig{R: parsed.R, S: big.NewInt(0)})
+	outOfRangeR, _ := asn1.Marshal(asn1Sig{R: new(big.Int).Set(p384N), S: parsed.S})
+	outOfRangeS, _ := asn1.Marshal(asn1Sig{R: parsed.R, S: new(big.Int).Set(p384N)})
+
+	// Non-canonical DER: trailing byte after valid SEQUENCE.
+	trailingByte := append(append([]byte(nil), validECDSA...), 0x00)
+
+	// Non-canonical DER: long-form length encoding (0x81 <len>) for outer SEQUENCE.
+	nonMinimalSeqLen := make([]byte, 0, len(validECDSA)+1)
+	nonMinimalSeqLen = append(nonMinimalSeqLen, validECDSA[0], 0x81, validECDSA[1])
+	nonMinimalSeqLen = append(nonMinimalSeqLen, validECDSA[2:]...)
+
+	// Non-canonical DER: redundant leading 0x00 padding byte on integer R.
+	rLen := int(validECDSA[3])
+	paddedR := make([]byte, 0, len(validECDSA)+1)
+	paddedR = append(paddedR, 0x30, byte(int(validECDSA[1])+1), 0x02, byte(rLen+1), 0x00)
+	paddedR = append(paddedR, validECDSA[4:]...)
+
+	for _, tc := range []struct {
+		name string
+		sig  []byte
+	}{
+		{"zero_r", zeroR},
+		{"zero_s", zeroS},
+		{"r_eq_n", outOfRangeR},
+		{"s_eq_n", outOfRangeS},
+		{"trailing_byte", trailingByte},
+		{"non_minimal_seq_len", nonMinimalSeqLen},
+		{"redundant_leading_zero_r", paddedR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := verifier.VerifyPayloadV1(domain, signer.KeyID(), payload, tc.sig, validMLDSA); !errors.Is(err, keytable.ErrInvalidSignature) {
+				t.Errorf("VerifyPayloadV1(%s) error = %v, want %v", tc.name, err, keytable.ErrInvalidSignature)
+			}
+		})
+	}
+}
+
+func TestSignAndVerifyPayloadV1_RejectsNULInDomain(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("authority-nul-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	payload := []byte("payload")
+	validECDSA, validMLDSA, err := signer.SignPayloadV1("rcn-valid-v1", payload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(valid) error: %v", err)
+	}
+
+	for _, badDomain := range []string{"\x00", "rcn\x00v1", "rcn-v1\x00", "\x00rcn-v1"} {
+		if _, _, err := signer.SignPayloadV1(badDomain, payload); !errors.Is(err, keytable.ErrInvalidDomain) {
+			t.Errorf("SignPayloadV1(%q) error = %v, want %v", badDomain, err, keytable.ErrInvalidDomain)
+		}
+		if err := verifier.VerifyPayloadV1(badDomain, signer.KeyID(), payload, validECDSA, validMLDSA); !errors.Is(err, keytable.ErrInvalidDomain) {
+			t.Errorf("VerifyPayloadV1(%q) error = %v, want %v", badDomain, err, keytable.ErrInvalidDomain)
+		}
+	}
+}
+
+func TestLoadKeyFilesRejectOversized(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	oversized := bytes.Repeat([]byte("A"), keytable.MaxKeyFileBytes+1)
+
+	signerPath := filepath.Join(dir, "oversized.key.json")
+	if err := os.WriteFile(signerPath, oversized, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(signer) error: %v", err)
+	}
+	if _, err := keytable.LoadSignerV1(signerPath); !errors.Is(err, keytable.ErrKeyFileTooLarge) || !errors.Is(err, keytable.ErrInvalidKey) {
+		t.Errorf("LoadSignerV1(oversized) error = %v, want ErrKeyFileTooLarge & ErrInvalidKey", err)
+	}
+
+	pubPath := filepath.Join(dir, "oversized.pub.json")
+	if err := os.WriteFile(pubPath, oversized, 0o644); err != nil {
+		t.Fatalf("os.WriteFile(pub) error: %v", err)
+	}
+	if _, err := keytable.LoadPublicKeyV1(pubPath); !errors.Is(err, keytable.ErrKeyFileTooLarge) || !errors.Is(err, keytable.ErrInvalidKey) {
+		t.Errorf("LoadPublicKeyV1(oversized) error = %v, want ErrKeyFileTooLarge & ErrInvalidKey", err)
+	}
+}
+
+func TestSignerV1FileStrictJSONAndPEMStringFormat(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	signer, err := keytable.GenerateSignerV1("strict-json-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	keyPath := filepath.Join(dir, "signer.key.json")
+	if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile() error: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(saved signer) error: %v", err)
+	}
+	pemVal, ok := parsed["ecdsa_private_pem"].(string)
+	if !ok || !strings.HasPrefix(pemVal, "-----BEGIN PRIVATE KEY-----\n") {
+		t.Fatalf("on-disk ecdsa_private_pem = %T (%q), want JSON PEM string", parsed["ecdsa_private_pem"], pemVal)
+	}
+
+	// Reload succeeds, including when PEM newlines are encoded via \u000a escapes.
+	escapedRaw := bytes.ReplaceAll(raw, []byte(`\n`), []byte(`\u000a`))
+	escapedPath := filepath.Join(dir, "escaped.key.json")
+	if err := os.WriteFile(escapedPath, escapedRaw, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(escaped) error: %v", err)
+	}
+	reloaded, err := keytable.LoadSignerV1(escapedPath)
+	if err != nil {
+		t.Fatalf("LoadSignerV1(unicode-escaped PEM) error: %v", err)
+	}
+	if reloaded.KeyID() != signer.KeyID() {
+		t.Errorf("reloaded.KeyID() = %q, want %q", reloaded.KeyID(), signer.KeyID())
+	}
+
+	// Non-object top-level JSON and non-string ecdsa_private_pem must be rejected.
+	badInputs := map[string][]byte{
+		"null_top_level":  []byte("null"),
+		"array_top_level": []byte("[]"),
+		"non_string_pem":  []byte(`{"key_id":"k","suite_version":"CRYPTO_SUITE_VERSION_V1","ecdsa_private_pem":123,"mldsa65_seed":"AAAA"}`),
+		"null_pem":        []byte(`{"key_id":"k","suite_version":"CRYPTO_SUITE_VERSION_V1","ecdsa_private_pem":null,"mldsa65_seed":"AAAA"}`),
+		"unknown_field":   bytes.Replace(raw, []byte("{"), []byte(`{"extra_field":1,`), 1),
+		"trailing_data":   append(append([]byte(nil), raw...), []byte("{}")...),
+	}
+	for name, content := range badInputs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := filepath.Join(t.TempDir(), name+".key.json")
+			if err := os.WriteFile(p, content, 0o600); err != nil {
+				t.Fatalf("os.WriteFile(%s) error: %v", name, err)
+			}
+			if _, err := keytable.LoadSignerV1(p); !errors.Is(err, keytable.ErrInvalidKey) {
+				t.Errorf("LoadSignerV1(%s) error = %v, want %v", name, err, keytable.ErrInvalidKey)
+			}
+		})
+	}
+}
+
+func TestSaveSignerV1ManualJSONFormatAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	specialKeyID := "coord-\"v1\"\\line1\nline2\r\t\x01\u2028"
+	signer, err := keytable.GenerateSignerV1(specialKeyID)
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "special.key.json")
+	if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile() error: %v", err)
+	}
+	if !bytes.HasSuffix(raw, []byte("\n}\n")) {
+		t.Errorf("saved signer JSON does not end with trailing newline closing brace: %q", raw[max(0, len(raw)-16):])
+	}
+
+	// Verify exact 4-field schema and 2-space indentation.
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(saved signer) error: %v", err)
+	}
+	if len(parsed) != 4 {
+		t.Fatalf("saved signer JSON field count = %d, want 4 (%v)", len(parsed), parsed)
+	}
+	for _, field := range []string{"key_id", "suite_version", "ecdsa_private_pem", "mldsa65_seed"} {
+		if _, ok := parsed[field]; !ok {
+			t.Errorf("saved signer JSON missing field %q", field)
+		}
+		if !bytes.Contains(raw, []byte("\n  \""+field+"\": \"")) {
+			t.Errorf("saved signer JSON missing 2-space indented field %q", field)
+		}
+	}
+	if parsed["key_id"] != specialKeyID {
+		t.Errorf("parsed key_id = %q, want %q", parsed["key_id"], specialKeyID)
+	}
+	if parsed["suite_version"] != "CRYPTO_SUITE_VERSION_V1" {
+		t.Errorf("parsed suite_version = %q, want %q", parsed["suite_version"], "CRYPTO_SUITE_VERSION_V1")
+	}
+
+	reloaded, err := keytable.LoadSignerV1(keyPath)
+	if err != nil {
+		t.Fatalf("LoadSignerV1() error: %v", err)
+	}
+	if reloaded.KeyID() != specialKeyID {
+		t.Errorf("reloaded.KeyID() = %q, want %q", reloaded.KeyID(), specialKeyID)
+	}
+
+	// Verify reloaded private keys produce valid signatures verified by original public key.
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	payload := []byte("round-trip-check")
+	ecdsaSig, mldsaSig, err := reloaded.SignPayloadV1("rcn-test-v1", payload)
+	if err != nil {
+		t.Fatalf("reloaded.SignPayloadV1() error: %v", err)
+	}
+	if err := verifier.VerifyPayloadV1("rcn-test-v1", specialKeyID, payload, ecdsaSig, mldsaSig); err != nil {
+		t.Errorf("VerifyPayloadV1(reloaded sig) error: %v", err)
+	}
+
+	// Verify exact MaxKeyFileBytes boundary is accepted by readKeyFileCapped.
+	padLen := keytable.MaxKeyFileBytes - len(raw)
+	if padLen > 0 {
+		exactMax := append(append([]byte(nil), raw...), bytes.Repeat([]byte(" "), padLen)...)
+		exactPath := filepath.Join(dir, "exact-max.key.json")
+		if err := os.WriteFile(exactPath, exactMax, 0o600); err != nil {
+			t.Fatalf("os.WriteFile(exact-max) error: %v", err)
+		}
+		if _, err := keytable.LoadSignerV1(exactPath); err != nil {
+			t.Errorf("LoadSignerV1(exact MaxKeyFileBytes) unexpected error: %v", err)
+		}
+	}
+
+	// Verify read-loop cap enforcement on a non-regular stream (/dev/zero).
+	if _, statErr := os.Stat("/dev/zero"); statErr == nil {
+		if _, err := keytable.LoadSignerV1("/dev/zero"); !errors.Is(err, keytable.ErrKeyFileTooLarge) || !errors.Is(err, keytable.ErrInvalidKey) {
+			t.Errorf("LoadSignerV1(/dev/zero) error = %v, want ErrKeyFileTooLarge & ErrInvalidKey", err)
+		}
+	}
+}
+
+func TestSaveSignerV1_PEMParityAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	for i := range 3 {
+		ecdsaKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatalf("iter=%d ecdsa.GenerateKey() error: %v", i, err)
+		}
+		mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("iter=%d mldsa.GenerateKey() error: %v", i, err)
+		}
+		signer, err := keytable.NewSignerV1("pem-parity-v1", ecdsaKey, mldsaKey)
+		if err != nil {
+			t.Fatalf("iter=%d NewSignerV1() error: %v", i, err)
+		}
+
+		wantDER, err := x509.MarshalPKCS8PrivateKey(ecdsaKey)
+		if err != nil {
+			t.Fatalf("iter=%d MarshalPKCS8PrivateKey() error: %v", i, err)
+		}
+		wantPEM := pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: wantDER,
+		})
+
+		keyPath := filepath.Join(dir, "signer-parity.key.json")
+		if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+			t.Fatalf("iter=%d SaveSignerV1() error: %v", i, err)
+		}
+		raw, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatalf("iter=%d os.ReadFile() error: %v", i, err)
+		}
+		var parsed map[string]string
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("iter=%d json.Unmarshal() error: %v", i, err)
+		}
+		if gotPEM := []byte(parsed["ecdsa_private_pem"]); !bytes.Equal(gotPEM, wantPEM) {
+			t.Fatalf("iter=%d saved ecdsa_private_pem does not match standard PKCS#8 PEM byte-for-byte:\ngot:\n%q\nwant:\n%q", i, gotPEM, wantPEM)
+		}
+
+		reloaded, err := keytable.LoadSignerV1(keyPath)
+		if err != nil {
+			t.Fatalf("iter=%d LoadSignerV1() error: %v", i, err)
+		}
+		if reloaded.KeyID() != signer.KeyID() {
+			t.Errorf("iter=%d reloaded.KeyID() = %q, want %q", i, reloaded.KeyID(), signer.KeyID())
+		}
+
+		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+		if err != nil {
+			t.Fatalf("iter=%d NewVerifier() error: %v", i, err)
+		}
+		payload := []byte("pkcs8-pem-parity-check")
+		ecdsaSig, mldsaSig, err := reloaded.SignPayloadV1("rcn-pem-parity-v1", payload)
+		if err != nil {
+			t.Fatalf("iter=%d reloaded.SignPayloadV1() error: %v", i, err)
+		}
+		if err := verifier.VerifyPayloadV1("rcn-pem-parity-v1", signer.KeyID(), payload, ecdsaSig, mldsaSig); err != nil {
+			t.Errorf("iter=%d VerifyPayloadV1() error: %v", i, err)
+		}
 	}
 }

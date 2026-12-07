@@ -53,8 +53,14 @@ type ScrapeFunc func(ctx context.Context, peer *rcnpb.PeerRecord) (*EndpointMetr
 // with a 10-second timeout is used. If port is 0, DefaultEndpointMetricsPort
 // (80) is used.
 func HTTPScraper(client *http.Client, port int) ScrapeFunc {
-	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+	var httpClient http.Client
+	if client != nil {
+		httpClient = *client
+	} else {
+		httpClient.Timeout = defaultHTTPTimeout
+	}
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	if port == 0 {
 		port = DefaultEndpointMetricsPort
@@ -72,7 +78,7 @@ func HTTPScraper(client *http.Client, port int) ScrapeFunc {
 			return nil, fmt.Errorf("reaper: build metrics request for node %d: %w", peer.NodeId, err)
 		}
 
-		resp, err := client.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("reaper: scrape node %d (%s): %w", peer.NodeId, target, err)
 		}

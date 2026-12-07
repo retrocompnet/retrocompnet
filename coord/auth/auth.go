@@ -36,9 +36,33 @@ import (
 const SPIFFETrustDomain = "retrocomp.network"
 
 const (
-	spiffeNodePrefix = "/node/"
-	cnNodePrefix     = "node-"
+	spiffeNodePrefix  = "/node/"
+	spiffeCoordPrefix = "/coord/"
+	cnNodePrefix      = "node-"
 )
+
+// ErrNoClientCertificate indicates that the peer presented no TLS client
+// certificate, allowing ChainedAuthenticator to fall through to a fallback
+// authenticator. Any other error from MTLSAuthenticator represents an explicit
+// certificate rejection and MUST NOT fall through.
+var ErrNoClientCertificate = errors.New("auth: no client certificate presented")
+
+type unauthenticatedSentinelError struct {
+	msg      string
+	sentinel error
+}
+
+func (e *unauthenticatedSentinelError) Error() string {
+	return e.msg
+}
+
+func (e *unauthenticatedSentinelError) Unwrap() error {
+	return e.sentinel
+}
+
+func (e *unauthenticatedSentinelError) GRPCStatus() *status.Status {
+	return status.New(codes.Unauthenticated, e.msg)
+}
 
 var (
 	_ server.NodeAuthenticator = (*WireGuardIPAuthenticator)(nil)
@@ -132,14 +156,26 @@ func NewMTLSAuthenticator(st store.Store) (*MTLSAuthenticator, error) {
 func (a *MTLSAuthenticator) AuthenticateNode(ctx context.Context) (uint64, error) {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p == nil || p.AuthInfo == nil {
-		return 0, status.Error(codes.Unauthenticated, "missing peer TLS credentials")
+		return 0, &unauthenticatedSentinelError{
+			msg:      "missing peer TLS credentials",
+			sentinel: ErrNoClientCertificate,
+		}
 	}
 	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
 	if !ok {
-		return 0, status.Error(codes.Unauthenticated, "peer credentials are not TLS")
+		return 0, &unauthenticatedSentinelError{
+			msg:      "peer credentials are not TLS",
+			sentinel: ErrNoClientCertificate,
+		}
+	}
+	if len(tlsInfo.State.PeerCertificates) == 0 && len(tlsInfo.State.VerifiedChains) == 0 {
+		return 0, &unauthenticatedSentinelError{
+			msg:      "missing client certificate",
+			sentinel: ErrNoClientCertificate,
+		}
 	}
 	if len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
-		return 0, status.Error(codes.Unauthenticated, "missing verified client certificate")
+		return 0, status.Error(codes.Unauthenticated, "client certificate chain is not verified")
 	}
 
 	leaf := tlsInfo.State.VerifiedChains[0][0]
@@ -183,19 +219,26 @@ func NewChainedAuthenticator(authenticators ...server.NodeAuthenticator) (*Chain
 	return &ChainedAuthenticator{authenticators: copied}, nil
 }
 
-// AuthenticateNode attempts each configured authenticator in order until one
-// succeeds, returning codes.Unauthenticated if all fail.
+// AuthenticateNode attempts each configured authenticator in order, falling
+// through to the next authenticator ONLY when the previous authenticator
+// returned ErrNoClientCertificate. Explicit authentication rejections fail
+// closed immediately without falling through.
 func (a *ChainedAuthenticator) AuthenticateNode(ctx context.Context) (uint64, error) {
 	var lastErr error
-	for _, authn := range a.authenticators {
+	for i, authn := range a.authenticators {
 		nodeID, err := authn.AuthenticateNode(ctx)
 		if err == nil && nodeID != 0 {
 			return nodeID, nil
 		}
-		if err != nil {
-			lastErr = err
-		} else {
-			lastErr = errors.New("authenticator returned zero node ID")
+		if err == nil {
+			err = errors.New("authenticator returned zero node ID")
+		}
+		lastErr = err
+		if i < len(a.authenticators)-1 && !errors.Is(err, ErrNoClientCertificate) {
+			if _, ok := status.FromError(err); ok {
+				return 0, err
+			}
+			return 0, status.Errorf(codes.Unauthenticated, "node authentication failed: %v", err)
 		}
 	}
 	return 0, status.Errorf(codes.Unauthenticated, "node authentication failed: %v", lastErr)
@@ -465,15 +508,26 @@ func nodeIDFromCert(cert *x509.Certificate) (uint64, error) {
 
 	var spiffeID uint64
 	var spiffeMatches int
+	var hasAnySPIFFE bool
 	for _, u := range cert.URIs {
-		if u == nil || u.Scheme != "spiffe" {
+		if u == nil || !strings.EqualFold(u.Scheme, "spiffe") {
 			continue
+		}
+		hasAnySPIFFE = true
+		if u.Scheme != "spiffe" {
+			return 0, fmt.Errorf("non-canonical SPIFFE URI scheme in %q", u.String())
+		}
+		if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
+			return 0, fmt.Errorf("non-canonical SPIFFE URI %q", u.String())
 		}
 		if u.Host != SPIFFETrustDomain {
-			continue
+			return 0, fmt.Errorf("SPIFFE URI %q has foreign trust domain %q", u.String(), u.Host)
+		}
+		if strings.HasPrefix(u.Path, spiffeCoordPrefix) {
+			return 0, fmt.Errorf("coordinator SPIFFE URI %q is not authorized as a node identity", u.String())
 		}
 		if !strings.HasPrefix(u.Path, spiffeNodePrefix) {
-			continue
+			return 0, fmt.Errorf("unsupported SPIFFE URI path %q", u.String())
 		}
 		id, err := parseStrictNodeID(strings.TrimPrefix(u.Path, spiffeNodePrefix))
 		if err != nil {
@@ -497,19 +551,20 @@ func nodeIDFromCert(cert *x509.Certificate) (uint64, error) {
 		hasCNNode = true
 	}
 
-	switch {
-	case spiffeMatches == 1 && hasCNNode:
-		if spiffeID != cnID {
+	if hasAnySPIFFE {
+		if spiffeMatches != 1 {
+			return 0, errors.New("certificate has SPIFFE URI SAN without a valid node identity")
+		}
+		if hasCNNode && spiffeID != cnID {
 			return 0, fmt.Errorf("SPIFFE node ID %d disagrees with CommonName node ID %d", spiffeID, cnID)
 		}
 		return spiffeID, nil
-	case spiffeMatches == 1:
-		return spiffeID, nil
-	case hasCNNode:
-		return cnID, nil
-	default:
-		return 0, errors.New("certificate has neither a valid SPIFFE node URI nor a node-<id> CommonName")
 	}
+
+	if hasCNNode {
+		return cnID, nil
+	}
+	return 0, errors.New("certificate has neither a valid SPIFFE node URI nor a node-<id> CommonName")
 }
 
 func parseStrictNodeID(s string) (uint64, error) {
