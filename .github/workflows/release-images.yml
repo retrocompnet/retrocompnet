@@ -14,7 +14,7 @@ env:
   RELAY_IMAGE: ghcr.io/retrocompnet/relay
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-images-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
