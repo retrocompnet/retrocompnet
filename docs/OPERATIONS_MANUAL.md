@@ -31,7 +31,7 @@ Every NOC representative onboarding a new subscriber at an event must execute th
      - Telephone number
    - **Technical Information**:
      - Preferred username / DNS subdomain (`<user>.user.i.retrocomp.network`)
-     - **44-character base64 WireGuard public key** (from the subscriber's `http://rcn-endpoint.local/` printout)
+     - **44-character base64 WireGuard public key** (from the subscriber's `http://rcn.local/` printout)
      - **44-character base64 ML-KEM-1024 SHA-256 commitment** (`ML-KEM-1024 Fingerprint` from the same printout — Option A PQ hardening)
      - **Randomly generated 20-word recovery passphrase** (generated offline by the NOC representative for future PhreakNet voice authentication)
 
@@ -56,7 +56,7 @@ Every NOC representative onboarding a new subscriber at an event must execute th
 
 > **2 AM On-Call Checklists:** For copy-paste, step-by-step Trigger → Pre-Flight → Exact Commands → Verification → Rollback procedures, see **[NOC_PLAYBOOKS.md](NOC_PLAYBOOKS.md)** (Playbooks 1–12).
 
-The `rcn-noc` binary (`coord/cmd/rcn-noc`) is baked into the `coord` container image and operates directly on the persistent SQLite WAL coordination database (`/var/lib/rcn/coord.db`, mounted from `PersistentVolumeClaim/data-coord-<ordinal>`) and the `CRYPTO_SUITE_VERSION_V1` hybrid signing key (`/etc/rcn/coord-v1.key`, mounted read-only from `Secret/rcn-coord-signing-key`) inside the `rcn` Kubernetes namespace.
+The `rcn-noc` binary (`coord/cmd/rcn-noc`) is baked into the `coord` container image and operates directly on the persistent SQLite WAL coordination database (`/var/lib/rcn/coord.db`, mounted from `PersistentVolumeClaim/rcn-data-coord-<ordinal>`) and the `CRYPTO_SUITE_VERSION_V1` hybrid signing key (`/etc/rcn/keys/coord-v1.key`, mounted read-only from `Secret/rcn-coord-signing-key`) inside the `rcn` Kubernetes namespace.
 
 > **Important Operational Note (Kubernetes `StatefulSet/coord`):** Read-only commands (`list-peers`, `list-revoked`) may run via `kubectl exec` against any ready `coord-0..2` pod. For state-mutating CLI commands (`enroll`, `revoke`, `set-mlkem-commit`, `set-username`, `allocate`, `release`), target the active Raft leader pod (`<leader>`, e.g., `coord-0`) and ensure `WatchKeyTable` fans out the newly signed epoch. For offline database recovery (`bump-epoch` after restoring a stale SQLite snapshot), quiesce `StatefulSet/coord` (`kubectl scale statefulset/coord -n rcn --replicas=0`) and follow [NOC_PLAYBOOKS.md — Playbook 6](NOC_PLAYBOOKS.md#playbook-6-coordinator-rollback--stale-backup-bump-epoch-recovery).
 
@@ -79,7 +79,7 @@ Enrolls a new Endpoint with its 44-character WireGuard public key, optional Opti
 ```bash
 kubectl exec -n rcn coord-0 -- rcn-noc enroll \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --lease-ttl 24h \
   --node-id 42 \
   --wg-pubkey-b64 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
@@ -98,7 +98,7 @@ If a legacy subscriber was enrolled before providing an ML-KEM-1024 fingerprint 
 ```bash
 kubectl exec -n rcn coord-0 -- rcn-noc set-mlkem-commit \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id 42 \
   --mlkem-sha256-b64 "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
 # Output: set mlkem commitment for node 42 (sha256=BBBB..., epoch=18)
@@ -112,20 +112,20 @@ Subscribers normally request and release `10.128.0.0/10` client IPs themselves v
 # Allocate the next lowest available IP in 10.128.0.0/10:
 kubectl exec -n rcn coord-0 -- rcn-noc allocate \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id 42
 
 # Or allocate a specific client IP in 10.128.0.0/10:
 kubectl exec -n rcn coord-0 -- rcn-noc allocate \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id 42 \
   --ip 10.128.0.10
 
 # Release a specific client IP from a node:
 kubectl exec -n rcn coord-0 -- rcn-noc release \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id 42 \
   --ip 10.128.0.10
 ```
@@ -137,7 +137,7 @@ Permanently blacklists the node's WireGuard public key in `revoked_keys`, remove
 ```bash
 kubectl exec -n rcn coord-0 -- rcn-noc revoke \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id 42
 # Output: revoked node 42 (epoch=19)
 ```
@@ -147,13 +147,68 @@ kubectl exec -n rcn coord-0 -- rcn-noc revoke \
 ```bash
 kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key
+  --key-file /etc/rcn/keys/coord-v1.key
 # Output: node=42 mgmt=10.253.0.42 wg_pubkey=... client_ips=[10.128.0.10] underlays=[...] region="us-west" username="alice"
 
 kubectl exec -n rcn coord-0 -- rcn-noc list-revoked \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key
+  --key-file /etc/rcn/keys/coord-v1.key
 # Output: wg_pubkey=... epoch=19 revoked_at=2026-05-01T18:42:10Z
+```
+
+### 3.7 Online SQLite Backup & Integrity Verification (`backup` / `verify-db`)
+
+`rcn-noc backup` and `rcn-noc verify-db` operate natively on live SQLite WAL databases inside pods running with `readOnlyRootFilesystem: true`, requiring zero `sqlite3` CLI and no `/tmp` mount. `backup` stages a consistent `VACUUM INTO` copy inside a `0700` directory next to `--db-path` (with `PRAGMA temp_store = MEMORY;`), verifies `PRAGMA integrity_check;`, streams to stdout when `--out -` is specified (or atomically renames to `--out <path>`), and cleans up the staging directory automatically:
+
+```bash
+# Verify live SQLite integrity (prints "integrity=ok epoch=<N>" for coord.db and "integrity=ok" for raft.db):
+kubectl exec -n rcn coord-0 -- rcn-noc verify-db --db-path /var/lib/rcn/coord.db
+kubectl exec -n rcn coord-0 -- rcn-noc verify-db --db-path /var/lib/rcn/raft.db
+
+# Stream verified online backups directly to the operator workstation:
+kubectl exec -n rcn coord-0 -- rcn-noc backup --db-path /var/lib/rcn/coord.db --out - > coord-backup.db
+kubectl exec -n rcn coord-0 -- rcn-noc backup --db-path /var/lib/rcn/raft.db  --out - > raft-backup.db
+```
+
+### 3.8 TLS / mTLS CA & Certificate Provisioning (`gen-ca` / `issue-cert`)
+
+`rcn-noc gen-ca` and `rcn-noc issue-cert` bootstrap ECDSA P-384 CAs and SPIFFE leaf certificates on an offline NOC workstation for both coordinator gRPC/Raft transport (`--role coord`) and subscriber Endpoint `--auth-mode mtls` authentication (`--role node`). Keep the **coordinator server/Raft CA** separate from the **subscriber endpoint client CA** so a compromised endpoint certificate can never authenticate to Raft `:9444`:
+
+```bash
+# 1. Generate separate ECDSA P-384 CAs (run once on an offline NOC workstation):
+rcn-noc gen-ca \
+  --common-name "Retrocomp Network Coord Raft CA" \
+  --valid-days 3650 \
+  --cert-out ./raft-ca.crt \
+  --key-out ./raft-ca.key
+
+rcn-noc gen-ca \
+  --common-name "Retrocomp Network Endpoint Client CA" \
+  --valid-days 3650 \
+  --cert-out ./client-ca.crt \
+  --key-out ./client-ca.key
+
+# 2. Issue per-ordinal coordinator certificates (id = ordinal + 1; embeds URI:spiffe://retrocomp.network/coord/<id>):
+rcn-noc issue-cert \
+  --ca-cert ./raft-ca.crt \
+  --ca-key ./raft-ca.key \
+  --role coord \
+  --id 1 \
+  --dns-names coord.retrocomp.network,coord-0.coord-headless.rcn.svc.cluster.local,coord-public.rcn.svc.cluster.local \
+  --ip-addrs 10.254.254.254 \
+  --valid-days 365 \
+  --cert-out ./coord-0.crt \
+  --key-out ./coord-0.key
+
+# 3. Issue a subscriber Endpoint mTLS client certificate (embeds URI:spiffe://retrocomp.network/node/<node_id>):
+rcn-noc issue-cert \
+  --ca-cert ./client-ca.crt \
+  --ca-key ./client-ca.key \
+  --role node \
+  --id 42 \
+  --valid-days 365 \
+  --cert-out ./node-42.crt \
+  --key-out ./node-42.key
 ```
 
 ---
@@ -164,8 +219,8 @@ The legacy 6-VM BIRD `core-*`/`ingress-*` topology and single-host Debian/system
 
 | Workload | Kubernetes Resource | Storage / Secrets | Exposed Ports & Services |
 | :--- | :--- | :--- | :--- |
-| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes | Per-pod `PersistentVolumeClaim` (`data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); `Secret/rcn-coord-signing-key` (`/etc/rcn/coord-v1.key`); `Secret/rcn-coord-tls` (`/etc/rcn/tls/`) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord` (`LoadBalancer`): `9443/tcp` (gRPC TLS), `3478/udp` (STUN), `51820/udp` (WG mgmt), `53/udp+tcp` (internal DNS) |
-| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`, **public keys only**; zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN) |
+| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`, `podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes | Per-pod `PersistentVolumeClaim` (`rcn-data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`); `Secret/rcn-coord-tls` (`/etc/rcn/tls/`); `Secret/rcn-coord-raft-tls` (`/etc/rcn/raft-tls/`) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`): `9443/tcp` (gRPC mTLS), `3478/udp` (STUN); `Service/coord-internal` (`ClusterIP`): `53/udp` → `5353/udp` (in-cluster internal DNS only). `coord` does **not** expose `51820/udp`. |
+| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, **public material only**; zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN) |
 
 ### 4.1 Provisioning VKE & Workloads (Terraform + `kubectl`)
 
@@ -181,72 +236,79 @@ terraform validate
 terraform plan
 terraform apply
 
-# Fetch kubeconfig for the VKE cluster and create namespace/secrets before applying workloads:
-kubectl create namespace rcn
+# Fetch kubeconfig for the VKE cluster and create namespace, Secrets, and ConfigMaps
+# (mint keys and certificates offline using rcn-noc gen-key, gen-ca, and issue-cert per Section 3.8):
+kubectl apply -f ../k8s/namespace.yaml
 kubectl create secret generic rcn-coord-signing-key -n rcn \
   --from-file=coord-v1.key=./coord-v1.key
 kubectl create secret generic rcn-coord-tls -n rcn \
-  --from-file=coord.crt=./coord.crt \
-  --from-file=coord.key=./coord.key \
-  --from-file=client-ca.crt=./client-ca.crt
+  --from-file=coord-0.crt=./coord-0.crt --from-file=coord-0.key=./coord-0.key \
+  --from-file=coord-1.crt=./coord-1.crt --from-file=coord-1.key=./coord-1.key \
+  --from-file=coord-2.crt=./coord-2.crt --from-file=coord-2.key=./coord-2.key \
+  --from-file=ca.crt=./client-ca.crt
+kubectl create secret generic rcn-coord-raft-tls -n rcn \
+  --from-file=ca.crt=./raft-ca.crt
 kubectl create configmap rcn-coord-pub -n rcn \
   --from-file=coord-v1.pub.json=./coord-v1.pub.json
+kubectl create configmap rcn-coord-tls-ca -n rcn \
+  --from-file=ca.crt=./raft-ca.crt
 
-kubectl apply -f ../k8s/
+kubectl apply -k ../k8s/
 kubectl get statefulset,deploy,pods,pdb,svc,pvc -n rcn
 ```
 
-Record the external `LoadBalancer` IPs from `kubectl get svc -n rcn` and update public DNS `A`/`AAAA` records for `coord.retrocomp.network` and `us-west.relay.retrocomp.network` (keeping `relay-sjc.retrocomp.network` as an alias if needed).
+Record the external `LoadBalancer` IPs from `kubectl get svc -n rcn` (`coord-public` and `relay-us-west`) and update public DNS `A`/`AAAA` records for `coord.retrocomp.network` and `us-west.relay.retrocomp.network` (keeping `relay-sjc.retrocomp.network` as an alias if needed).
 
 ### 4.2 Kubernetes Workload Flags (`StatefulSet/coord` & `Deployment/relay-us-west`)
 
-Both container images run as an unprivileged non-root UID (`readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, dropped Linux capabilities) with explicit liveness/readiness probes and `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`):
+Both container images run as an unprivileged non-root UID (`10001:10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, dropped Linux capabilities) with explicit liveness/readiness probes and `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`):
 
 - **`StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2`)**:
-  - Container image embeds `/usr/local/bin/coord` and `/usr/local/bin/rcn-noc`.
-  - Pod ordinal maps deterministically to `--raft-id` (`coord-0` → `1`, `coord-1` → `2`, `coord-2` → `3`) over `Service/coord-headless`.
-  - Production flags:
+  - Container image (`infrastructure/containers/Containerfile.coord`) embeds `/usr/local/bin/coord`, `/usr/local/bin/rcn-noc`, and `/usr/local/bin/coord-entrypoint.sh`.
+  - Setting `RAFT_ID_FROM_HOSTNAME="true"` maps pod ordinal deterministically to `--raft-id` (`coord-0` → `1`, `coord-1` → `2`, `coord-2` → `3`) over `Service/coord-headless`, and `POD_NAME` selects each replica's TLS certificate/key pair.
+  - Production flags (`infrastructure/k8s/coord-statefulset.yaml`):
     ```bash
     /usr/local/bin/coord \
-      --db-path /var/lib/rcn/coord.db \
-      --raft-id <1|2|3> \
-      --raft-listen :9444 \
-      --raft-peers 1=https://coord-0.coord-headless.rcn.svc.cluster.local:9444,2=https://coord-1.coord-headless.rcn.svc.cluster.local:9444,3=https://coord-2.coord-headless.rcn.svc.cluster.local:9444 \
-      --raft-wal-path /var/lib/rcn/raft.db \
-      --key-file /etc/rcn/coord-v1.key \
-      --pub-out /tmp/coord-v1.pub.json \
       --listen :9443 \
       --stun-listen :3478 \
-      --lease-ttl 24h \
-      --max-ips-per-node 16 \
-      --compact-broadcast=true \
-      --max-concurrent-full-syncs 64 \
-      --tls-cert /etc/rcn/tls/coord.crt \
-      --tls-key /etc/rcn/tls/coord.key \
-      --tls-client-ca /etc/rcn/tls/client-ca.crt \
-      --auth-mode wg-ip-or-mtls
+      --dns-listen :5353 \
+      --db-path /var/lib/rcn/coord.db \
+      --raft-wal-path /var/lib/rcn/raft.db \
+      --key-file /etc/rcn/keys/coord-v1.key \
+      --tls-cert /etc/rcn/tls/$(POD_NAME).crt \
+      --tls-key /etc/rcn/tls/$(POD_NAME).key \
+      --tls-client-ca /etc/rcn/tls/ca.crt \
+      --raft-tls-ca /etc/rcn/raft-tls/ca.crt \
+      --auth-mode mtls \
+      --compact-broadcast \
+      --raft-listen :9444 \
+      --raft-peers 1=https://coord-0.coord-headless.rcn.svc.cluster.local:9444,2=https://coord-1.coord-headless.rcn.svc.cluster.local:9444,3=https://coord-2.coord-headless.rcn.svc.cluster.local:9444
     ```
+  - **VKE `10.253.0.0/16` WireGuard Overlay Gateway Prerequisite (`--enable-reaper`):** `--enable-reaper` is **intentionally omitted by default** in `infrastructure/k8s/coord-statefulset.yaml`. Because `coord/reaper` evaluates subscriber liveness by scraping `http://10.253.x.y/metrics` over the RCN WireGuard overlay (`10.253.0.0/16`) — and VKE pods do not have a WireGuard overlay interface (nor does `Service/coord-public` expose `51820/udp`) — enabling `--enable-reaper` before deploying a WireGuard overlay gateway that routes `10.253.0.0/16` between the VKE pod network and the RCN mesh causes **every metrics scrape to fail** and triggers mass 30-day neglect revocations. Do not add `--enable-reaper` until a WireGuard overlay gateway routing `10.253.0.0/16` from VKE pods is deployed and verified end-to-end (see also [infrastructure/k8s/README.md](../infrastructure/k8s/README.md)).
 - **`Deployment/relay-us-west`**:
-  - Container image runs `/usr/local/bin/rcn-relay` and mounts **only** `ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` (**never** mount `Secret/rcn-coord-signing-key` on a relay pod!).
-  - Production flags (with public-key-only allowlist sync enabled):
+  - Container image (`infrastructure/containers/Containerfile.relay`) runs `/usr/local/bin/relay` and mounts **only** public ConfigMaps: `ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt` (**never** mount `Secret/rcn-coord-signing-key` on a relay pod!).
+  - Production flags (`infrastructure/k8s/relay-deployment.yaml`, with public-key-only allowlist sync enabled):
     ```bash
-    /usr/local/bin/rcn-relay \
+    /usr/local/bin/relay \
       --listen :51820 \
       --stun-listen :3478 \
-      --coord-addr coord.rcn.svc.cluster.local:9443 \
-      --coord-pub-file /etc/rcn/coord-v1.pub.json
+      --coord-addr coord-public.rcn.svc.cluster.local:9443 \
+      --coord-pub-file /etc/rcn/coord-v1.pub.json \
+      --coord-tls-ca /etc/rcn-tls/ca.crt \
+      --coord-tls-server-name coord.retrocomp.network
     ```
 
 ### 4.3 TLS / mTLS Certificate Rotation
 
 `coord` enforces **TLS 1.3** (`auth.NewServerTLSConfig`) for both client gRPC (`:9443`) and inter-node Raft peer transport (`:9444`). Rotate certificates in `Secret/rcn-coord-tls` at least 14 days before expiration:
-1. Issue a new ECDSA P-384 server certificate with SANs `coord.retrocomp.network`, `10.254.254.254`, `coord.rcn.svc.cluster.local`, and `*.coord-headless.rcn.svc.cluster.local`.
+1. Issue fresh per-ordinal ECDSA P-384 certificates (`coord-0`, `coord-1`, `coord-2`) using `rcn-noc issue-cert --role coord` (Section 3.8) signed by the Raft/server CA (`raft-ca.crt` / `raft-ca.key`), carrying `DNS:coord.retrocomp.network`, `DNS:coord-<ordinal>.coord-headless.rcn.svc.cluster.local`, `DNS:coord-public.rcn.svc.cluster.local`, `IP:10.254.254.254`, and `URI:spiffe://retrocomp.network/coord/<ordinal+1>`.
 2. Update `Secret/rcn-coord-tls` atomically:
    ```bash
    kubectl create secret generic rcn-coord-tls -n rcn \
-     --from-file=coord.crt=./coord.crt \
-     --from-file=coord.key=./coord.key \
-     --from-file=client-ca.crt=./client-ca.crt \
+     --from-file=coord-0.crt=./coord-0.crt --from-file=coord-0.key=./coord-0.key \
+     --from-file=coord-1.crt=./coord-1.crt --from-file=coord-1.key=./coord-1.key \
+     --from-file=coord-2.crt=./coord-2.crt --from-file=coord-2.key=./coord-2.key \
+     --from-file=ca.crt=./client-ca.crt \
      --dry-run=client -o yaml | kubectl apply -f -
    ```
 3. Perform a zero-downtime rolling restart of `StatefulSet/coord`:
@@ -255,11 +317,11 @@ Both container images run as an unprivileged non-root UID (`readOnlyRootFilesyst
    kubectl rollout status statefulset/coord -n rcn --timeout=5m
    ```
    Raft maintains a 2-of-3 quorum throughout (`PodDisruptionBudget` `minAvailable: 2`), and already-synced WireGuard P2P tunnels are unaffected.
-4. For mTLS client CA rotation, concatenate both the retiring and new CA certificates into `client-ca.crt` inside `Secret/rcn-coord-tls` during the overlap window before removing the retiring CA.
+4. For CA rotation, concatenate both the retiring and new CA certificates into `ca.crt` inside `Secret/rcn-coord-tls` (endpoint client CA), `Secret/rcn-coord-raft-tls` (Raft peer CA), and `ConfigMap/rcn-coord-tls-ca` (server CA for relays) during the overlap window before removing the retiring CA.
 
 ### 4.4 Online SQLite & Raft WAL Backups & Signing Key Backup
 
-Because `coord.db` and `raft.db` run in SQLite `WAL` mode, **never** back them up with raw file copies while `coord` is running (doing so risks inconsistent `-wal`/`-shm` snapshots). Use `kubectl exec` with SQLite's online `.backup` API across `coord-0`, `coord-1`, and `coord-2`, verify `PRAGMA integrity_check;`, encrypt off-cluster with `age`, and shred plaintext copies. See the complete copy-paste script in **[NOC_PLAYBOOKS.md — Playbook 11](NOC_PLAYBOOKS.md#playbook-11-online-sqlite--raft-wal-backup--integrity-check)**.
+Because `coord.db` and `raft.db` run in SQLite `WAL` mode, **never** back them up with raw file copies while `coord` is running (doing so risks inconsistent `-wal`/`-shm` snapshots). Because `coord` pods run with `readOnlyRootFilesystem: true`, zero `sqlite3` CLI, and no `/tmp` volume, always use native `rcn-noc verify-db` and `rcn-noc backup --out -` via `kubectl exec` across `coord-0`, `coord-1`, and `coord-2`, encrypt off-cluster with `age`, and shred plaintext copies. See the complete copy-paste script in **[NOC_PLAYBOOKS.md — Playbook 11](NOC_PLAYBOOKS.md#playbook-11-online-sqlite--raft-wal-backup--integrity-check)**.
 
 **Signing Key Backup (`Secret/rcn-coord-signing-key`):** Immediately after generating a new `CRYPTO_SUITE_VERSION_V1` key, store an offline encrypted copy (encrypted USB or paper backup) inside the Foundation's **safe-deposit box** alongside the cold recovery key (`coord-recovery-v1`). Never commit private key files to Git or unencrypted object storage.
 
@@ -287,10 +349,10 @@ Every RCN Endpoint exposes OpenMetrics/Prometheus gauges (`text/plain; version=0
 ### 5.2 Core Infrastructure (`StatefulSet/coord` & `Deployment/relay-*`) Health Checks
 
 Monitor the `rcn` namespace continuously (see also [NOC_PLAYBOOKS.md — Playbook 12](NOC_PLAYBOOKS.md#playbook-12-endpoint-diagnostics--emergency-troubleshooting)):
-- **Pod, Quorum & PDB Health**: `kubectl get statefulset,deploy,pods,pdb -n rcn` (confirm `3/3` `coord` replicas `Ready`, `PodDisruptionBudget/coord-pdb` `ALLOWED DISRUPTIONS: 1`, and `relay-us-west` `Ready`), plus `kubectl logs -n rcn -l app=coord --tail=50` checking for `"refreshed key table lease"` every 12 hours (`leaseTTL / 2`).
+- **Pod, Quorum & PDB Health**: `kubectl get statefulset,deploy,pods,pdb -n rcn` (confirm `3/3` `coord` replicas `Ready`, `PodDisruptionBudget/coord-pdb` `ALLOWED DISRUPTIONS: 1`, and `relay-us-west` `Ready`), plus `kubectl logs -n rcn -l app.kubernetes.io/name=coord --tail=50` checking for `"refreshed key table lease"` every 12 hours (`leaseTTL / 2`).
 - **STUN Probe**: Send periodic RFC 5389 Binding Requests to `coord.retrocomp.network:3478` and `us-west.relay.retrocomp.network:3478` and assert valid XOR-MAPPED-ADDRESS responses.
-- **Relay Counters**: Inspect `kubectl logs -n rcn -l app=relay` and shutdown telemetry for unexpected spikes in `dropped_unauthorized`, `dropped_malformed`, or `dropped_peer_limit`.
-- **PVC & SQLite Health**: Alert if any `data-coord-{0,1,2}` PVC (`/var/lib/rcn`) exceeds 80% disk usage or if `coord.db-wal` / `raft.db-wal` grows abnormally (indicating a stuck reader preventing checkpointing).
+- **Relay Counters**: Inspect `kubectl logs -n rcn -l app.kubernetes.io/name=relay` and shutdown telemetry for unexpected spikes in `dropped_unauthorized`, `dropped_malformed`, or `dropped_peer_limit`.
+- **PVC & SQLite Health**: Alert if any `rcn-data-coord-{0,1,2}` PVC (`/var/lib/rcn`) exceeds 80% disk usage or if `coord.db-wal` / `raft.db-wal` grows abnormally (indicating a stuck reader preventing checkpointing).
 
 ### 5.3 Recommended Prometheus Alerting Rules
 
@@ -316,7 +378,7 @@ Triggered by: DoS/packet flood, unauthorized scanning/exploitation, AI/LLM agent
    ```bash
    kubectl exec -n rcn <leader> -- rcn-noc revoke \
      --db /var/lib/rcn/coord.db \
-     --key-file /etc/rcn/coord-v1.key \
+     --key-file /etc/rcn/keys/coord-v1.key \
      --node-id <NODE_ID>
    ```
    - Connected Endpoints receive the new signed epoch and `RevocationGSet` (`crdt.RevocationCertificate`) via `WatchKeyTable` within seconds and immediately remove the revoked peer and zero its ML-KEM PSK.
@@ -338,7 +400,7 @@ Triggered by: DoS/packet flood, unauthorized scanning/exploitation, AI/LLM agent
 Triggered when an Endpoint fails to respond to health checks / pings for **30 consecutive days** (full checklist: [NOC_PLAYBOOKS.md — Playbook 3](NOC_PLAYBOOKS.md#playbook-3-30-day-neglect-suspension--phreaknet-reinstatement)):
 
 1. **Remove Inactive Peer & Release Client IPs**:
-   - Verify automated `coord/reaper` revocation (or run `kubectl exec -n rcn <leader> -- rcn-noc revoke --node-id <NODE_ID>` manually) to free active mesh slots and immediately release all child `10.128.0.0/10` client IPs rather than letting them linger up to 596 days.
+   - Verify automated `coord/reaper` revocation (when `--enable-reaper` is enabled after deploying the VKE `10.253.0.0/16` WireGuard overlay gateway per Section 4.2) or run `kubectl exec -n rcn <leader> -- rcn-noc revoke --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key --node-id <NODE_ID>` manually to free active mesh slots and immediately release all child `10.128.0.0/10` client IPs rather than letting them linger up to 596 days.
    - Retain the subscriber's physical paper folder in the safe-deposit box in suspended/grace status (do **not** shred unless the subscriber requests permanent termination).
    - Notify the subscriber via email that their Endpoint was suspended for 30-day inactivity.
 2. **Voice Reinstatement via PhreakNet**:
@@ -368,11 +430,11 @@ Because `keytable.Verifier` supports multiple pinned `key_id` entries simultaneo
 
 ## 7. Blind Relay Horizontal Scaling Plan
 
-Because RCN's blind encrypted UDP relay (`rcn-relay`) holds **zero subscriber private keys**, performs **zero WireGuard decryption**, and routes opaque UDP frames solely by WireGuard static public key (`relay/protocol.go`), scaling relay capacity never expands the cryptographic trust boundary. This runbook defines concrete NOC alert thresholds and a four-stage Kubernetes horizontal scaling playbook so the team scales proactively across `50 → 100 → 500 → 1,000+` nodes (see [Quantitative Capacity & Bandwidth Model](CAPACITY_AND_BANDWIDTH_MODEL.md) for the underlying measurements and [NOC_PLAYBOOKS.md — Playbook 10](NOC_PLAYBOOKS.md#playbook-10-blind-relay-regional-scale-out--emergency-drain) for the 2 AM on-call checklist).
+Because RCN's blind encrypted UDP relay (`/usr/local/bin/relay`) holds **zero subscriber private keys**, performs **zero WireGuard decryption**, and routes opaque UDP frames solely by WireGuard static public key (`relay/protocol.go`), scaling relay capacity never expands the cryptographic trust boundary. This runbook defines concrete NOC alert thresholds and a four-stage Kubernetes horizontal scaling playbook so the team scales proactively across `50 → 100 → 500 → 1,000+` nodes (see [Quantitative Capacity & Bandwidth Model](CAPACITY_AND_BANDWIDTH_MODEL.md) for the underlying measurements and [NOC_PLAYBOOKS.md — Playbook 10](NOC_PLAYBOOKS.md#playbook-10-blind-relay-regional-scale-out--emergency-drain) for the 2 AM on-call checklist).
 
 ### 7.1 Capacity Alert Thresholds (Yellow / Orange / Red)
 
-Monitor every active relay `Deployment` continuously via Prometheus/node metrics, `kubectl top pods -n rcn -l app=relay`, `relay.Server.Stats()`, `relay.Server.ActivePeers()`, and `relay.KeyTableFilter` health probes:
+Monitor every active relay `Deployment` continuously via Prometheus/node metrics, `kubectl top pods -n rcn -l app.kubernetes.io/name=relay`, `relay.Server.Stats()`, `relay.Server.ActivePeers()`, and `relay.KeyTableFilter` health probes:
 
 | Signal / Metric | **Yellow (Plan / Watch)** | **Orange (Scale Now)** | **Red (Critical Page / Mitigate)** | Primary NOC Action |
 | :--- | :--- | :--- | :--- | :--- |
@@ -387,7 +449,7 @@ Monitor every active relay `Deployment` continuously via Prometheus/node metrics
 
 #### Stage 0 (N < 50): Single Regional Relay (`Deployment/relay-us-west`)
 - **Topology**: Single stateless `Deployment/relay-us-west` + `Service/relay-us-west` (`type: LoadBalancer`, `externalTrafficPolicy: Local`) on Vultr VKE (`sjc` / `us-west`) serving `us-west.relay.retrocomp.network` (with `relay-sjc.retrocomp.network` alias; `51820/udp` blind relay, `3478/udp` embedded STUN).
-- **Operational Posture**: Standard Section 4.2 deployment mounting only `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) with `--coord-addr coord.rcn.svc.cluster.local:9443`. No regional sharding required; monitor Section 7.1 thresholds weekly.
+- **Operational Posture**: Standard Section 4.2 deployment mounting only `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`) with `--coord-addr coord-public.rcn.svc.cluster.local:9443`. No regional sharding required; monitor Section 7.1 thresholds weekly.
 
 #### Stage 1 (N = 50–150, or sustained egress > 10 Mbps, or > 60% monthly transfer quota): Multi-Region Home-Relay Sharding (`us-west`, `us-east`, `eu-central`)
 - **Home-Region Routing Model (Zero Cross-Relay Trunking)**:
@@ -403,7 +465,7 @@ Monitor every active relay `Deployment` continuously via Prometheus/node metrics
      kubectl apply -f infrastructure/k8s/relay-eu.yaml
      kubectl rollout status deployment/relay-us-east -n rcn --timeout=3m
      kubectl rollout status deployment/relay-eu -n rcn --timeout=3m
-     kubectl get svc -n rcn -l app=relay -o wide
+     kubectl get svc -n rcn -l app.kubernetes.io/name=relay -o wide
      ```
   3. **Provision Public DNS**: Publish dual-stack `A` and `AAAA` records (low TTL `300s` for agile drain/failover) pointing to each regional `LoadBalancer` external IP:
      - `us-west.relay.retrocomp.network` → `Service/relay-us-west`
@@ -411,7 +473,7 @@ Monitor every active relay `Deployment` continuously via Prometheus/node metrics
      - `eu-central.relay.retrocomp.network` → `Service/relay-eu`
      Keep `relay-sjc.retrocomp.network` pointing to `Service/relay-us-west` for backward compatibility.
   4. **Verify Each Regional Relay**:
-     - Confirm pod readiness (`kubectl get pods -n rcn -l app=relay`) and logs (`kubectl logs -n rcn -l app=relay --tail=50`) report `KeyTableFilter` sync (`Epoch() == <coord head epoch>`, `LeaseExpired() == false`, `ActiveCount() == <N_enrolled>`).
+     - Confirm pod readiness (`kubectl get pods -n rcn -l app.kubernetes.io/name=relay`) and logs (`kubectl logs -n rcn -l app.kubernetes.io/name=relay --tail=50`) report `KeyTableFilter` sync (`Epoch() == <coord head epoch>`, `LeaseExpired() == false`, `ActiveCount() == <N_enrolled>`).
      - Verify RFC 5389 STUN Binding Response on `<region>.relay.retrocomp.network:3478` (both IPv4 and IPv6).
      - Begin assigning new and nearby existing subscribers to `--relay-region us-east` or `--relay-region eu-central`.
 
@@ -452,7 +514,7 @@ Coordinator (`coord`) upgrades touch the single source of truth for signed `KeyT
 
 ### 8.1 Pre-Release Verification Gate
 
-No `coord` (or `rcn-noc` / `relay` / `endpoint`) release tag may be cut or deployed to production until **all five** verification gates pass cleanly on the exact release commit:
+No `coord` (or `rcn-noc` / `relay` / `endpoint`) release tag may be cut or deployed to production until `.github/workflows/ci.yml` is green and **all five** verification gates pass cleanly on the exact release commit:
 
 | Gate | Command | Mandatory Pass Criterion |
 | :--- | :--- | :--- |
@@ -466,23 +528,23 @@ No `coord` (or `rcn-noc` / `relay` / `endpoint`) release tag may be cut or deplo
 
 > **2 AM On-Call Checklists:** See **[NOC_PLAYBOOKS.md — Playbook 5](NOC_PLAYBOOKS.md#playbook-5-3-node-goetcdioraftv3-coordinator-rolling-upgrade-zero-downtime)** (rolling upgrade) and **[Playbook 6](NOC_PLAYBOOKS.md#playbook-6-coordinator-rollback--stale-backup-bump-epoch-recovery)** (stale-backup `bump-epoch` recovery).
 
-Production `coord` runs as a 3-replica Kubernetes `StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2` in namespace `rcn`) backed by per-pod `PersistentVolumeClaim`s (`data-coord-0..2`), `Service/coord-headless`, and `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`). Rolling upgrades achieve **zero control-plane downtime**:
+Production `coord` runs as a 3-replica Kubernetes `StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2` in namespace `rcn`) backed by per-pod `PersistentVolumeClaim`s (`rcn-data-coord-0..2`), `Service/coord-headless`, and `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`). Rolling upgrades achieve **zero control-plane downtime**:
 
 #### Forward Rolling Upgrade Procedure
 1. **Pre-Flight Quorum, PDB & Dual-Database Backup Check**:
    - Confirm `3/3` `coord` pods are `Ready`, `PodDisruptionBudget/coord-pdb` reports `minAvailable: 2`, there is exactly one `RoleLeader`, and every follower is caught up (`LastApplied == CommitIndex`). **Abort** if any replica is already down (restarting a second pod in a 3-node cluster loses quorum).
-   - Take verified online SQLite `.backup` snapshots of **both** `/var/lib/rcn/coord.db` and `/var/lib/rcn/raft.db` across `coord-0`, `coord-1`, and `coord-2` via `kubectl exec` and run `PRAGMA integrity_check;` (exact loop in [Playbook 11](NOC_PLAYBOOKS.md#playbook-11-online-sqlite--raft-wal-backup--integrity-check)), recording the current head epoch from `coord-0`.
-2. **Execute Ordered Rolling Update (`OrderedReady`)**:
+   - Take verified online snapshots of **both** `/var/lib/rcn/coord.db` and `/var/lib/rcn/raft.db` across `coord-0`, `coord-1`, and `coord-2` using native `rcn-noc verify-db` and `rcn-noc backup --out -` via `kubectl exec` (works under `readOnlyRootFilesystem: true` with zero `sqlite3` CLI and no `/tmp` mount; exact loop in [Playbook 11](NOC_PLAYBOOKS.md#playbook-11-online-sqlite--raft-wal-backup--integrity-check)), recording the current head epoch from `coord-0`.
+2. **Execute Rolling Update (`podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`)**:
    ```bash
    # Always pin a semver release tag (:v0.1.0, :v0.2.0, :vX.Y.Z — never :latest or a raw commit SHA):
    kubectl set image statefulset/coord -n rcn coord="ghcr.io/retrocompnet/coord:v0.2.0"
    kubectl rollout status statefulset/coord -n rcn --timeout=5m
    ```
-   - Kubernetes rolls `coord-2` → `coord-1` → `coord-0` sequentially, waiting for readiness probes (`LastApplied == CommitIndex` and gRPC healthy) before proceeding to the next pod.
+   - `podManagementPolicy: Parallel` allows all 3 replicas to start concurrently on initial bootstrap to form Raft quorum, while `updateStrategy.type: RollingUpdate` still rolls `coord-2` → `coord-1` → `coord-0` sequentially, waiting for readiness probes (`:9443` ready) before proceeding to the next pod.
    - When the active leader pod terminates, `go.etcd.io/raft/v3` elects an already-upgraded follower as the new `RoleLeader` in **`< 500 ms`**.
    - Active direct P2P WireGuard tunnels are unaffected because `coord` is absent from the data plane (`formal/CoordFailure.v`: `coord_outage_p2p_survives_within_lease`), and Endpoints reconnect smoothly via `FullJitterBackoff` catching up via **`~3.5 KiB`** (`3,604 B`) signed compact `KeyTableDelta` streams.
 3. **Post-Upgrade Smoke Checks**:
-   - Confirm `kubectl get pods -n rcn -l app=coord` shows `3/3` `Running` and `Ready` on `:v0.2.0` (your target `:vX.Y.Z` release tag) and inspect `kubectl logs -n rcn -l app=coord --tail=50` for clean quorum and zero TLS/SQLite errors.
+   - Confirm `kubectl get pods -n rcn -l app.kubernetes.io/name=coord` shows `3/3` `Running` and `Ready` on `:v0.2.0` (your target `:vX.Y.Z` release tag) and inspect `kubectl logs -n rcn -l app.kubernetes.io/name=coord --tail=50` for clean quorum and zero TLS/SQLite errors.
    - Verify RFC 5389 STUN Binding Response on `coord.retrocomp.network:3478`.
    - Verify Prometheus `/metrics` across canary Endpoints: `rcn_coord_connected == 1`, `rcn_lease_expired == 0`, and `rcn_sync_epoch` matching `coord` head epoch.
 
@@ -498,16 +560,16 @@ Production `coord` runs as a 3-replica Kubernetes `StatefulSet/coord` (`coord-0`
   ```
 - **PVC / SQLite Backup Restore Rollback (`epoch_bump_unblocks_sync`)**: Whenever you must restore `/var/lib/rcn/coord.db` from a pre-upgrade (or older) SQLite backup, you **MUST** advance the restored database epoch strictly above the live fleet maximum (`formal/CoordFailure.v`: **`epoch_bump_unblocks_sync`**) **before** scaling `StatefulSet/coord` back up (complete recovery pod manifest in [NOC_PLAYBOOKS.md — Playbook 6](NOC_PLAYBOOKS.md#playbook-6-coordinator-rollback--stale-backup-bump-epoch-recovery)):
   1. Determine `<fleet_max>` = the highest `rcn_sync_epoch` observed across Prometheus `/metrics` (or `coord` logs prior to failure).
-  2. Scale `StatefulSet/coord` to `0` (`kubectl scale statefulset/coord -n rcn --replicas=0`), mount `data-coord-0` in a temporary recovery pod, restore the verified backup (removing stale `-wal`/`-shm` sidecars and old `raft.db*`), re-apply any revocations executed since the backup, and run:
+  2. Scale `StatefulSet/coord` to `0` (`kubectl scale statefulset/coord -n rcn --replicas=0`), mount `rcn-data-coord-0` in a temporary recovery pod, restore the verified backup (removing stale `-wal`/`-shm` sidecars and old `raft.db*`), re-apply any revocations executed since the backup, and run:
      ```bash
      kubectl exec -n rcn coord-recovery -- rcn-noc bump-epoch \
        --db /var/lib/rcn/coord.db \
-       --key-file /etc/rcn/coord-v1.key \
+       --key-file /etc/rcn/keys/coord-v1.key \
        --lease-ttl 24h \
        --to <fleet_max + 1000>
      # Output: bumped epoch to <fleet_max + 1000>
      ```
-  3. Copy the bumped snapshot identically onto `data-coord-1` and `data-coord-2` (with clean Raft WALs), scale `StatefulSet/coord` back to `3`, and confirm Endpoints immediately resume syncing and advancing `rcn_sync_epoch`.
+  3. Stream the bumped snapshot out via `rcn-noc backup --db-path /var/lib/rcn/coord.db --out -`, copy it identically onto `rcn-data-coord-1` and `rcn-data-coord-2` (with clean Raft WALs), scale `StatefulSet/coord` back to `3`, and confirm Endpoints immediately resume syncing and advancing `rcn_sync_epoch`.
 
 ### 8.3 Mandatory Two-Phase Raft Command Rule (`coord/raft/raftstore.go`)
 
@@ -639,12 +701,30 @@ RCN_OS_VERSION=v0.1.0-dev ./rcn-os/build_image.sh
 
 During a planned authority key rollover (Section 6.3B / Section 8.4 Axis 2 / [Playbook 8](NOC_PLAYBOOKS.md#playbook-8-signing-key-rotation-key_id-overlap--safe-deposit-box-recovery-key)), the **overlap `rcn-os` release** that bakes the new `coord-v2027` public key alongside `coord-v1` **must** still be signed (`rcn-noc sign-ota`) using the **currently pinned** `coord-v1.key` so live Endpoints can verify and install it. Only after 100% of active Endpoints have upgraded to an `rcn-os` image pinning `coord-v2027` (or a dedicated `--ota-pub-file` trust bundle) may subsequent OTA releases be signed with `coord-v2027.key`. For emergency compromise recovery, sign the replacement `rcn-os` release with the pre-pinned offline safe-deposit-box recovery key (`coord-recovery-v1.key`).
 
-### 8.6 Rollout & Cryptographic Cutover Flow
+### 8.6 Multi-Arch Container Image CI & GHCR Release Workflow
+
+Control-plane and blind-relay container images are verified and published through two GitHub Actions workflows in the root `retrocompnet` repository:
+
+- **Continuous Integration (`.github/workflows/ci.yml`):** Runs on pull requests, pushes to `main`, and as a reusable gate (`workflow_call`) with three jobs:
+  - `go-bazel`: enforces `gofmt`, builds `//...`, cross-compiles `//endpoint:endpoint` for `linux/arm64`, and runs `bazel test --@rules_go//go/config:race --test_output=errors //...`.
+  - `formal-rocq`: verifies `formal` proofs under `rocq/rocq-prover:9.3.0` (`make verify`) with zero axioms.
+  - `policy-and-lint`: runs `cue fmt --check`, `./infrastructure/k8s/cue/validate.sh`, `actionlint`, and `shellcheck`.
+- **Tag-Driven Multi-Arch GHCR Release (`.github/workflows/release-images.yml`):** Triggered when an annotated semver release tag (`v*.*.*`, e.g., `v0.1.0`) is pushed to `retrocompnet` (or manually via `workflow_dispatch` as a dry-run build):
+  1. Runs `.github/workflows/ci.yml` as a blocking `verify` job before building release images.
+  2. Cross-compiles statically linked, version-stamped binaries via Bazel (`--stamp --workspace_status_command=tools/workspace_status.sh --@rules_go//go/config:pure`) for both `linux/amd64` and `linux/arm64` into `stage/dist/{amd64,arm64}/{coord,rcn-noc,relay}` plus `stage/coord-entrypoint.sh`.
+  3. Builds and pushes multi-arch OCI manifest lists (`linux/amd64,linux/arm64`) to GitHub Container Registry using `infrastructure/containers/Containerfile.coord` and `infrastructure/containers/Containerfile.relay` with strictly semver-pinned tags (`latest=false`, matching `infrastructure/k8s/cue/rcn_k8s.cue`):
+     - `ghcr.io/retrocompnet/coord:vX.Y.Z` (embeds `/usr/local/bin/coord`, `/usr/local/bin/rcn-noc`, and `/usr/local/bin/coord-entrypoint.sh`)
+     - `ghcr.io/retrocompnet/relay:vX.Y.Z` (embeds `/usr/local/bin/relay`)
+  4. Signs each published image digest with Sigstore Cosign (`cosign sign --yes`).
+
+For local multi-arch or single-arch container builds, see [infrastructure/k8s/README.md](../infrastructure/k8s/README.md).
+
+### 8.7 Rollout & Cryptographic Cutover Flow
 
 ```mermaid
 flowchart TD
   subgraph RaftUpgrade["3-Node Raft HA Rolling Upgrade on VKE (StatefulSet/coord, Zero Downtime)"]
-    R0["Pre-Flight: 3/3 Quorum + PDB minAvailable: 2 + Online .backup (coord.db & raft.db)"]
+    R0["Pre-Flight: 3/3 Quorum + PDB minAvailable: 2 + rcn-noc backup & verify-db (coord.db & raft.db)"]
     R1["Step 1: kubectl set image Rolls coord-2 (Wait Ready + LastApplied == CommitIndex)"]
     R2["Step 2: Roll coord-1 (Wait Ready + LastApplied == CommitIndex)"]
     R3["Step 3: Roll coord-0 (Leader Failover in < 500 ms to Upgraded Replica)"]

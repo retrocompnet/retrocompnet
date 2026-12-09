@@ -23,7 +23,7 @@ To run an RCN Endpoint appliance (`rcn-os`), you need:
 `rcn-os` is a minimal, immutable **Alpine Linux (`aarch64`)** appliance image built with `ghcr.io/raspi-alpine/builder`. All runtime logs write to RAM (`tmpfs`), while only your WireGuard keys, ML-KEM-1024 seed, settings, and 1:1 NAT table are persisted to `/data/user/endpoint.db`.
 
 ### Option A: Download Official Release Image
-1. Download the latest `rcn_os-<version>-aarch64.img.gz` image and its `.sha384` / signature file from the official RCN releases page at **`https://retrocomp.network/downloads`** (or `https://updates.retrocomp.network/`).
+1. Download the latest `rcn_os-<version>-aarch64.img.gz` image along with its `release-manifest.json` and `.sha384` checksum file from the official GitHub releases page at **`https://github.com/retrocompnet/rcn-os/releases`** (project homepage: `https://retrocomp.network/`).
 2. Verify the image checksum before flashing:
    ```bash
    sha384sum -c rcn_os-*.img.gz.sha384
@@ -54,7 +54,7 @@ cd rcn-os && ./build_image.sh
 1. Plug an **Ethernet cable** from your LAN into the Raspberry Pi, then connect **USB power**.
 2. Wait ~30–60 seconds for Alpine `rcn-os` to boot and start the `endpoint` OpenRC service and Avahi mDNS.
 3. On a modern computer on the same LAN, open a web browser and go to:
-   - **`http://rcn-endpoint.local/`** (if your OS does not resolve `rcn-endpoint.local`, try `http://rcn.local/` or check your router's DHCP lease table for the Pi's LAN IP address).
+   - **`http://rcn.local/`** (if your OS does not resolve mDNS `.local` hostnames, check your router's DHCP lease table for the Pi's LAN IP address and open `http://<pi-lan-ip>/`).
 4. On first boot, the Endpoint automatically generates and saves two cryptographic keypairs in `/data/user/endpoint.db` and displays **both** 44-character fingerprints on the dashboard:
    - **Public Key** (44-character base64 WireGuard Curve25519 public key)
    - **ML-KEM-1024 Fingerprint** (44-character base64 `SHA-256` commitment of your 1,568-byte post-quantum ML-KEM-1024 public key)
@@ -80,15 +80,15 @@ After the event, the NOC will enroll your keys and send you a **physical postal 
 
 With your physical welcome letter in hand:
 
-1. Open **`http://rcn-endpoint.local/settings`** in your browser.
+1. Open **`http://rcn.local/settings`** in your browser.
 2. Enter your assigned **Management IP** (`10.253.x.x`) and **DNS Zone** (`<user>.user.i.retrocomp.network`) from the welcome letter, and save.
    - *(Power-user CLI equivalent via the Endpoint JSON API:)*
      ```bash
-     curl -s -X POST http://rcn-endpoint.local/api/v1/settings \
+     curl -s -X POST http://rcn.local/api/v1/settings \
        -H 'Content-Type: application/json' \
        -d '{"mgmt_ip":"10.253.0.42","dns_zone":"alice.user.i.retrocomp.network","lan_mode":"dhcp"}'
      ```
-3. Return to the dashboard (`http://rcn-endpoint.local/`) or inspect **`http://rcn-endpoint.local/api/v1/status`** to confirm live activation:
+3. Return to the dashboard (`http://rcn.local/`) or inspect **`http://rcn.local/api/v1/status`** to confirm live activation:
    ```json
    {
      "FirstTimeSetup": false,
@@ -121,12 +121,12 @@ Configure your retro computer (VAX, Amiga, Classic Mac, Windows 95/98, DOS/mTCP,
 - **DNS Server** set to **`10.254.254.253`** (or your Endpoint's LAN IP if running local caching DNS).
 
 ### Step 2: Request a Client Overlay IP (`10.128.0.0/10`) & Map 1:1 NAT
-1. Open **`http://rcn-endpoint.local/ip`**.
+1. Open **`http://rcn.local/ip`**.
 2. Request a new dynamic client overlay IP (allocated from **`10.128.0.0/10`**, e.g., `10.128.0.15`, up to your quota of 16 IPs).
 3. Map that overlay client IP 1:1 to your retro computer's static LAN IP (e.g., `10.128.0.15 ↔ 192.168.1.35`).
    - *(Power-user CLI equivalent via `/api/v1/nat`, which atomically updates kernel `nftables` table `rcn_nat` and persists to SQLite:)*
      ```bash
-     curl -s -X POST http://rcn-endpoint.local/api/v1/nat \
+     curl -s -X POST http://rcn.local/api/v1/nat \
        -H 'Content-Type: application/json' \
        -d '[{"overlay_client_ip":"10.128.0.15","local_lan_ip":"192.168.1.35"}]'
      ```
@@ -136,7 +136,7 @@ Configure your retro computer (VAX, Amiga, Classic Mac, Windows 95/98, DOS/mTCP,
 > **Vintage Protocol Tip (FTP / IRC):** 1:1 NAT handles Telnet, Gopher, HTTP/1.0, NNTP, SMTP, SSH, and **Passive FTP (`PASV`)** seamlessly. If an older FTP client defaults to Active mode (`PORT`), switch it to Passive mode (`PASV`) so it does not advertise its private LAN IP inside the FTP control stream.
 
 ### Step 3: Add Hostnames on `/dns`
-1. Open **`http://rcn-endpoint.local/dns`** to view your delegated zone (`<user>.user.i.retrocomp.network`) and the fixed internal service addresses (`10.254.254.253` DNS, `10.254.254.254` RPC).
+1. Open **`http://rcn.local/dns`** to view your delegated zone (`<user>.user.i.retrocomp.network`) and the fixed internal service addresses (`10.254.254.253` DNS, `10.254.254.254` RPC).
 2. Add `A` records mapping each vintage host name to its `10.128.x.x` client IP (for example, `vax1.alice.user.i.retrocomp.network → 10.128.0.15`).
 3. With search domains `$USER.user.i.retrocomp.network`, `user.i.retrocomp.network` and `ndots:2`, you can reach other subscribers' machines using short names like `telnet crystaldragon.jtgans`!
 

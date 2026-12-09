@@ -10,12 +10,13 @@
 
 | Workload / Resource | Kind & Name | Namespace | Purpose & Storage |
 | :--- | :--- | :--- | :--- |
-| **Coordination Cluster** | `StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2`) | `rcn` | 3-node `go.etcd.io/raft/v3` control plane (`:9443` gRPC TLS, `:3478` STUN, `:53` internal DNS, `:9444` Raft mTLS). PVCs `data-coord-0..2` mounted at `/var/lib/rcn` (`coord.db`, `raft.db`). |
+| **Coordination Cluster** | `StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2`) | `rcn` | 3-node `go.etcd.io/raft/v3` control plane (`:9443` gRPC mTLS, `:3478` STUN, `:5353` internal DNS, `:9444` Raft mTLS). PVCs `rcn-data-coord-0..2` mounted at `/var/lib/rcn` (`coord.db`, `raft.db`). |
 | **Raft Peer DNS** | `Service/coord-headless` (`clusterIP: None`) | `rcn` | Stable Raft peer FQDNs: `coord-{0,1,2}.coord-headless.rcn.svc.cluster.local:9444`. |
-| **Public Coordinator LB** | `Service/coord` (`LoadBalancer`) | `rcn` | Backs `coord.retrocomp.network` (`9443/tcp`, `3478/udp`, `51820/udp`, `53/udp+tcp`). |
+| **Public Coordinator LB** | `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`) | `rcn` | Backs `coord.retrocomp.network` (`9443/tcp` gRPC mTLS, `3478/udp` STUN). Does **not** expose `51820/udp` or internal DNS. |
+| **Internal Coordinator DNS** | `Service/coord-internal` (`ClusterIP`) | `rcn` | Exposes internal RCN DNS (`53/udp` → `5353/udp`) strictly inside the cluster. |
 | **Quorum Guardrail** | `PodDisruptionBudget/coord-pdb` | `rcn` | `minAvailable: 2` — guarantees 2-of-3 Raft quorum during drains/upgrades. |
-| **Signing & TLS Secrets** | `Secret/rcn-coord-signing-key`, `Secret/rcn-coord-tls` | `rcn` | Mounted read-only at `/etc/rcn/coord-v1.key` and `/etc/rcn/tls/`. |
-| **Pinned Public Bundle** | `ConfigMap/rcn-coord-pub` | `rcn` | Public-only `coord-v1.pub.json` mounted at `/etc/rcn/coord-v1.pub.json` (shared with relays). |
+| **Signing & TLS Secrets** | `Secret/rcn-coord-signing-key`, `Secret/rcn-coord-tls`, `Secret/rcn-coord-raft-tls` | `rcn` | Mounted read-only at `/etc/rcn/keys/coord-v1.key`, `/etc/rcn/tls/`, and `/etc/rcn/raft-tls/`. |
+| **Pinned Public Bundles** | `ConfigMap/rcn-coord-pub`, `ConfigMap/rcn-coord-tls-ca` | `rcn` | Public-only `coord-v1.pub.json` (`/etc/rcn/coord-v1.pub.json`) and server TLS CA (`ca.crt` at `/etc/rcn-tls/ca.crt`, shared with relays). |
 | **Primary Blind Relay** | `Deployment/relay-us-west` + `Service/relay-us-west` | `rcn` | Stateless zero-private-key `RCNR` UDP relay (`51820/udp`, STUN `3478/udp`, `externalTrafficPolicy: Local`). |
 
 ### Find Current Raft Leader & Cluster Health (30-Second Triage)
@@ -35,7 +36,7 @@ done
 ## Playbook 1: In-Person Subscriber Onboarding & Enrollment
 
 ### Trigger
-A vetted adult human has met a NOC representative in person (e.g., Vintage Computer Festival or retrocomputing meetup), presented valid government photo ID, signed the physical Subscriber Agreement, and provided their Endpoint's `http://rcn-endpoint.local/` printout.
+A vetted adult human has met a NOC representative in person (e.g., Vintage Computer Festival or retrocomputing meetup), presented valid government photo ID, signed the physical Subscriber Agreement, and provided their Endpoint's `http://rcn.local/` printout.
 
 ### Pre-Flight
 1. **Identity & Age Check (In Person):** Visually inspect valid **government-issued photo ID** confirming the applicant is a natural person **`>= 18` years old**. **Never** photocopy, scan, or photograph the ID.
@@ -50,15 +51,16 @@ A vetted adult human has met a NOC representative in person (e.g., Vintage Compu
    ```bash
    kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
      --db /var/lib/rcn/coord.db \
-     --key-file /etc/rcn/coord-v1.key
+     --key-file /etc/rcn/keys/coord-v1.key
    ```
 
 ### Exact Commands
+#### Step 1 — Enroll the Subscriber Peer on `coord`
 ```bash
 # Run on the active Raft leader pod (e.g., coord-0):
 kubectl exec -n rcn coord-0 -- rcn-noc enroll \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --lease-ttl 24h \
   --node-id 42 \
   --wg-pubkey-b64 "<44-CHAR-BASE64-WG-PUBKEY>" \
@@ -70,12 +72,60 @@ kubectl exec -n rcn coord-0 -- rcn-noc enroll \
 ```
 *(Optional: append repeatable `--underlay <host:port>` flags only if the subscriber has a static public IP.)*
 
+#### Step 2 — Issue & Provision Endpoint mTLS Client Certificate (`--auth-mode mtls`)
+Production `StatefulSet/coord` runs with `--auth-mode mtls`, verifying each subscriber Endpoint's SPIFFE mTLS client certificate (`URI:spiffe://retrocomp.network/node/<node_id>`) against `Secret/rcn-coord-tls` (`ca.crt` mounted at `/etc/rcn/tls/ca.crt`).
+
+1. **One-Time CA Bootstrap (only if the endpoint client CA does not yet exist on the offline NOC workstation):**
+   ```bash
+   rcn-noc gen-ca \
+     --common-name "Retrocomp Network Endpoint Client CA" \
+     --valid-days 3650 \
+     --cert-out /secure/offline/client-ca.crt \
+     --key-out /secure/offline/client-ca.key
+   # Load /secure/offline/client-ca.crt into Secret/rcn-coord-tls as ca.crt (separate from the Raft/server CA).
+   ```
+2. **Issue Per-Node mTLS Client Certificate (on the offline NOC workstation):**
+   ```bash
+   rcn-noc issue-cert \
+     --ca-cert /secure/offline/client-ca.crt \
+     --ca-key /secure/offline/client-ca.key \
+     --role node \
+     --id 42 \
+     --valid-days 365 \
+     --cert-out ./node-42.crt \
+     --key-out ./node-42.key
+   # Expected output: issued node cert id=42 (cert=./node-42.crt, key=./node-42.key)
+   ```
+3. **Provision Certificates & `/etc/conf.d/endpoint` on the Subscriber's Raspberry Pi (`rcn-os`):**
+   Deliver `node-42.crt` (`0644`), `node-42.key` (`0600`), and the coordinator server CA (`ca.crt` matching `ConfigMap/rcn-coord-tls-ca`, `0644`) onto the Endpoint:
+   ```sh
+   install -d -m 0700 /data/rcn
+   install -d -m 0755 /etc/rcn/tls
+   install -m 0644 node-42.crt /data/rcn/node.crt
+   install -m 0600 node-42.key /data/rcn/node.key
+   install -m 0644 server-ca.crt /etc/rcn/tls/ca.crt
+   ```
+   Configure `/etc/conf.d/endpoint` (matching the template in `rcn-os/stages/60/50-endpoint.sh`) and restart the service:
+   ```sh
+   COORD_ADDR="coord.retrocomp.network:9443"
+   STUN_ADDR="coord.retrocomp.network:3478"
+   RELAY_ADDR="us-west.relay.retrocomp.network:51820"
+   TLS_CA="/etc/rcn/tls/ca.crt"
+   TLS_CERT="/data/rcn/node.crt"
+   TLS_KEY="/data/rcn/node.key"
+   TLS_SERVER_NAME="coord.retrocomp.network"
+   ```
+   ```sh
+   rc-service endpoint restart
+   ```
+   Shred the temporary local copy of `node-42.key` on the NOC workstation (`shred -u ./node-42.key`) once provisioned.
+
 ### Verification
 1. Confirm the enrolled peer, management IP, relay region, and username appear in `list-peers`:
    ```bash
    kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
      --db /var/lib/rcn/coord.db \
-     --key-file /etc/rcn/coord-v1.key | grep "node=42 "
+     --key-file /etc/rcn/keys/coord-v1.key | grep "node=42 "
    ```
 2. Once the subscriber plugs in their Raspberry Pi, verify the Endpoint syncs, auto-registers its 1,568-byte ML-KEM-1024 public key (`RegisterMLKEMKey`), and reports healthy metrics:
    ```bash
@@ -99,10 +149,10 @@ Confirmed violation of the [Terms of Service](TERMS_OF_SERVICE.md): DoS/packet f
 ### Pre-Flight
 1. Identify the active Raft leader pod (`LEADER`) and confirm the offending subscriber's `NODE_ID` and `wg_pubkey`:
    ```bash
-   kubectl get pods -n rcn -l app=coord
+   kubectl get pods -n rcn -l app.kubernetes.io/name=coord
    kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
      --db /var/lib/rcn/coord.db \
-     --key-file /etc/rcn/coord-v1.key
+     --key-file /etc/rcn/keys/coord-v1.key
    ```
 2. Record the current epoch and the offending `wg_pubkey` in the incident log before revoking.
 
@@ -114,7 +164,7 @@ NODE_ID=<OFFENDING_NODE_ID>
 
 kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id "$NODE_ID"
 # Expected output: revoked node <NODE_ID> (epoch=<E_NEW>)
 ```
@@ -124,14 +174,14 @@ kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
 1. Confirm the peer is gone from `list-peers` and present in `list-revoked` at `<E_NEW>`:
    ```bash
    kubectl exec -n rcn "$LEADER" -- rcn-noc list-peers \
-     --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key | grep "node=${NODE_ID} " || echo "CONFIRMED REMOVED"
+     --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key | grep "node=${NODE_ID} " || echo "CONFIRMED REMOVED"
    kubectl exec -n rcn "$LEADER" -- rcn-noc list-revoked \
-     --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key | tail -n 5
+     --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key | tail -n 5
    ```
 2. Confirm connected Endpoints advanced `rcn_sync_epoch >= <E_NEW>` (revocation bypasses `PSKApplyDebounce`, evicting the peer and zeroing its ML-KEM PSK immediately; even partitioned peers fail closed within `<= 24h`, proved by `bounded_revocation_under_partition`).
 3. Confirm blind relays (`Deployment/relay-us-west` and regional siblings) dropped traffic from the revoked key (`dropped_unauthorized` / `DroppedUnauthorized` cutoff):
    ```bash
-   kubectl logs -n rcn -l app=relay --since=5m | grep -iE "unauthorized|epoch|revoke" || true
+   kubectl logs -n rcn -l app.kubernetes.io/name=relay --since=5m | grep -iE "unauthorized|epoch|revoke" || true
    ```
 4. **Notification Cascade & Safe-Deposit-Box Disposition** (retrieve paper record from bank safe-deposit box):
    - **Step 1 — Phone Call:** Call the recorded phone number to explain the immediate disconnection.
@@ -153,9 +203,9 @@ kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
 ### Pre-Flight
 1. Check `coord` logs for automated `reaper` revocation and inspect `list-revoked`:
    ```bash
-   kubectl logs -n rcn -l app=coord --since=24h | grep -iE "reaper|neglect|revok" || true
+   kubectl logs -n rcn -l app.kubernetes.io/name=coord --since=24h | grep -iE "reaper|neglect|revok" || true
    kubectl exec -n rcn coord-0 -- rcn-noc list-revoked \
-     --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key | tail -n 10
+     --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key | tail -n 10
    ```
 2. If automated `reaper` is disabled and `RCNEndpointUnreachable30d` triggered manually, confirm the peer has been continuously unreachable for 30 days in Prometheus before revoking.
 
@@ -165,7 +215,7 @@ kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
 LEADER=coord-0
 kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id <INACTIVE_NODE_ID>
 ```
 - Confirm child `10.128.0.0/10` client IPs were released (`ON DELETE CASCADE`, avoiding the 596-day worst-case TTL step-down).
@@ -175,12 +225,12 @@ kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
 1. Retrieve the subscriber's carbon-paper folder from the safe-deposit box.
 2. Authenticate the caller verbally over **PhreakNet** using their **20-word physical recovery passphrase**. **Never** ask for any computer password.
 3. Instruct the subscriber to reset/regenerate a **brand-new** WireGuard X25519 + ML-KEM-1024 keypair on their Endpoint (revoked keys are permanently blocked by `revoked_keys`) and read out the new 44-char WG public key and 44-char ML-KEM-1024 SHA-256 fingerprint.
-4. Enroll the fresh keypair under a **new** `node-id` (you may reuse their prior `10.253.x.y` management IP and `--username`):
+4. Enroll the fresh keypair under a **new** `node-id` (you may reuse their prior `10.253.x.y` management IP and `--username`) and issue a new mTLS client certificate for `<NEW_NODE_ID>` per Playbook 1 Step 2:
    ```bash
    LEADER=coord-0
    kubectl exec -n rcn "$LEADER" -- rcn-noc enroll \
      --db /var/lib/rcn/coord.db \
-     --key-file /etc/rcn/coord-v1.key \
+     --key-file /etc/rcn/keys/coord-v1.key \
      --lease-ttl 24h \
      --node-id <NEW_NODE_ID> \
      --wg-pubkey-b64 "<NEW-44-CHAR-WG-PUBKEY>" \
@@ -209,7 +259,7 @@ A subscriber reports a failed, lost, or physically stolen Raspberry Pi or microS
 1. Look up the subscriber's current `OLD_NODE_ID`, `mgmt-ip`, `relay-region`, and `username`:
    ```bash
    kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
-     --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key | grep "<username>"
+     --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key | grep "<username>"
    ```
 2. Verify the caller's identity via their **20-word physical recovery passphrase over PhreakNet** (or in person) before issuing any replacement enrollment. (Revocation of a reported-stolen device may proceed immediately to minimize exposure.)
 
@@ -222,14 +272,15 @@ NEW_NODE_ID=<NEW_NODE_ID>
 # Step 1: Immediately revoke the lost/stolen Pi's key:
 kubectl exec -n rcn "$LEADER" -- rcn-noc revoke \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --node-id "$OLD_NODE_ID"
 
 # Step 2: After subscriber flashes a fresh rcn-os SD card and verifies 20-word passphrase,
-# enroll the replacement Pi's newly generated X25519 + ML-KEM-1024 commitment:
+# enroll the replacement Pi's newly generated X25519 + ML-KEM-1024 commitment
+# (and issue a fresh mTLS client cert for $NEW_NODE_ID per Playbook 1 Step 2):
 kubectl exec -n rcn "$LEADER" -- rcn-noc enroll \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --lease-ttl 24h \
   --node-id "$NEW_NODE_ID" \
   --wg-pubkey-b64 "<REPLACEMENT-44-CHAR-WG-PUBKEY>" \
@@ -261,30 +312,28 @@ Deploying a new `coord` / `rcn-noc` container image tag to `StatefulSet/coord` i
 3. **Verify 3/3 Quorum & PDB:** Abort if fewer than 3 replicas are `Ready` (restarting a second pod in a 3-node cluster loses quorum):
    ```bash
    kubectl get statefulset coord -n rcn
-   kubectl get pods -n rcn -l app=coord -o wide
+   kubectl get pods -n rcn -l app.kubernetes.io/name=coord -o wide
    kubectl get pdb coord-pdb -n rcn -o yaml
    # Must confirm: READY 3/3, PodDisruptionBudget minAvailable: 2
    ```
-4. **Online Backup of Both SQLite & Raft WAL Across All 3 Pods:** Execute Playbook 11 (or inline snippet below) before changing the image:
+4. **Online Backup of Both SQLite & Raft WAL Across All 3 Pods:** Execute Playbook 11 (or inline snippet below using native `rcn-noc`, which works under `readOnlyRootFilesystem: true` with zero `sqlite3` CLI and no `/tmp` volume) before changing the image:
    ```bash
    TS=$(date -u +%Y%m%dT%H%M%SZ)
    for p in coord-0 coord-1 coord-2; do
-     kubectl exec -n rcn "$p" -- sqlite3 /var/lib/rcn/coord.db ".backup '/tmp/coord-${p}-${TS}.db'"
-     kubectl exec -n rcn "$p" -- sqlite3 /var/lib/rcn/raft.db  ".backup '/tmp/raft-${p}-${TS}.db'"
-     kubectl exec -n rcn "$p" -- sqlite3 "/tmp/coord-${p}-${TS}.db" "PRAGMA integrity_check;"
-     kubectl exec -n rcn "$p" -- sqlite3 "/tmp/raft-${p}-${TS}.db"  "PRAGMA integrity_check;"
-     kubectl cp "rcn/${p}:/tmp/coord-${p}-${TS}.db" "./coord-${p}-${TS}.db"
-     kubectl cp "rcn/${p}:/tmp/raft-${p}-${TS}.db"  "./raft-${p}-${TS}.db"
-     kubectl exec -n rcn "$p" -- rm -f "/tmp/coord-${p}-${TS}.db" "/tmp/raft-${p}-${TS}.db"
+     kubectl exec -n rcn "$p" -- rcn-noc verify-db --db-path /var/lib/rcn/coord.db
+     kubectl exec -n rcn "$p" -- rcn-noc verify-db --db-path /var/lib/rcn/raft.db
+     kubectl exec -n rcn "$p" -- rcn-noc backup --db-path /var/lib/rcn/coord.db --out - > "./coord-${p}-${TS}.db"
+     kubectl exec -n rcn "$p" -- rcn-noc backup --db-path /var/lib/rcn/raft.db  --out - > "./raft-${p}-${TS}.db"
    done
    ```
 5. Record the current head epoch from `coord-0` before rollout:
    ```bash
-   kubectl exec -n rcn coord-0 -- sqlite3 /var/lib/rcn/coord.db "SELECT value FROM meta WHERE key='epoch';"
+   kubectl exec -n rcn coord-0 -- rcn-noc verify-db --db-path /var/lib/rcn/coord.db
+   # Expected output: integrity=ok epoch=<N>
    ```
 
 ### Exact Commands
-`StatefulSet/coord` uses `updateStrategy.type: RollingUpdate` (`podManagementPolicy: OrderedReady`), upgrading pods one at a time in reverse ordinal order (`coord-2` → `coord-1` → `coord-0`), waiting for readiness probes (`LastApplied == CommitIndex` / gRPC healthy) before proceeding. When the active leader pod is rolled, `go.etcd.io/raft/v3` elects an already-upgraded follower in **`< 500 ms`** while P2P data-plane tunnels remain completely untouched.
+`StatefulSet/coord` uses `podManagementPolicy: Parallel` (so all 3 replicas start concurrently during initial scale-up to form Raft quorum) with `updateStrategy.type: RollingUpdate`, which still upgrades pods one at a time in reverse ordinal order (`coord-2` → `coord-1` → `coord-0`), waiting for readiness probes (`:9443` ready) before proceeding. When the active leader pod is rolled, `go.etcd.io/raft/v3` elects an already-upgraded follower in **`< 500 ms`** while P2P data-plane tunnels remain completely untouched.
 
 ```bash
 # Always pin a semver release tag (:v0.1.0, :v0.2.0, :vX.Y.Z — never :latest or a raw commit SHA):
@@ -298,7 +347,7 @@ kubectl rollout status statefulset/coord -n rcn --timeout=5m
 ### Verification
 1. Confirm `3/3` pods are `Running` and `Ready` on `$NEW_IMAGE`:
    ```bash
-   kubectl get pods -n rcn -l app=coord -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[0].image
+   kubectl get pods -n rcn -l app.kubernetes.io/name=coord -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[0].image
    ```
 2. Confirm clean Raft quorum, single leader, and zero TLS/SQLite errors in pod logs:
    ```bash
@@ -328,14 +377,14 @@ Catastrophic PVC/disk corruption or failed migration requiring restoration of an
 
 ### Pre-Flight
 1. Determine `<fleet_max>` = the highest `rcn_sync_epoch` observed across Prometheus (`max(rcn_sync_epoch)`) or pre-incident `coord` logs. Choose `<TARGET_EPOCH> = <fleet_max> + 1000` (or `+ 10000` if uncertain).
-2. Decrypt and verify the SQLite backup locally (`PRAGMA integrity_check;`).
+2. Decrypt and verify the SQLite backup locally (`rcn-noc verify-db --db-path ./coord-verified-backup.db`).
 3. Audit physical/NOC logs for **any `revoke` or `RotateKey` executed between `E_bak` and `E_fleet`** — every such revocation MUST be re-applied before starting `coord`, or revoked keys would reappear.
 
 ### Exact Commands
 ```bash
 # Step 1: Quiesce all 3 coordinator replicas so no stale epochs are served:
 kubectl scale statefulset/coord -n rcn --replicas=0
-kubectl wait --for=delete pod -l app=coord -n rcn --timeout=120s
+kubectl wait --for=delete pod -l app.kubernetes.io/name=coord -n rcn --timeout=120s
 
 # Step 2: Launch a temporary recovery pod mounting coord-0's PVC and signing key
 # (replace :v0.1.0 with your known-good semver release tag :vX.Y.Z):
@@ -348,13 +397,13 @@ kubectl run coord-recovery -n rcn --restart=Never \
         "image": "ghcr.io/retrocompnet/coord:v0.1.0",
         "command": ["sleep", "3600"],
         "volumeMounts": [
-          {"name": "data", "mountPath": "/var/lib/rcn"},
-          {"name": "signing-key", "mountPath": "/etc/rcn", "readOnly": true}
+          {"name": "rcn-data", "mountPath": "/var/lib/rcn"},
+          {"name": "rcn-coord-signing-key", "mountPath": "/etc/rcn/keys", "readOnly": true}
         ]
       }],
       "volumes": [
-        {"name": "data", "persistentVolumeClaim": {"claimName": "data-coord-0"}},
-        {"name": "signing-key", "secret": {"secretName": "rcn-coord-signing-key", "defaultMode": 256}}
+        {"name": "rcn-data", "persistentVolumeClaim": {"claimName": "rcn-data-coord-0"}},
+        {"name": "rcn-coord-signing-key", "secret": {"secretName": "rcn-coord-signing-key", "defaultMode": 256}}
       ]
     }
   }'
@@ -368,23 +417,24 @@ kubectl cp "./coord-verified-backup.db" "rcn/coord-recovery:/var/lib/rcn/coord.d
 
 # Step 4: Re-apply any revocations that occurred after the backup timestamp:
 # kubectl exec -n rcn coord-recovery -- rcn-noc revoke \
-#   --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key --node-id <REVOKED_ID>
+#   --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key --node-id <REVOKED_ID>
 
 # Step 5: Bump epoch strictly above fleet_max + 1000:
 TARGET_EPOCH=$((FLEET_MAX + 1000))
 kubectl exec -n rcn coord-recovery -- rcn-noc bump-epoch \
   --db /var/lib/rcn/coord.db \
-  --key-file /etc/rcn/coord-v1.key \
+  --key-file /etc/rcn/keys/coord-v1.key \
   --lease-ttl 24h \
   --to "$TARGET_EPOCH"
 # Expected output: bumped epoch to <TARGET_EPOCH>
 
-# Step 6: Copy the bumped coord.db snapshot out to seed coord-1 and coord-2 identically:
-kubectl exec -n rcn coord-recovery -- sqlite3 /var/lib/rcn/coord.db ".backup '/tmp/coord-bumped.db'"
-kubectl cp "rcn/coord-recovery:/tmp/coord-bumped.db" "./coord-bumped.db"
+# Step 6: Verify and stream the bumped coord.db snapshot out to seed coord-1 and coord-2 identically
+# (uses native rcn-noc; works under readOnlyRootFilesystem with zero sqlite3 CLI and no /tmp mount):
+kubectl exec -n rcn coord-recovery -- rcn-noc verify-db --db-path /var/lib/rcn/coord.db
+kubectl exec -n rcn coord-recovery -- rcn-noc backup --db-path /var/lib/rcn/coord.db --out - > "./coord-bumped.db"
 kubectl delete pod coord-recovery -n rcn
 ```
-Repeat the PVC copy step (placing `./coord-bumped.db` at `/var/lib/rcn/coord.db` and clearing old `raft.db*` / `coord.db-wal` / `coord.db-shm`) for `data-coord-1` and `data-coord-2` so all three replicas start with bit-identical state and clean Raft WALs, then scale back up:
+Repeat the PVC copy step (placing `./coord-bumped.db` at `/var/lib/rcn/coord.db` and clearing old `raft.db*` / `coord.db-wal` / `coord.db-shm`) for `rcn-data-coord-1` and `rcn-data-coord-2` so all three replicas start with bit-identical state and clean Raft WALs, then scale back up:
 ```bash
 kubectl scale statefulset/coord -n rcn --replicas=3
 kubectl rollout status statefulset/coord -n rcn --timeout=5m
@@ -433,8 +483,8 @@ All `coord` pods are unreachable or `>= 2` of 3 Raft replicas are lost (loss of 
 4. **Verify Anti-Thundering-Herd Settings During Post-Outage Storm:** Confirm `coord` pods run with `--compact-broadcast=true` (`~3.5 KiB` deltas / compact snapshots omitting 1,568 B ML-KEM keys) and bounded `--max-concurrent-full-syncs` (`MaxConcurrentFullSyncs`) so the post-24h reconnect storm cannot exhaust pod CPU or memory:
    ```bash
    kubectl get statefulset coord -n rcn -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
-   kubectl top pods -n rcn -l app=coord
-   kubectl logs -n rcn -l app=coord -f | grep -E "refreshed key table lease|full sync|leader|error"
+   kubectl top pods -n rcn -l app.kubernetes.io/name=coord
+   kubectl logs -n rcn -l app.kubernetes.io/name=coord -f | grep -E "refreshed key table lease|full sync|leader|error"
    ```
 
 ### Verification
@@ -454,7 +504,7 @@ If `coord` pods OOM or experience CPU throttling during a massive post-24h recon
 
 ### Trigger
 - **Part A (Planned):** Annual key rollover of the `CRYPTO_SUITE_VERSION_V1` authority key (`coord-v1` → `coord-v2027`).
-- **Part B (Emergency):** Loss or suspected compromise of `Secret/rcn-coord-signing-key` (`/etc/rcn/coord-v1.key`).
+- **Part B (Emergency):** Loss or suspected compromise of `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`).
 
 ### Pre-Flight
 1. Confirm `rcn-os` and `relay` trust bundles support multiple simultaneous pinned `PublicKeyV1` entries keyed by `key_id` (`keytable.NewVerifier`).
@@ -617,9 +667,9 @@ kubectl rollout status statefulset/coord -n rcn --timeout=5m
 ### Pre-Flight
 1. Check current relay pod health, logs, and resource utilization:
    ```bash
-   kubectl get deploy,pods,svc -n rcn -l app=relay -o wide
-   kubectl top pods -n rcn -l app=relay
-   kubectl logs -n rcn -l app=relay --tail=50
+   kubectl get deploy,pods,svc -n rcn -l app.kubernetes.io/name=relay -o wide
+   kubectl top pods -n rcn -l app.kubernetes.io/name=relay
+   kubectl logs -n rcn -l app.kubernetes.io/name=relay --tail=50
    ```
 2. Remember: relays mount **only** `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`), hold **zero** subscriber private keys and **zero** `coord` signing keys, and require **zero cross-relay trunking**.
 
@@ -665,6 +715,7 @@ Daily scheduled backup, pre-upgrade snapshot (Playbook 5), or pre-maintenance ch
 
 ### Pre-Flight
 - **Never use `cp` on live SQLite WAL files** (`/var/lib/rcn/coord.db` or `/var/lib/rcn/raft.db`): raw file copies risk capturing inconsistent `-wal`/`-shm` sidecars.
+- Use native `rcn-noc backup` and `rcn-noc verify-db`, which operate directly under `readOnlyRootFilesystem: true` with zero `sqlite3` CLI and no `/tmp` volume (`rcn-noc backup` runs SQLite `VACUUM INTO` inside a `0700` staging directory beside `--db-path` in `/var/lib/rcn` with `PRAGMA temp_store = MEMORY;`, checks `PRAGMA integrity_check;`, streams to stdout with `--out -`, and cleans up automatically).
 - Confirm `age` (with the NOC backup public key) is installed on the operator workstation and `3/3` `coord` pods are reachable.
 
 ### Exact Commands
@@ -676,17 +727,11 @@ mkdir -p "$BACKUP_DIR"
 
 for p in coord-0 coord-1 coord-2; do
   echo "=== Backing up $p ==="
-  kubectl exec -n rcn "$p" -- sqlite3 /var/lib/rcn/coord.db ".backup '/tmp/coord-${p}-${TS}.db'"
-  kubectl exec -n rcn "$p" -- sqlite3 /var/lib/rcn/raft.db  ".backup '/tmp/raft-${p}-${TS}.db'"
+  kubectl exec -n rcn "$p" -- rcn-noc verify-db --db-path /var/lib/rcn/coord.db
+  kubectl exec -n rcn "$p" -- rcn-noc verify-db --db-path /var/lib/rcn/raft.db
 
-  kubectl exec -n rcn "$p" -- sqlite3 "/tmp/coord-${p}-${TS}.db" "PRAGMA integrity_check;"
-  kubectl exec -n rcn "$p" -- sqlite3 "/tmp/raft-${p}-${TS}.db"  "PRAGMA integrity_check;"
-
-  kubectl cp "rcn/${p}:/tmp/coord-${p}-${TS}.db" "${BACKUP_DIR}/coord-${p}-${TS}.db"
-  kubectl cp "rcn/${p}:/tmp/raft-${p}-${TS}.db"  "${BACKUP_DIR}/raft-${p}-${TS}.db"
-
-  # Remove plaintext snapshots from pod immediately:
-  kubectl exec -n rcn "$p" -- rm -f "/tmp/coord-${p}-${TS}.db" "/tmp/raft-${p}-${TS}.db"
+  kubectl exec -n rcn "$p" -- rcn-noc backup --db-path /var/lib/rcn/coord.db --out - > "${BACKUP_DIR}/coord-${p}-${TS}.db"
+  kubectl exec -n rcn "$p" -- rcn-noc backup --db-path /var/lib/rcn/raft.db  --out - > "${BACKUP_DIR}/raft-${p}-${TS}.db"
 
   # Encrypt off-cluster and shred local plaintext:
   age -r "$NOC_AGE_PUBKEY" -o "${BACKUP_DIR}/coord-${p}-${TS}.db.age" "${BACKUP_DIR}/coord-${p}-${TS}.db"
@@ -698,12 +743,12 @@ sha256sum "${BACKUP_DIR}"/*.age > "${BACKUP_DIR}/SHA256SUMS"
 ```
 
 ### Verification
-1. Every `PRAGMA integrity_check;` printed exactly `ok`.
-2. All 6 encrypted `.db.age` archives exist with non-zero size and matching `SHA256SUMS`, and zero plaintext `.db` files remain in `${BACKUP_DIR}` or pod `/tmp/`.
-3. Copy `${BACKUP_DIR}` to encrypted off-cluster storage (and quarterly test a dry-run decrypt + `PRAGMA integrity_check;` on an isolated workstation).
+1. Every `rcn-noc verify-db` printed `integrity=ok` (with `epoch=<N>` for `coord.db`) and every `rcn-noc backup` completed with exit code `0`.
+2. All 6 encrypted `.db.age` archives exist with non-zero size and matching `SHA256SUMS`, and zero plaintext `.db` files remain in `${BACKUP_DIR}`.
+3. Copy `${BACKUP_DIR}` to encrypted off-cluster storage (and quarterly test a dry-run decrypt + `rcn-noc verify-db --db-path <file>` on an isolated workstation).
 
 ### Rollback
-If a backup fails `PRAGMA integrity_check;` on one replica, check PVC disk usage (`kubectl exec -n rcn <pod> -- df -h /var/lib/rcn`) and whether a stuck reader prevented WAL checkpointing; do not delete the pod's PVC until at least two other replicas hold verified `ok` backups.
+If a replica fails `rcn-noc verify-db`, check PVC disk usage (`kubectl exec -n rcn <pod> -- df -h /var/lib/rcn`) and whether a stuck reader prevented WAL checkpointing; do not delete the pod's PVC until at least two other replicas hold verified `integrity=ok` backups.
 
 ---
 
@@ -716,7 +761,7 @@ Subscriber reports inability to reach overlay hosts, `RCNEndpointLeaseExpired` (
 Identify the subscriber's management IP (`10.253.x.y`), `node-id`, and `relay_region` from `coord`:
 ```bash
 kubectl exec -n rcn coord-0 -- rcn-noc list-peers \
-  --db /var/lib/rcn/coord.db --key-file /etc/rcn/coord-v1.key | grep "<username-or-ip>"
+  --db /var/lib/rcn/coord.db --key-file /etc/rcn/keys/coord-v1.key | grep "<username-or-ip>"
 ```
 
 ### Exact Commands

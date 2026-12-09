@@ -436,6 +436,11 @@ func (c *CA) signLeaf(tmpl *x509.Certificate) (certPEM, keyPEM []byte, err error
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate P-384 leaf key: %w", err)
 	}
+	defer func() {
+		if key != nil && key.D != nil {
+			clear(key.D.Bits())
+		}
+	}()
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.Cert, &key.PublicKey, c.Key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sign leaf certificate: %w", err)
@@ -444,6 +449,7 @@ func (c *CA) signLeaf(tmpl *x509.Certificate) (certPEM, keyPEM []byte, err error
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal leaf private key: %w", err)
 	}
+	defer clear(keyDER)
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM, nil

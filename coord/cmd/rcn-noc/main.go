@@ -4,14 +4,25 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,11 +30,19 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
 
+	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/endpoint/updater"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
+)
+
+const (
+	maxPEMFileBytes      = 1 << 20 // 1 MiB cap for PEM cert/key inputs.
+	maxIntegrityMessages = 16
+	maxCertValidDays     = math.MaxInt64 / int64(24*time.Hour)
 )
 
 type stringSliceFlag []string
@@ -46,7 +65,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, bump-epoch, list-peers, list-revoked, sign-ota, verify-ota)")
+		return errors.New("subcommand required (gen-key, enroll, set-mlkem-commit, set-username, revoke, allocate, release, bump-epoch, list-peers, list-revoked, sign-ota, verify-ota, backup, verify-db, gen-ca, issue-cert)")
 	}
 
 	subcmd := args[0]
@@ -77,6 +96,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runSignOTA(subArgs, stdout, stderr)
 	case "verify-ota":
 		return runVerifyOTA(subArgs, stdout, stderr)
+	case "backup":
+		return runBackup(subArgs, stdout, stderr)
+	case "verify-db":
+		return runVerifyDB(subArgs, stdout, stderr)
+	case "gen-ca":
+		return runGenCA(subArgs, stdout, stderr)
+	case "issue-cert":
+		return runIssueCert(subArgs, stdout, stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", subcmd)
 	}
@@ -694,6 +721,948 @@ func runVerifyOTA(args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
+func runBackup(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db-path", "", "path to the SQLite database to back up")
+	outPath := fs.String("out", "", "output file path, or '-' to stream binary SQLite database to stdout")
+	force := fs.Bool("force", false, "overwrite an existing output file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *dbPath == "" {
+		return errors.New("--db-path is required")
+	}
+	if *outPath == "" {
+		return errors.New("--out is required")
+	}
+
+	dbInfo, err := statRegularNonEmptyFile(*dbPath)
+	if err != nil {
+		return fmt.Errorf("source database %q: %w", *dbPath, err)
+	}
+
+	streamStdout := *outPath == "-"
+	var canonOutPath string
+	var tmpParentDir string
+	if streamStdout {
+		tmpParentDir = filepath.Dir(*dbPath)
+	} else {
+		canonOutPath, err = canonicalOutputPath(*outPath)
+		if err != nil {
+			return err
+		}
+		if err := rejectExistingDir(canonOutPath); err != nil {
+			return err
+		}
+		if err := checkNoOverwrite(canonOutPath, *force); err != nil {
+			return err
+		}
+		if outInfo, statErr := os.Stat(canonOutPath); statErr == nil && os.SameFile(dbInfo, outInfo) {
+			return fmt.Errorf("--out %q refers to the same file as --db-path", *outPath)
+		}
+		tmpParentDir = filepath.Dir(canonOutPath)
+	}
+
+	// Create an owner-only (0700) staging directory inside tmpParentDir so
+	// VACUUM INTO can create a fresh file without /tmp and without exposing the
+	// backup to other local users before chmod 0600 + commit.
+	tmpDir, err := os.MkdirTemp(tmpParentDir, ".rcn-noc-backup-*")
+	if err != nil {
+		return fmt.Errorf("create backup staging directory in %q: %w", tmpParentDir, err)
+	}
+	defer func() {
+		_ = os.RemoveAll(tmpDir) // Best-effort cleanup of staging directory.
+	}()
+	tmpBackupPath, err := filepath.Abs(filepath.Join(tmpDir, "backup.sqlite"))
+	if err != nil {
+		return fmt.Errorf("resolve backup staging path: %w", err)
+	}
+
+	srcDB, err := openSQLiteForBackup(*dbPath)
+	if err != nil {
+		return fmt.Errorf("open source database %q: %w", *dbPath, err)
+	}
+	_, vacuumErr := srcDB.Exec("VACUUM INTO ?", tmpBackupPath)
+	closeErr := srcDB.Close()
+	if vacuumErr != nil {
+		return fmt.Errorf("vacuum database %q: %w", *dbPath, vacuumErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close source database %q: %w", *dbPath, closeErr)
+	}
+
+	if err := os.Chmod(tmpBackupPath, 0o600); err != nil {
+		return fmt.Errorf("chmod backup temp file: %w", err)
+	}
+
+	if _, _, err := verifySQLiteIntegrity(tmpBackupPath); err != nil {
+		return fmt.Errorf("verify backup integrity: %w", err)
+	}
+
+	if streamStdout {
+		f, err := os.Open(tmpBackupPath)
+		if err != nil {
+			return fmt.Errorf("open verified backup: %w", err)
+		}
+		defer func() {
+			// Read-only file; close error cannot affect bytes already streamed.
+			_ = f.Close()
+		}()
+		if _, err := io.Copy(stdout, f); err != nil {
+			return fmt.Errorf("stream backup to stdout: %w", err)
+		}
+		return nil
+	}
+
+	if err := syncFile(tmpBackupPath); err != nil {
+		return fmt.Errorf("sync backup file: %w", err)
+	}
+	backupInfo, err := os.Stat(tmpBackupPath)
+	if err != nil {
+		return fmt.Errorf("stat verified backup: %w", err)
+	}
+	if err := commitFile(tmpBackupPath, canonOutPath, *force); err != nil {
+		return fmt.Errorf("commit backup to %q: %w", *outPath, err)
+	}
+
+	_, err = fmt.Fprintf(stdout, "backed up %s to %s (%d bytes, integrity=ok)\n", *dbPath, *outPath, backupInfo.Size())
+	return err
+}
+
+func runVerifyDB(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("verify-db", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db-path", "", "path to the SQLite database to verify")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *dbPath == "" {
+		return errors.New("--db-path is required")
+	}
+
+	if _, err := statRegularNonEmptyFile(*dbPath); err != nil {
+		return fmt.Errorf("database %q: %w", *dbPath, err)
+	}
+
+	epoch, hasEpoch, err := verifySQLiteIntegrity(*dbPath)
+	if err != nil {
+		return err
+	}
+	if hasEpoch {
+		_, err = fmt.Fprintf(stdout, "integrity=ok epoch=%s\n", epoch)
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, "integrity=ok")
+	return err
+}
+
+func runGenCA(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("gen-ca", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	commonName := fs.String("common-name", "Retrocomp Network CA", "CA certificate CommonName")
+	validDays := fs.Int("valid-days", 3650, "CA certificate validity period in days (> 0)")
+	certOut := fs.String("cert-out", "", "output path for CA PEM certificate (mode 0644)")
+	keyOut := fs.String("key-out", "", "output path for CA PEM private key (mode 0600)")
+	force := fs.Bool("force", false, "overwrite existing output files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *commonName == "" {
+		return errors.New("--common-name must be non-empty")
+	}
+	validFor, err := parseValidDays(*validDays)
+	if err != nil {
+		return err
+	}
+	if *certOut == "" {
+		return errors.New("--cert-out is required")
+	}
+	if *keyOut == "" {
+		return errors.New("--key-out is required")
+	}
+	if same, err := pathsAlias(*certOut, *keyOut); err != nil {
+		return err
+	} else if same {
+		return errors.New("--cert-out and --key-out must be distinct paths")
+	}
+	if err := rejectExistingDir(*certOut); err != nil {
+		return err
+	}
+	if err := rejectExistingDir(*keyOut); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(*certOut, *force); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(*keyOut, *force); err != nil {
+		return err
+	}
+
+	ca, err := auth.GenerateCA(*commonName, validFor)
+	if err != nil {
+		return fmt.Errorf("generate CA: %w", err)
+	}
+	defer zeroECDSAKey(ca.Key)
+
+	keyDER, err := x509.MarshalECPrivateKey(ca.Key)
+	if err != nil {
+		return fmt.Errorf("marshal CA private key: %w", err)
+	}
+	defer clear(keyDER)
+
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	defer clear(keyPEM)
+
+	if err := writeCertAndKey(*certOut, *keyOut, ca.CertPEM, keyPEM, *force); err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintf(
+		stdout,
+		"generated CA %q (not_after=%s, cert=%s, key=%s)\n",
+		ca.Cert.Subject.CommonName,
+		ca.Cert.NotAfter.UTC().Format(time.RFC3339),
+		*certOut,
+		*keyOut,
+	)
+	return err
+}
+
+func runIssueCert(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("issue-cert", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	caCertPath := fs.String("ca-cert", "", "path to CA PEM certificate")
+	caKeyPath := fs.String("ca-key", "", "path to CA PEM private key")
+	role := fs.String("role", "", "certificate role: node or coord")
+	id := fs.Uint64("id", 0, "positive non-zero node or coordinator ID")
+	dnsNamesRaw := fs.String("dns-names", "", "comma-separated DNS SANs (coord role only)")
+	ipAddrsRaw := fs.String("ip-addrs", "", "comma-separated IP SANs (coord role only)")
+	validDays := fs.Int("valid-days", 365, "certificate validity period in days (> 0)")
+	certOut := fs.String("cert-out", "", "output path for issued PEM certificate (mode 0644)")
+	keyOut := fs.String("key-out", "", "output path for issued PEM private key (mode 0600)")
+	force := fs.Bool("force", false, "overwrite existing output files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *caCertPath == "" {
+		return errors.New("--ca-cert is required")
+	}
+	if *caKeyPath == "" {
+		return errors.New("--ca-key is required")
+	}
+	if *role != "node" && *role != "coord" {
+		return fmt.Errorf("--role must be %q or %q, got %q", "node", "coord", *role)
+	}
+	if *id == 0 {
+		return errors.New("--id must be greater than zero")
+	}
+	validFor, err := parseValidDays(*validDays)
+	if err != nil {
+		return err
+	}
+	if *certOut == "" {
+		return errors.New("--cert-out is required")
+	}
+	if *keyOut == "" {
+		return errors.New("--key-out is required")
+	}
+	if same, err := pathsAlias(*certOut, *keyOut); err != nil {
+		return err
+	} else if same {
+		return errors.New("--cert-out and --key-out must be distinct paths")
+	}
+	for _, check := range []struct {
+		outFlag, outPath string
+		caFlag, caPath   string
+	}{
+		{"--cert-out", *certOut, "--ca-cert", *caCertPath},
+		{"--cert-out", *certOut, "--ca-key", *caKeyPath},
+		{"--key-out", *keyOut, "--ca-cert", *caCertPath},
+		{"--key-out", *keyOut, "--ca-key", *caKeyPath},
+	} {
+		same, err := pathsAlias(check.outPath, check.caPath)
+		if err != nil {
+			return err
+		}
+		if same {
+			return fmt.Errorf("%s %q must not alias %s %q", check.outFlag, check.outPath, check.caFlag, check.caPath)
+		}
+	}
+
+	var dnsNames []string
+	var ipAddrs []net.IP
+	if *role == "node" {
+		if *dnsNamesRaw != "" {
+			return errors.New("--dns-names is not allowed for --role=node")
+		}
+		if *ipAddrsRaw != "" {
+			return errors.New("--ip-addrs is not allowed for --role=node")
+		}
+	} else {
+		dnsNames, err = parseCommaList(*dnsNamesRaw)
+		if err != nil {
+			return fmt.Errorf("invalid --dns-names: %w", err)
+		}
+		ipAddrs, err = parseCommaIPList(*ipAddrsRaw)
+		if err != nil {
+			return fmt.Errorf("invalid --ip-addrs: %w", err)
+		}
+		if len(dnsNames) == 0 && len(ipAddrs) == 0 {
+			return errors.New("--role=coord requires at least one --dns-names or --ip-addrs SAN")
+		}
+	}
+
+	if err := rejectExistingDir(*certOut); err != nil {
+		return err
+	}
+	if err := rejectExistingDir(*keyOut); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(*certOut, *force); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(*keyOut, *force); err != nil {
+		return err
+	}
+
+	ca, err := loadCAFromPEMFiles(*caCertPath, *caKeyPath)
+	if err != nil {
+		return err
+	}
+	defer zeroECDSAKey(ca.Key)
+
+	now := time.Now().UTC()
+	if now.Before(ca.Cert.NotBefore) {
+		return fmt.Errorf("CA certificate %q is not yet valid (not_before=%s)", *caCertPath, ca.Cert.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(ca.Cert.NotAfter) {
+		return fmt.Errorf("CA certificate %q has expired (not_after=%s)", *caCertPath, ca.Cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	if now.Add(validFor).After(ca.Cert.NotAfter) {
+		return fmt.Errorf("--valid-days %d extends beyond CA certificate expiration (%s)", *validDays, ca.Cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+
+	var certPEM, keyPEM []byte
+	if *role == "node" {
+		certPEM, keyPEM, err = ca.IssueNodeCert(*id, validFor)
+	} else {
+		certPEM, keyPEM, err = issueCoordCert(ca, *id, dnsNames, ipAddrs, validFor)
+	}
+	if err != nil {
+		return fmt.Errorf("issue %s certificate: %w", *role, err)
+	}
+	defer clear(keyPEM)
+
+	if err := writeCertAndKey(*certOut, *keyOut, certPEM, keyPEM, *force); err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintf(
+		stdout,
+		"issued %s cert id=%d (cert=%s, key=%s)\n",
+		*role,
+		*id,
+		*certOut,
+		*keyOut,
+	)
+	return err
+}
+
+func statRegularNonEmptyFile(path string) (os.FileInfo, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%q is a directory", path)
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%q is empty", path)
+	}
+	return info, nil
+}
+
+func sqliteReadOnlyDSN(dbPath string) (string, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", dbPath, err)
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "mode=ro",
+	}
+	return u.String(), nil
+}
+
+func openSQLiteForBackup(dbPath string) (*sql.DB, error) {
+	dsn, err := sqliteReadOnlyDSN(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	// Use MEMORY temp_store so VACUUM INTO works under readOnlyRootFilesystem
+	// with no /tmp mount. Do not set query_only=ON because SQLite checks it
+	// before executing VACUUM INTO even though only the destination is written.
+	pragmas := []string{
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA temp_store = MEMORY;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close() // Best-effort cleanup on pragma failure.
+			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+	return db, nil
+}
+
+func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
+	dsn, err := sqliteReadOnlyDSN(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	// Use MEMORY temp_store so operations work under readOnlyRootFilesystem
+	// with no /tmp mount.
+	pragmas := []string{
+		"PRAGMA query_only = ON;",
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA temp_store = MEMORY;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close() // Best-effort cleanup on pragma failure.
+			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+	return db, nil
+}
+
+func verifySQLiteIntegrity(dbPath string) (epoch string, hasEpoch bool, err error) {
+	db, err := openSQLiteReadOnly(dbPath)
+	if err != nil {
+		return "", false, fmt.Errorf("open database %q read-only: %w", dbPath, err)
+	}
+	defer func() {
+		// Read-only connection; close error cannot alter verification results.
+		_ = db.Close()
+	}()
+
+	rows, err := db.Query("PRAGMA integrity_check;")
+	if err != nil {
+		return "", false, fmt.Errorf("run PRAGMA integrity_check: %w", err)
+	}
+	var results []string
+	for rows.Next() {
+		var msg string
+		if scanErr := rows.Scan(&msg); scanErr != nil {
+			_ = rows.Close() // Best-effort close on scan error.
+			return "", false, fmt.Errorf("scan PRAGMA integrity_check: %w", scanErr)
+		}
+		if len(results) < maxIntegrityMessages {
+			results = append(results, msg)
+		}
+	}
+	iterErr := rows.Err()
+	_ = rows.Close() // Read-only rows close before optional meta lookup.
+	if iterErr != nil {
+		return "", false, fmt.Errorf("iterate PRAGMA integrity_check: %w", iterErr)
+	}
+	if len(results) != 1 || results[0] != "ok" {
+		return "", false, fmt.Errorf("integrity_check failed: %s", strings.Join(results, "; "))
+	}
+
+	epoch, hasEpoch, err = queryOptionalMetaEpoch(db)
+	if err != nil {
+		return "", false, err
+	}
+	return epoch, hasEpoch, nil
+}
+
+func queryOptionalMetaEpoch(db *sql.DB) (string, bool, error) {
+	rows, err := db.Query("PRAGMA table_info(meta);")
+	if err != nil {
+		return "", false, fmt.Errorf("inspect meta table schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close() // Best-effort close on scan error.
+			return "", false, fmt.Errorf("scan meta table_info: %w", scanErr)
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	iterErr := rows.Err()
+	_ = rows.Close() // Read-only rows close before querying meta.
+	if iterErr != nil {
+		return "", false, fmt.Errorf("iterate meta table_info: %w", iterErr)
+	}
+	if len(cols) == 0 {
+		return "", false, nil
+	}
+
+	// Primary coord/store schema: meta(id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL, latest_signed_pb BLOB NOT NULL).
+	if cols["epoch"] {
+		var ep int64
+		query := "SELECT epoch FROM meta LIMIT 1"
+		if cols["id"] {
+			query = "SELECT epoch FROM meta WHERE id = 1"
+		}
+		err := db.QueryRow(query).Scan(&ep)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("query meta epoch: %w", err)
+		}
+		if ep < 0 {
+			return "", false, fmt.Errorf("corrupt negative meta epoch %d", ep)
+		}
+		return strconv.FormatInt(ep, 10), true, nil
+	}
+
+	// Fallback key/value meta schema: meta(key, value) with key = 'epoch'.
+	if cols["key"] && cols["value"] {
+		var val string
+		err := db.QueryRow("SELECT value FROM meta WHERE key = 'epoch'").Scan(&val)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("query meta epoch key: %w", err)
+		}
+		return val, true, nil
+	}
+
+	return "", false, nil
+}
+
+func syncFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func parseValidDays(days int) (time.Duration, error) {
+	if days <= 0 {
+		return 0, fmt.Errorf("--valid-days must be positive, got %d", days)
+	}
+	if int64(days) > maxCertValidDays {
+		return 0, fmt.Errorf("--valid-days %d exceeds maximum supported duration", days)
+	}
+	return time.Duration(days) * 24 * time.Hour, nil
+}
+
+func parseCommaList(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, fmt.Errorf("empty entry in %q", raw)
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+func parseCommaIPList(raw string) ([]net.IP, error) {
+	entries, err := parseCommaList(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	ips := make([]net.IP, 0, len(entries))
+	for _, entry := range entries {
+		addr, err := netip.ParseAddr(entry)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("%q is not a valid IP address", entry)
+		}
+		if addr.Is4() {
+			b := addr.As4()
+			ips = append(ips, net.IP(b[:]))
+		} else {
+			b := addr.As16()
+			ips = append(ips, net.IP(b[:]))
+		}
+	}
+	return ips, nil
+}
+
+func loadCAFromPEMFiles(certPath, keyPath string) (*auth.CA, error) {
+	certPEM, err := readFileCapped(certPath, maxPEMFileBytes, errors.New("CA certificate file too large"))
+	if err != nil {
+		return nil, fmt.Errorf("read CA cert %q: %w", certPath, err)
+	}
+	certBlock, certRest := pem.Decode(certPEM)
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(certRest)) != 0 {
+		return nil, fmt.Errorf("parse CA cert %q: expected a single PEM CERTIFICATE block", certPath)
+	}
+	caCert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse CA cert %q: %w", certPath, err)
+	}
+	if !caCert.BasicConstraintsValid || !caCert.IsCA {
+		return nil, fmt.Errorf("certificate %q is not a CA certificate", certPath)
+	}
+	if caCert.KeyUsage != 0 && caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, fmt.Errorf("certificate %q lacks keyCertSign usage", certPath)
+	}
+	now := time.Now().UTC()
+	if now.Before(caCert.NotBefore) {
+		return nil, fmt.Errorf("CA certificate %q is not yet valid (not_before=%s)", certPath, caCert.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(caCert.NotAfter) {
+		return nil, fmt.Errorf("CA certificate %q has expired (not_after=%s)", certPath, caCert.NotAfter.UTC().Format(time.RFC3339))
+	}
+
+	keyPEM, err := readFileCapped(keyPath, maxPEMFileBytes, errors.New("CA private key file too large"))
+	if err != nil {
+		return nil, fmt.Errorf("read CA key %q: %w", keyPath, err)
+	}
+	defer clear(keyPEM)
+
+	keyBlock, keyRest := pem.Decode(keyPEM)
+	if keyBlock == nil || len(bytes.TrimSpace(keyRest)) != 0 {
+		return nil, fmt.Errorf("parse CA key %q: expected a single PEM private key block", keyPath)
+	}
+	defer clear(keyBlock.Bytes)
+
+	var caKey *ecdsa.PrivateKey
+	switch keyBlock.Type {
+	case "EC PRIVATE KEY":
+		caKey, err = x509.ParseECPrivateKey(keyBlock.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse EC CA private key %q: %w", keyPath, err)
+		}
+	case "PRIVATE KEY":
+		parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse PKCS#8 CA private key %q: %w", keyPath, parseErr)
+		}
+		var ok bool
+		caKey, ok = parsed.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("CA private key %q is not an ECDSA key", keyPath)
+		}
+	default:
+		return nil, fmt.Errorf("parse CA key %q: unsupported PEM block type %q", keyPath, keyBlock.Type)
+	}
+
+	if !caKey.PublicKey.Equal(caCert.PublicKey) {
+		zeroECDSAKey(caKey)
+		return nil, fmt.Errorf("CA private key %q does not match CA certificate %q", keyPath, certPath)
+	}
+
+	return &auth.CA{
+		Cert:    caCert,
+		CertPEM: certPEM,
+		Key:     caKey,
+	}, nil
+}
+
+func issueCoordCert(ca *auth.CA, id uint64, dnsNames []string, ips []net.IP, validFor time.Duration) (certPEM, keyPEM []byte, err error) {
+	if id == 0 {
+		return nil, nil, errors.New("coord ID must be non-zero")
+	}
+	if len(dnsNames) == 0 && len(ips) == 0 {
+		return nil, nil, errors.New("at least one DNS name or IP address SAN is required for coord cert")
+	}
+	if validFor <= 0 {
+		return nil, nil, fmt.Errorf("validFor must be positive, got %v", validFor)
+	}
+
+	serial, err := randomCertSerial()
+	if err != nil {
+		return nil, nil, err
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate P-384 leaf key: %w", err)
+	}
+	defer zeroECDSAKey(leafKey)
+
+	now := time.Now().UTC()
+	if now.Before(ca.Cert.NotBefore) {
+		return nil, nil, fmt.Errorf("CA certificate is not yet valid (not_before=%s)", ca.Cert.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(ca.Cert.NotAfter) {
+		return nil, nil, fmt.Errorf("CA certificate has expired (not_after=%s)", ca.Cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	if now.Add(validFor).After(ca.Cert.NotAfter) {
+		return nil, nil, fmt.Errorf("requested certificate validity (%v) extends beyond CA expiration (%s)", validFor, ca.Cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName: fmt.Sprintf("coord-%d", id-1),
+		},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(validFor),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              append([]string(nil), dnsNames...),
+		IPAddresses:           append([]net.IP(nil), ips...),
+		URIs: []*url.URL{
+			{
+				Scheme: "spiffe",
+				Host:   auth.SPIFFETrustDomain,
+				Path:   "/coord/" + strconv.FormatUint(id, 10),
+			},
+		},
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &leafKey.PublicKey, ca.Key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sign coord certificate: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal coord private key: %w", err)
+	}
+	defer clear(keyDER)
+
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
+
+func randomCertSerial() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	n, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return nil, fmt.Errorf("generate certificate serial: %w", err)
+	}
+	if n.Sign() == 0 {
+		n.SetInt64(1)
+	}
+	return n, nil
+}
+
+func zeroECDSAKey(key *ecdsa.PrivateKey) {
+	if key == nil || key.D == nil {
+		return
+	}
+	clear(key.D.Bits())
+}
+
+func canonicalOutputPath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("output path must be non-empty")
+	}
+	if realPath, err := filepath.EvalSymlinks(p); err == nil {
+		return absResolvedPath(realPath, p)
+	}
+
+	if strings.HasSuffix(p, string(os.PathSeparator)) {
+		return "", fmt.Errorf("invalid file output path %q", p)
+	}
+	rawParent, base := splitRawPath(p)
+	if base == "" || base == "." || base == ".." {
+		return "", fmt.Errorf("invalid file output path %q", p)
+	}
+
+	realParent, err := filepath.EvalSymlinks(rawParent)
+	if err != nil {
+		return "", fmt.Errorf("resolve directory for %q: %w", p, err)
+	}
+	absParent, err := absResolvedPath(realParent, p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(absParent, base), nil
+}
+
+func absResolvedPath(resolved, orig string) (string, error) {
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", orig, err)
+	}
+	if !filepath.IsAbs(resolved) {
+		if evalAbs, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+			return evalAbs, nil
+		}
+	}
+	return abs, nil
+}
+
+func splitRawPath(p string) (parent, base string) {
+	trimmed := p
+	for len(trimmed) > 1 && trimmed[len(trimmed)-1] == os.PathSeparator {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	idx := strings.LastIndexByte(trimmed, os.PathSeparator)
+	switch {
+	case idx < 0:
+		return ".", trimmed
+	case idx == 0:
+		return string(os.PathSeparator), trimmed[1:]
+	default:
+		return trimmed[:idx], trimmed[idx+1:]
+	}
+}
+
+func canonicalPathsAlias(canonA, canonB string) bool {
+	if canonA == canonB {
+		return true
+	}
+	infoA, errA := os.Stat(canonA)
+	infoB, errB := os.Stat(canonB)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+func pathsAlias(a, b string) (bool, error) {
+	canonA, err := canonicalOutputPath(a)
+	if err != nil {
+		return false, err
+	}
+	canonB, err := canonicalOutputPath(b)
+	if err != nil {
+		return false, err
+	}
+	return canonicalPathsAlias(canonA, canonB), nil
+}
+
+func rejectExistingDir(path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return fmt.Errorf("output path %q is a directory", path)
+	}
+	return nil
+}
+
+func checkNoOverwrite(path string, force bool) error {
+	if force {
+		return nil
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("output file %q already exists (pass --force to overwrite): %w", path, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat output file %q: %w", path, err)
+	}
+	return nil
+}
+
+func commitFile(tmpPath, dstPath string, force bool) error {
+	if !force {
+		if err := os.Link(tmpPath, dstPath); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("output file %q already exists (pass --force to overwrite): %w", dstPath, err)
+			}
+			return fmt.Errorf("link %q: %w", dstPath, err)
+		}
+		_ = os.Remove(tmpPath) // Best-effort cleanup of staging path; dstPath holds the link.
+		return nil
+	}
+	if err := rejectExistingDir(dstPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("rename %q: %w", dstPath, err)
+	}
+	return nil
+}
+
+func writeCertAndKey(certOut, keyOut string, certPEM, keyPEM []byte, force bool) error {
+	canonCertOut, err := canonicalOutputPath(certOut)
+	if err != nil {
+		return err
+	}
+	canonKeyOut, err := canonicalOutputPath(keyOut)
+	if err != nil {
+		return err
+	}
+	if canonicalPathsAlias(canonCertOut, canonKeyOut) {
+		return errors.New("--cert-out and --key-out must be distinct paths")
+	}
+	if err := rejectExistingDir(canonCertOut); err != nil {
+		return err
+	}
+	if err := rejectExistingDir(canonKeyOut); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(canonCertOut, force); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(canonKeyOut, force); err != nil {
+		return err
+	}
+
+	keyTmp, err := writeTempFile(canonKeyOut, keyPEM, 0o600)
+	if err != nil {
+		return fmt.Errorf("stage private key %q: %w", keyOut, err)
+	}
+	keyCommitted := false
+	defer func() {
+		if !keyCommitted {
+			_ = os.Remove(keyTmp) // Best-effort cleanup of uncommitted key temp file.
+		}
+	}()
+
+	certTmp, err := writeTempFile(canonCertOut, certPEM, 0o644)
+	if err != nil {
+		return fmt.Errorf("stage certificate %q: %w", certOut, err)
+	}
+	certCommitted := false
+	defer func() {
+		if !certCommitted {
+			_ = os.Remove(certTmp) // Best-effort cleanup of uncommitted cert temp file.
+		}
+	}()
+
+	if err := commitFile(keyTmp, canonKeyOut, force); err != nil {
+		return fmt.Errorf("commit private key %q: %w", keyOut, err)
+	}
+	keyCommitted = true
+
+	if err := commitFile(certTmp, canonCertOut, force); err != nil {
+		if !force {
+			_ = os.Remove(canonKeyOut) // Best-effort rollback so failed commit never leaves an orphaned key.
+		}
+		return fmt.Errorf("commit certificate %q: %w", certOut, err)
+	}
+	certCommitted = true
+	return nil
+}
+
 func openArtifactFile(path string) (*os.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -746,43 +1715,59 @@ func readFileCapped(path string, maxBytes int64, tooLargeErr error) ([]byte, err
 	return data, nil
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".release-manifest-*.tmp")
+func writeTempFile(path string, data []byte, perm os.FileMode) (string, error) {
+	canonPath, err := canonicalOutputPath(path)
 	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
+		return "", err
+	}
+	dir := filepath.Dir(canonPath)
+	tmp, err := os.CreateTemp(dir, ".rcn-noc-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	committed := false
+	keep := false
 	closed := false
 	defer func() {
 		if !closed {
 			_ = tmp.Close() // Best-effort cleanup on error path.
 		}
-		if !committed {
-			_ = os.Remove(tmpPath) // Best-effort cleanup of uncommitted temp file.
+		if !keep {
+			_ = os.Remove(tmpPath) // Best-effort cleanup of failed temp file.
 		}
 	}()
 
 	if err := tmp.Chmod(perm); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
+		return "", fmt.Errorf("chmod temp file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write temp file: %w", err)
+		return "", fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temp file: %w", err)
+		return "", fmt.Errorf("sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		closed = true
-		return fmt.Errorf("close temp file: %w", err)
+		return "", fmt.Errorf("close temp file: %w", err)
 	}
 	closed = true
+	keep = true
+	return tmpPath, nil
+}
 
-	if err := os.Rename(tmpPath, path); err != nil {
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	canonPath, err := canonicalOutputPath(path)
+	if err != nil {
+		return err
+	}
+	tmpPath, err := writeTempFile(canonPath, data, perm)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, canonPath); err != nil {
+		_ = os.Remove(tmpPath) // Best-effort cleanup of uncommitted temp file.
 		return fmt.Errorf("rename temp file: %w", err)
 	}
-	committed = true
 	return nil
 }
 

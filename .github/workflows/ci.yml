@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-bazel:
+    name: Go & Bazel (Build, ARM64, -race)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Ensure Bazel is available
+        run: |
+          if command -v bazelisk >/dev/null 2>&1; then
+            echo "Using preinstalled bazelisk: $(command -v bazelisk)"
+          elif command -v bazel >/dev/null 2>&1; then
+            echo "Using preinstalled bazel: $(command -v bazel)"
+          else
+            echo "ERROR: Neither preinstalled bazelisk nor bazel was found in PATH." >&2
+            exit 1
+          fi
+
+      - name: Verify Go formatting
+        run: |
+          unformatted="$(gofmt -l coord endpoint pkg relay testing tools fuzz/afl/harness.go)"
+          if [ -n "${unformatted}" ]; then
+            echo "ERROR: Unformatted Go files detected:" >&2
+            printf '%s\n' "${unformatted}" >&2
+            exit 1
+          fi
+
+      - name: Build all targets
+        run: bazel build //...
+
+      - name: Cross-compile endpoint for linux/arm64
+        run: bazel build --platforms=@rules_go//go/toolchain:linux_arm64 //endpoint:endpoint
+
+      - name: Run all tests with race detector
+        run: bazel test --@rules_go//go/config:race --test_output=errors //...
+
+  formal-rocq:
+    name: Formal Verification (Rocq 9.3.0)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: docker.io/rocq/rocq-prover:9.3.0@sha256:97a68f230e785726c3bab4ba17e1d416fdd630de4af4548eb49b08712f29af93
+      options: --user root
+      env:
+        OPAMROOT: /home/rocq/.opam
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Compile and verify Rocq proofs
+        run: |
+          eval "$(opam env --root=/home/rocq/.opam --set-root)"
+          rocq --version
+          cd formal
+          tmpfile="$(mktemp)"
+          trap 'rm -f "${tmpfile}"' EXIT
+          make all check
+          rocq compile -Q . RCN Verify.v 2>&1 | tee "${tmpfile}"
+          if grep -q 'Axioms:' "${tmpfile}"; then
+            echo "ERROR: Unexpected axioms detected in formal verification output!" >&2
+            exit 1
+          fi
+          expected="$(grep -c '^Print Assumptions ' Verify.v)"
+          closed="$(grep -c '^Closed under the global context$' "${tmpfile}" || true)"
+          echo "Verified ${closed} 'Closed under the global context' results (Print Assumptions count: ${expected})."
+          if [ "${closed}" -ne "${expected}" ]; then
+            echo "ERROR: Expected exactly ${expected} closed theorems, got ${closed}." >&2
+            exit 1
+          fi
+
+  policy-and-lint:
+    name: Policy, Workflow & Shell Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install pinned CUE and actionlint and verify runner tools
+        run: |
+          go install cuelang.org/go/cmd/cue@v0.16.1
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+          command -v kubectl >/dev/null 2>&1 || { echo "ERROR: kubectl not found in PATH." >&2; exit 1; }
+          command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH." >&2; exit 1; }
+
+      - name: Check CUE formatting
+        run: cue fmt --check infrastructure/k8s/cue/rcn_k8s.cue
+
+      - name: Validate Kubernetes manifests and CUE security policies
+        run: ./infrastructure/k8s/cue/validate.sh
+
+      - name: Lint GitHub Actions workflows
+        run: |
+          actionlint \
+            .github/workflows/*.yml \
+            rcn-os/.github/workflows/build.yaml \
+            website/.github/workflows/docker-publish.yml
+
+      - name: Lint shell scripts
+        run: |
+          shellcheck \
+            rcn-os/build_image.sh \
+            rcn-os/init.sh \
+            rcn-os/stages/60/*.sh \
+            rcn-os/stages/80/*.sh \
+            infrastructure/k8s/cue/validate.sh \
+            infrastructure/containers/coord-entrypoint.sh \
+            tools/workspace_status.sh

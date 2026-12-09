@@ -2,19 +2,36 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+
+	"retrocomp.network/coord/auth"
+	"retrocomp.network/coord/raft"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/endpoint/updater"
 	rcnpb "retrocomp.network/librcn-api"
@@ -212,6 +229,31 @@ func TestNOCErrors(t *testing.T) {
 		{name: "verify_ota_missing_artifact", args: []string{"verify-ota", "--pub-file", "/tmp/p.json", "--manifest", "/tmp/m.json"}},
 		{name: "verify_ota_extra_arg", args: []string{"verify-ota", "--pub-file", "/tmp/p.json", "--manifest", "/tmp/m.json", "--artifact", "/tmp/a.img.gz", "extra"}},
 		{name: "verify_ota_bad_flag", args: []string{"verify-ota", "--unknown-flag"}},
+		{name: "backup_missing_db_path", args: []string{"backup", "--out", "/tmp/b.sqlite"}},
+		{name: "backup_missing_out", args: []string{"backup", "--db-path", "/tmp/a.sqlite"}},
+		{name: "backup_bad_flag", args: []string{"backup", "--unknown-flag"}},
+		{name: "verify_db_missing_db_path", args: []string{"verify-db"}},
+		{name: "verify_db_bad_flag", args: []string{"verify-db", "--unknown-flag"}},
+		{name: "gen_ca_missing_cert_out", args: []string{"gen-ca", "--key-out", "/tmp/ca.key"}},
+		{name: "gen_ca_missing_key_out", args: []string{"gen-ca", "--cert-out", "/tmp/ca.crt"}},
+		{name: "gen_ca_same_out_paths", args: []string{"gen-ca", "--cert-out", "/tmp/ca.pem", "--key-out", "/tmp/ca.pem"}},
+		{name: "gen_ca_zero_valid_days", args: []string{"gen-ca", "--valid-days", "0", "--cert-out", "/tmp/ca.crt", "--key-out", "/tmp/ca.key"}},
+		{name: "gen_ca_negative_valid_days", args: []string{"gen-ca", "--valid-days", "-1", "--cert-out", "/tmp/ca.crt", "--key-out", "/tmp/ca.key"}},
+		{name: "gen_ca_empty_common_name", args: []string{"gen-ca", "--common-name", "", "--cert-out", "/tmp/ca.crt", "--key-out", "/tmp/ca.key"}},
+		{name: "gen_ca_bad_flag", args: []string{"gen-ca", "--unknown-flag"}},
+		{name: "issue_cert_missing_ca_cert", args: []string{"issue-cert", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_missing_ca_key", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--role", "node", "--id", "1", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_bad_role", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "admin", "--id", "1", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_zero_id", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "0", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_zero_valid_days", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--valid-days", "0", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_missing_cert_out", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_missing_key_out", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--cert-out", "/tmp/c.crt"}},
+		{name: "issue_cert_same_out_paths", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--cert-out", "/tmp/c.pem", "--key-out", "/tmp/c.pem"}},
+		{name: "issue_cert_node_with_dns", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--dns-names", "node.example", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_node_with_ip", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--ip-addrs", "127.0.0.1", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_coord_bad_ip", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "coord", "--id", "1", "--ip-addrs", "not-an-ip", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_coord_empty_dns_entry", args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "coord", "--id", "1", "--dns-names", "a.example,,b.example", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key"}},
+		{name: "issue_cert_bad_flag", args: []string{"issue-cert", "--unknown-flag"}},
 	}
 
 	for _, tc := range cases {
@@ -952,6 +994,22 @@ func TestNOCRejectsPositionalArguments(t *testing.T) {
 			name: "list_revoked_extra",
 			args: []string{"list-revoked", "--db", "/tmp/c.db", "--key-file", "/tmp/k.json", "extra"},
 		},
+		{
+			name: "backup_extra",
+			args: []string{"backup", "--db-path", "/tmp/c.db", "--out", "/tmp/b.db", "extra"},
+		},
+		{
+			name: "verify_db_extra",
+			args: []string{"verify-db", "--db-path", "/tmp/c.db", "extra"},
+		},
+		{
+			name: "gen_ca_extra",
+			args: []string{"gen-ca", "--cert-out", "/tmp/ca.crt", "--key-out", "/tmp/ca.key", "extra"},
+		},
+		{
+			name: "issue_cert_extra",
+			args: []string{"issue-cert", "--ca-cert", "/tmp/ca.crt", "--ca-key", "/tmp/ca.key", "--role", "node", "--id", "1", "--cert-out", "/tmp/c.crt", "--key-out", "/tmp/c.key", "extra"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -963,5 +1021,1252 @@ func TestNOCRejectsPositionalArguments(t *testing.T) {
 				t.Fatalf("run(%v) err = %v, want unexpected positional arguments error", tc.args, err)
 			}
 		})
+	}
+}
+
+func assertNoBackupTempDirs(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) error: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".rcn-noc-backup-") {
+			t.Errorf("leftover backup temp dir %q in %q", entry.Name(), dir)
+		}
+	}
+}
+
+func TestNOCBackupFileAndStdoutStreaming(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	outDir := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(dbDir) error: %v", err)
+	}
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(outDir) error: %v", err)
+	}
+
+	keyPath := filepath.Join(dir, "coord-v1.key.json")
+	dbPath := filepath.Join(dbDir, "coord.sqlite")
+	backupPath := filepath.Join(outDir, "coord-backup.sqlite")
+
+	signer, err := keytable.GenerateSignerV1("backup-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	if err := keytable.SaveSignerV1(keyPath, signer); err != nil {
+		t.Fatalf("SaveSignerV1() error: %v", err)
+	}
+
+	// Keep SQLiteStore open in WAL mode during backup to exercise online
+	// consistent snapshots while coord holds the database open.
+	liveStore, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(live) error: %v", err)
+	}
+	defer func() {
+		if closeErr := liveStore.Close(); closeErr != nil {
+			t.Errorf("liveStore.Close() error: %v", closeErr)
+		}
+	}()
+
+	var wg1, wg2 [keytable.WGKeySize]byte
+	for i := range wg1 {
+		wg1[i] = byte(10 + i)
+		wg2[i] = byte(50 + i)
+	}
+	if _, err := liveStore.EnrollNode(1, wg1, keytable.IPv4(10, 253, 0, 1), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := liveStore.EnrollNode(2, wg2, keytable.IPv4(10, 253, 0, 2), nil, "eu-central"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if _, _, err := liveStore.AllocateNextClientIP(1, 0); err != nil {
+		t.Fatalf("AllocateNextClientIP(1) error: %v", err)
+	}
+
+	// 1. Backup to file.
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", backupPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("run(backup file) error: %v (stderr=%q)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "integrity=ok") {
+		t.Errorf("backup file stdout = %q, want integrity=ok", stdout.String())
+	}
+	assertNoBackupTempDirs(t, outDir)
+
+	info, err := os.Stat(backupPath)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", backupPath, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("backup permissions = %04o, want 0600", got)
+	}
+
+	// Verify backup refuses to overwrite existing file without --force.
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", backupPath}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("backup without --force on existing --out = nil, want error")
+	}
+
+	// Verify backup refuses overwriting the source DB itself even with --force.
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", dbPath, "--force"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("backup with --out == --db-path = nil, want error")
+	}
+
+	// Advance live DB to epoch 4, then overwrite backup with --force.
+	if _, _, err := liveStore.AllocateNextClientIP(2, 0); err != nil {
+		t.Fatalf("AllocateNextClientIP(2) error: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", backupPath, "--force"}, &stdout, &stderr); err != nil {
+		t.Fatalf("run(backup --force) error: %v (stderr=%q)", err, stderr.String())
+	}
+	assertNoBackupTempDirs(t, outDir)
+
+	// Reopen backed-up DB and confirm all peers and epoch 4 survived.
+	restored, err := store.NewSQLiteStore(backupPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore(backup) error: %v", err)
+	}
+	peers, err := restored.ListPeers()
+	if closeErr := restored.Close(); closeErr != nil {
+		t.Errorf("restored.Close() error: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("restored.ListPeers() error: %v", err)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("restored peers len = %d, want 2", len(peers))
+	}
+
+	// 2. Streaming backup (--out -) writes raw binary SQLite DB to stdout.
+	var streamOut, streamErr bytes.Buffer
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", "-"}, &streamOut, &streamErr); err != nil {
+		t.Fatalf("run(backup --out -) error: %v (stderr=%q)", err, streamErr.String())
+	}
+	assertNoBackupTempDirs(t, dbDir)
+
+	rawDB := streamOut.Bytes()
+	const sqliteHeader = "SQLite format 3\x00"
+	if !bytes.HasPrefix(rawDB, []byte(sqliteHeader)) {
+		t.Fatalf("streamed backup does not begin with SQLite header (len=%d)", len(rawDB))
+	}
+
+	streamedPath := filepath.Join(outDir, "streamed.sqlite")
+	if err := os.WriteFile(streamedPath, rawDB, 0o600); err != nil {
+		t.Fatalf("WriteFile(streamed) error: %v", err)
+	}
+
+	var verifyOut, verifyErr bytes.Buffer
+	if err := run([]string{"verify-db", "--db-path", streamedPath}, &verifyOut, &verifyErr); err != nil {
+		t.Fatalf("verify-db(streamed) error: %v (stderr=%q)", err, verifyErr.String())
+	}
+	if got, want := verifyOut.String(), "integrity=ok epoch=4\n"; got != want {
+		t.Errorf("verify-db(streamed) stdout = %q, want %q", got, want)
+	}
+
+	// 3. Corrupted source database fails backup cleanly with zero stdout output.
+	corruptPath := filepath.Join(dbDir, "corrupt.sqlite")
+	if err := os.WriteFile(corruptPath, []byte("definitely not a sqlite database"), 0o600); err != nil {
+		t.Fatalf("WriteFile(corrupt) error: %v", err)
+	}
+	var badStream bytes.Buffer
+	if err := run([]string{"backup", "--db-path", corruptPath, "--out", "-"}, &badStream, &bytes.Buffer{}); err == nil {
+		t.Error("backup on corrupt DB = nil, want error")
+	}
+	if badStream.Len() != 0 {
+		t.Errorf("backup on corrupt DB wrote %d bytes to stdout, want 0", badStream.Len())
+	}
+	assertNoBackupTempDirs(t, dbDir)
+}
+
+func TestNOCVerifyDBValidReadOnlyAndCorrupt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	signer, err := keytable.GenerateSignerV1("verify-db-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+
+	// 1. Valid coord store DB with meta(id, epoch, latest_signed_pb).
+	coordDBPath := filepath.Join(dir, "coord.sqlite")
+	st, err := store.NewSQLiteStore(coordDBPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error: %v", err)
+	}
+	var wgKey [keytable.WGKeySize]byte
+	for i := range wgKey {
+		wgKey[i] = byte(7 + i)
+	}
+	if _, err := st.EnrollNode(1, wgKey, keytable.IPv4(10, 253, 0, 1), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode() error: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close() error: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"verify-db", "--db-path", coordDBPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify-db(coord) error: %v (stderr=%q)", err, stderr.String())
+	}
+	if got, want := stdout.String(), "integrity=ok epoch=1\n"; got != want {
+		t.Errorf("verify-db(coord) = %q, want %q", got, want)
+	}
+
+	// 2. Verify backed-up DB inside a read-only directory (0555) with mode 0444.
+	roDir := filepath.Join(dir, "readonly")
+	if err := os.MkdirAll(roDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(roDir) error: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roDir, 0o700) // Restore writable mode for t.TempDir cleanup.
+	})
+	roDBPath := filepath.Join(roDir, "snapshot.sqlite")
+	if err := run([]string{"backup", "--db-path", coordDBPath, "--out", roDBPath}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("backup(to roDir) error: %v", err)
+	}
+	if err := os.Chmod(roDBPath, 0o444); err != nil {
+		t.Fatalf("Chmod(roDBPath) error: %v", err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatalf("Chmod(roDir) error: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"verify-db", "--db-path", roDBPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify-db(read-only dir) error: %v (stderr=%q)", err, stderr.String())
+	}
+	if got, want := stdout.String(), "integrity=ok epoch=1\n"; got != want {
+		t.Errorf("verify-db(read-only dir) = %q, want %q", got, want)
+	}
+
+	// 3. Valid SQLite DB without a meta table (e.g. Raft WAL DB).
+	walDBPath := filepath.Join(dir, "raft-wal.sqlite")
+	wal, err := raft.NewSQLiteWAL(walDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteWAL() error: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("wal.Close() error: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"verify-db", "--db-path", walDBPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify-db(raft wal) error: %v (stderr=%q)", err, stderr.String())
+	}
+	if got, want := stdout.String(), "integrity=ok\n"; got != want {
+		t.Errorf("verify-db(raft wal) = %q, want %q", got, want)
+	}
+
+	// 4. Valid SQLite DB with key/value meta(key, value) schema.
+	kvDBPath := filepath.Join(dir, "kv-meta.sqlite")
+	kvDB, err := sql.Open("sqlite", kvDBPath)
+	if err != nil {
+		t.Fatalf("sql.Open(kv) error: %v", err)
+	}
+	if _, err := kvDB.Exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta (key, value) VALUES ('epoch', '42');"); err != nil {
+		t.Fatalf("create kv meta table error: %v", err)
+	}
+	if err := kvDB.Close(); err != nil {
+		t.Fatalf("kvDB.Close() error: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"verify-db", "--db-path", kvDBPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify-db(kv meta) error: %v (stderr=%q)", err, stderr.String())
+	}
+	if got, want := stdout.String(), "integrity=ok epoch=42\n"; got != want {
+		t.Errorf("verify-db(kv meta) = %q, want %q", got, want)
+	}
+
+	// 5. Corrupted DBs must fail.
+	garbagePath := filepath.Join(dir, "garbage.sqlite")
+	if err := os.WriteFile(garbagePath, []byte("not a valid sqlite file at all"), 0o600); err != nil {
+		t.Fatalf("WriteFile(garbage) error: %v", err)
+	}
+
+	emptyPath := filepath.Join(dir, "empty.sqlite")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile(empty) error: %v", err)
+	}
+
+	// Corrupt an actual SQLite database's B-tree payload bytes while keeping header intact.
+	rawValid, err := os.ReadFile(roDBPath)
+	if err != nil {
+		t.Fatalf("ReadFile(roDBPath) error: %v", err)
+	}
+	corruptPage := bytes.Clone(rawValid)
+	if len(corruptPage) < 4096 {
+		t.Fatalf("snapshot size %d unexpectedly small", len(corruptPage))
+	}
+	for i := 4096; i < len(corruptPage); i++ {
+		corruptPage[i] ^= 0xa5
+	}
+	corruptBTreePath := filepath.Join(dir, "corrupt-btree.sqlite")
+	if err := os.WriteFile(corruptBTreePath, corruptPage, 0o600); err != nil {
+		t.Fatalf("WriteFile(corrupt-btree) error: %v", err)
+	}
+
+	for _, bad := range []struct {
+		name string
+		path string
+	}{
+		{name: "garbage", path: garbagePath},
+		{name: "empty", path: emptyPath},
+		{name: "corrupt_btree", path: corruptBTreePath},
+		{name: "missing", path: filepath.Join(dir, "does-not-exist.sqlite")},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			if err := run([]string{"verify-db", "--db-path", bad.path}, &out, &errBuf); err == nil {
+				t.Errorf("verify-db(%s) = nil, want error (stdout=%q)", bad.name, out.String())
+			}
+		})
+	}
+}
+
+func parseLeafCertFile(t *testing.T, path string) *x509.Certificate {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatalf("pem.Decode(%q) returned nil", path)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("ParseCertificate(%q) error: %v", path, err)
+	}
+	return cert
+}
+
+func runTLSHandshake(t *testing.T, serverCfg, clientCfg *tls.Config) (serverState, clientState tls.ConnectionState) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	})
+
+	tlsSrv := tls.Server(serverConn, serverCfg)
+	tlsCli := tls.Client(clientConn, clientCfg)
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		srvErrCh <- tlsSrv.Handshake()
+	}()
+
+	cliErr := tlsCli.Handshake()
+	srvErr := <-srvErrCh
+	if cliErr != nil {
+		t.Fatalf("client TLS handshake error: %v (server err: %v)", cliErr, srvErr)
+	}
+	if srvErr != nil {
+		t.Fatalf("server TLS handshake error: %v", srvErr)
+	}
+	return tlsSrv.ConnectionState(), tlsCli.ConnectionState()
+}
+
+func TestNOCGenCAAndIssueCertEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
+	nodeCertPath := filepath.Join(dir, "node-42.crt")
+	nodeKeyPath := filepath.Join(dir, "node-42.key")
+	coord1CertPath := filepath.Join(dir, "coord-1.crt")
+	coord1KeyPath := filepath.Join(dir, "coord-1.key")
+	coord2CertPath := filepath.Join(dir, "coord-2.crt")
+	coord2KeyPath := filepath.Join(dir, "coord-2.key")
+
+	execCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) error: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	// 1. gen-ca with default CommonName and custom valid-days.
+	genOut := execCLI(t, "gen-ca", "--cert-out", caCertPath, "--key-out", caKeyPath, "--valid-days", "3650")
+	if !strings.Contains(genOut, "Retrocomp Network CA") {
+		t.Errorf("gen-ca stdout = %q, want default CN", genOut)
+	}
+
+	// Verify file permissions: 0644 cert, 0600 key.
+	if info, err := os.Stat(caCertPath); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("caCert stat = (%v, %v), want mode 0644", info, err)
+	}
+	if info, err := os.Stat(caKeyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("caKey stat = (%v, %v), want mode 0600", info, err)
+	}
+
+	caCert := parseLeafCertFile(t, caCertPath)
+	if !caCert.IsCA || !caCert.BasicConstraintsValid {
+		t.Fatalf("CA cert IsCA=%v BasicConstraintsValid=%v, want true/true", caCert.IsCA, caCert.BasicConstraintsValid)
+	}
+	if caCert.Subject.CommonName != "Retrocomp Network CA" {
+		t.Errorf("CA CN = %q, want Retrocomp Network CA", caCert.Subject.CommonName)
+	}
+	ecPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || ecPub.Curve != elliptic.P384() {
+		t.Fatalf("CA public key = %T, want ECDSA P-384", caCert.PublicKey)
+	}
+
+	// Refuse overwrite without --force (both cert and key).
+	if err := run([]string{"gen-ca", "--cert-out", caCertPath, "--key-out", filepath.Join(dir, "new.key")}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("gen-ca without --force on existing --cert-out = nil, want error")
+	}
+	if err := run([]string{"gen-ca", "--cert-out", filepath.Join(dir, "new.crt"), "--key-out", caKeyPath}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("gen-ca without --force on existing --key-out = nil, want error")
+	}
+
+	// Overwrite with --force succeeds with custom CN.
+	execCLI(t, "gen-ca", "--common-name", "RCN Prod CA", "--valid-days", "1825", "--cert-out", caCertPath, "--key-out", caKeyPath, "--force")
+	caCert = parseLeafCertFile(t, caCertPath)
+	if caCert.Subject.CommonName != "RCN Prod CA" {
+		t.Errorf("CA CN after --force = %q, want RCN Prod CA", caCert.Subject.CommonName)
+	}
+
+	// 2. issue-cert for --role=node.
+	nodeOut := execCLI(t,
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "node",
+		"--id", "42",
+		"--valid-days", "90",
+		"--cert-out", nodeCertPath,
+		"--key-out", nodeKeyPath,
+	)
+	if !strings.Contains(nodeOut, "issued node cert id=42") {
+		t.Errorf("issue-cert(node) stdout = %q, want 'issued node cert id=42'", nodeOut)
+	}
+	if info, err := os.Stat(nodeCertPath); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("nodeCert stat = (%v, %v), want mode 0644", info, err)
+	}
+	if info, err := os.Stat(nodeKeyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("nodeKey stat = (%v, %v), want mode 0600", info, err)
+	}
+
+	nodeCert := parseLeafCertFile(t, nodeCertPath)
+	if nodeCert.IsCA {
+		t.Error("node cert must not be a CA")
+	}
+	if nodeCert.Subject.CommonName != "node-42" {
+		t.Errorf("node cert CN = %q, want node-42", nodeCert.Subject.CommonName)
+	}
+	if len(nodeCert.URIs) != 1 || nodeCert.URIs[0].String() != "spiffe://retrocomp.network/node/42" {
+		t.Errorf("node cert URIs = %v, want [spiffe://retrocomp.network/node/42]", nodeCert.URIs)
+	}
+	if !slices.Equal(nodeCert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) {
+		t.Errorf("node cert ExtKeyUsage = %v, want [ClientAuth]", nodeCert.ExtKeyUsage)
+	}
+
+	// Refuse overwrite without --force, succeed with --force.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "node",
+		"--id", "42",
+		"--cert-out", nodeCertPath,
+		"--key-out", nodeKeyPath,
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("issue-cert without --force on existing files = nil, want error")
+	}
+	execCLI(t,
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "node",
+		"--id", "42",
+		"--cert-out", nodeCertPath,
+		"--key-out", nodeKeyPath,
+		"--force",
+	)
+
+	// 3. issue-cert for --role=coord (ids 1 and 2).
+	execCLI(t,
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "coord",
+		"--id", "1",
+		"--dns-names", "coord-0.coord.rcn.svc.cluster.local, localhost",
+		"--ip-addrs", "127.0.0.1, ::1",
+		"--valid-days", "365",
+		"--cert-out", coord1CertPath,
+		"--key-out", coord1KeyPath,
+	)
+	execCLI(t,
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "coord",
+		"--id", "2",
+		"--dns-names", "coord-1.coord.rcn.svc.cluster.local",
+		"--ip-addrs", "127.0.0.1",
+		"--cert-out", coord2CertPath,
+		"--key-out", coord2KeyPath,
+	)
+
+	coord1Cert := parseLeafCertFile(t, coord1CertPath)
+	if coord1Cert.IsCA {
+		t.Error("coord cert must not be a CA")
+	}
+	if coord1Cert.Subject.CommonName != "coord-0" {
+		t.Errorf("coord 1 CN = %q, want coord-0", coord1Cert.Subject.CommonName)
+	}
+	if len(coord1Cert.URIs) != 1 || coord1Cert.URIs[0].String() != "spiffe://retrocomp.network/coord/1" {
+		t.Errorf("coord 1 URIs = %v, want [spiffe://retrocomp.network/coord/1]", coord1Cert.URIs)
+	}
+	if !slices.Equal(coord1Cert.DNSNames, []string{"coord-0.coord.rcn.svc.cluster.local", "localhost"}) {
+		t.Errorf("coord 1 DNSNames = %v, want [coord-0.coord.rcn.svc.cluster.local localhost]", coord1Cert.DNSNames)
+	}
+	if len(coord1Cert.IPAddresses) != 2 || !coord1Cert.IPAddresses[0].Equal(net.ParseIP("127.0.0.1")) || !coord1Cert.IPAddresses[1].Equal(net.ParseIP("::1")) {
+		t.Errorf("coord 1 IPAddresses = %v, want [127.0.0.1 ::1]", coord1Cert.IPAddresses)
+	}
+	if !slices.Contains(coord1Cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth) || !slices.Contains(coord1Cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		t.Errorf("coord 1 ExtKeyUsage = %v, want ServerAuth and ClientAuth", coord1Cert.ExtKeyUsage)
+	}
+	if err := raft.VerifyCoordPeerCert(coord1Cert, 1); err != nil {
+		t.Errorf("raft.VerifyCoordPeerCert(coord 1, 1) error = %v", err)
+	}
+	if err := raft.VerifyCoordPeerCert(coord1Cert, 2); err == nil {
+		t.Error("raft.VerifyCoordPeerCert(coord 1, 2) = nil, want mismatch error")
+	}
+
+	// 4. Verify real TLS 1.3 mTLS handshake with auth.NewServerTLSConfig + auth.NewMTLSAuthenticator!
+	srvTLS, err := auth.NewServerTLSConfig(coord1CertPath, coord1KeyPath, caCertPath)
+	if err != nil {
+		t.Fatalf("auth.NewServerTLSConfig() error: %v", err)
+	}
+	nodeCliTLS, err := auth.NewClientTLSConfig(nodeCertPath, nodeKeyPath, caCertPath, "coord-0.coord.rcn.svc.cluster.local")
+	if err != nil {
+		t.Fatalf("auth.NewClientTLSConfig(node) error: %v", err)
+	}
+	srvState, _ := runTLSHandshake(t, srvTLS, nodeCliTLS)
+
+	signer, err := keytable.GenerateSignerV1("mtls-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	memStore, err := store.NewMemoryStore(signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	defer func() {
+		if closeErr := memStore.Close(); closeErr != nil {
+			t.Errorf("memStore.Close() error: %v", closeErr)
+		}
+	}()
+	var nodeWG [keytable.WGKeySize]byte
+	for i := range nodeWG {
+		nodeWG[i] = byte(1 + i)
+	}
+	if _, err := memStore.EnrollNode(42, nodeWG, keytable.IPv4(10, 253, 0, 42), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(42) error: %v", err)
+	}
+
+	authn, err := auth.NewMTLSAuthenticator(memStore)
+	if err != nil {
+		t.Fatalf("NewMTLSAuthenticator() error: %v", err)
+	}
+	nodeCtx := peer.NewContext(t.Context(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{State: srvState},
+	})
+	gotNodeID, err := authn.AuthenticateNode(nodeCtx)
+	if err != nil || gotNodeID != 42 {
+		t.Fatalf("AuthenticateNode(node 42) = (%d, %v), want (42, nil)", gotNodeID, err)
+	}
+
+	// 5. Verify Raft coordinator-to-coordinator mTLS handshake (coord 2 dialing coord 1)
+	// AND verify coord cert is rejected by node MTLSAuthenticator!
+	coord2CliTLS, err := auth.NewClientTLSConfig(coord2CertPath, coord2KeyPath, caCertPath, "coord-0.coord.rcn.svc.cluster.local")
+	if err != nil {
+		t.Fatalf("auth.NewClientTLSConfig(coord 2) error: %v", err)
+	}
+	raftSrvState, raftCliState := runTLSHandshake(t, srvTLS, coord2CliTLS)
+	if err := raft.VerifyCoordPeerCert(raftSrvState.VerifiedChains[0][0], 2); err != nil {
+		t.Errorf("raft.VerifyCoordPeerCert(server verified coord 2) error: %v", err)
+	}
+	if err := raft.VerifyCoordPeerCert(raftCliState.VerifiedChains[0][0], 1); err != nil {
+		t.Errorf("raft.VerifyCoordPeerCert(client verified coord 1) error: %v", err)
+	}
+	coordAsNodeCtx := peer.NewContext(t.Context(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{State: raftSrvState},
+	})
+	if id, err := authn.AuthenticateNode(coordAsNodeCtx); err == nil {
+		t.Errorf("AuthenticateNode(coord cert) = (%d, nil), want rejection", id)
+	}
+
+	// 6. Reject non-CA cert passed as --ca-cert.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", nodeCertPath,
+		"--ca-key", nodeKeyPath,
+		"--role", "node",
+		"--id", "99",
+		"--cert-out", filepath.Join(dir, "bad1.crt"),
+		"--key-out", filepath.Join(dir, "bad1.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("issue-cert with non-CA leaf cert = nil, want error")
+	}
+
+	// 7. Reject mismatched --ca-cert and --ca-key.
+	ca2CertPath := filepath.Join(dir, "ca2.crt")
+	ca2KeyPath := filepath.Join(dir, "ca2.key")
+	execCLI(t, "gen-ca", "--common-name", "Other CA", "--cert-out", ca2CertPath, "--key-out", ca2KeyPath)
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", ca2KeyPath,
+		"--role", "node",
+		"--id", "99",
+		"--cert-out", filepath.Join(dir, "bad2.crt"),
+		"--key-out", filepath.Join(dir, "bad2.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("issue-cert with mismatched CA cert and key = nil, want error")
+	}
+
+	// 8. Verify PKCS#8 ECDSA CA key is accepted as well.
+	caRawKey, err := os.ReadFile(caKeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile(caKeyPath) error: %v", err)
+	}
+	caKeyBlock, _ := pem.Decode(caRawKey)
+	ecCAKey, err := x509.ParseECPrivateKey(caKeyBlock.Bytes)
+	if err != nil {
+		t.Fatalf("ParseECPrivateKey() error: %v", err)
+	}
+	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(ecCAKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey() error: %v", err)
+	}
+	pkcs8KeyPath := filepath.Join(dir, "ca-pkcs8.key")
+	if err := os.WriteFile(pkcs8KeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}), 0o600); err != nil {
+		t.Fatalf("WriteFile(pkcs8) error: %v", err)
+	}
+	execCLI(t,
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", pkcs8KeyPath,
+		"--role", "node",
+		"--id", "77",
+		"--cert-out", filepath.Join(dir, "node-77.crt"),
+		"--key-out", filepath.Join(dir, "node-77.key"),
+	)
+}
+
+func TestNOCSamePathAndCAAliasingRejection(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(realDir) error: %v", err)
+	}
+	linkDir := filepath.Join(dir, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("Symlink(linkDir) error: %v", err)
+	}
+
+	caCertPath := filepath.Join(realDir, "ca.crt")
+	caKeyPath := filepath.Join(realDir, "ca.key")
+
+	// gen-ca must reject relative vs absolute and symlinked parent dir aliasing.
+	for _, tc := range []struct {
+		name    string
+		certOut string
+		keyOut  string
+	}{
+		{
+			name:    "relative_vs_absolute",
+			certOut: filepath.Join("real", "ca.crt"),
+			keyOut:  caCertPath,
+		},
+		{
+			name:    "symlinked_parent_dir",
+			certOut: caCertPath,
+			keyOut:  filepath.Join(linkDir, "ca.crt"),
+		},
+	} {
+		t.Run("gen_ca_"+tc.name, func(t *testing.T) {
+			if err := run([]string{
+				"gen-ca",
+				"--cert-out", tc.certOut,
+				"--key-out", tc.keyOut,
+			}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+				t.Fatalf("gen-ca(%s) = nil, want aliasing rejection", tc.name)
+			}
+		})
+	}
+
+	// Generate a valid CA to test existing-file symlinks, hard links, and issue-cert CA aliasing.
+	if err := run([]string{
+		"gen-ca",
+		"--cert-out", caCertPath,
+		"--key-out", caKeyPath,
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("gen-ca valid error: %v", err)
+	}
+
+	origCACert, err := os.ReadFile(caCertPath)
+	if err != nil {
+		t.Fatalf("ReadFile(caCertPath) error: %v", err)
+	}
+	origCAKey, err := os.ReadFile(caKeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile(caKeyPath) error: %v", err)
+	}
+
+	certSymlink := filepath.Join(realDir, "ca-symlink.crt")
+	if err := os.Symlink(caCertPath, certSymlink); err != nil {
+		t.Fatalf("Symlink(certSymlink) error: %v", err)
+	}
+	certHardlink := filepath.Join(realDir, "ca-hardlink.crt")
+	if err := os.Link(caCertPath, certHardlink); err != nil {
+		t.Fatalf("Link(certHardlink) error: %v", err)
+	}
+
+	if err := run([]string{
+		"gen-ca",
+		"--cert-out", certSymlink,
+		"--key-out", caCertPath,
+		"--force",
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("gen-ca with symlinked target aliasing --key-out = nil, want error")
+	}
+	if err := run([]string{
+		"gen-ca",
+		"--cert-out", caCertPath,
+		"--key-out", certHardlink,
+		"--force",
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("gen-ca with hard-linked target aliasing --key-out = nil, want error")
+	}
+
+	// issue-cert must reject --cert-out == --key-out and any output aliasing --ca-cert or --ca-key (even with --force).
+	for _, tc := range []struct {
+		name    string
+		certOut string
+		keyOut  string
+		force   bool
+	}{
+		{
+			name:    "out_relative_vs_absolute",
+			certOut: filepath.Join("real", "node.crt"),
+			keyOut:  filepath.Join(realDir, "node.crt"),
+		},
+		{
+			name:    "out_symlinked_parent_dir",
+			certOut: filepath.Join(realDir, "node.crt"),
+			keyOut:  filepath.Join(linkDir, "node.crt"),
+		},
+		{
+			name:    "cert_out_aliases_ca_cert_direct_force",
+			certOut: caCertPath,
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "cert_out_aliases_ca_cert_relative_force",
+			certOut: filepath.Join("real", "ca.crt"),
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "cert_out_aliases_ca_cert_symlink_dir_force",
+			certOut: filepath.Join(linkDir, "ca.crt"),
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "cert_out_aliases_ca_cert_symlink_file_force",
+			certOut: certSymlink,
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "cert_out_aliases_ca_cert_hardlink_force",
+			certOut: certHardlink,
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "cert_out_aliases_ca_key_force",
+			certOut: caKeyPath,
+			keyOut:  filepath.Join(realDir, "node.key"),
+			force:   true,
+		},
+		{
+			name:    "key_out_aliases_ca_cert_symlink_dir_force",
+			certOut: filepath.Join(realDir, "node.crt"),
+			keyOut:  filepath.Join(linkDir, "ca.crt"),
+			force:   true,
+		},
+		{
+			name:    "key_out_aliases_ca_key_relative_force",
+			certOut: filepath.Join(realDir, "node.crt"),
+			keyOut:  filepath.Join("real", "ca.key"),
+			force:   true,
+		},
+	} {
+		t.Run("issue_cert_"+tc.name, func(t *testing.T) {
+			args := []string{
+				"issue-cert",
+				"--ca-cert", caCertPath,
+				"--ca-key", caKeyPath,
+				"--role", "node",
+				"--id", "10",
+				"--cert-out", tc.certOut,
+				"--key-out", tc.keyOut,
+			}
+			if tc.force {
+				args = append(args, "--force")
+			}
+			if err := run(args, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+				t.Fatalf("issue-cert(%s) = nil, want aliasing rejection", tc.name)
+			}
+		})
+	}
+
+	// Confirm original CA files were never modified.
+	afterCACert, err := os.ReadFile(caCertPath)
+	if err != nil {
+		t.Fatalf("ReadFile(caCertPath after) error: %v", err)
+	}
+	afterCAKey, err := os.ReadFile(caKeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile(caKeyPath after) error: %v", err)
+	}
+	if !bytes.Equal(origCACert, afterCACert) {
+		t.Error("CA certificate was modified despite aliasing rejection")
+	}
+	if !bytes.Equal(origCAKey, afterCAKey) {
+		t.Error("CA private key was modified despite aliasing rejection")
+	}
+}
+
+func TestNOCIssueCertCoordRequiresSAN(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
+	if err := run([]string{"gen-ca", "--cert-out", caCertPath, "--key-out", caKeyPath}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("gen-ca error: %v", err)
+	}
+
+	// Empty --dns-names and --ip-addrs must be rejected for --role=coord.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "coord",
+		"--id", "1",
+		"--cert-out", filepath.Join(dir, "coord-nosan.crt"),
+		"--key-out", filepath.Join(dir, "coord-nosan.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("issue-cert --role=coord with no SANs = nil, want error")
+	}
+
+	// Providing only --dns-names succeeds.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "coord",
+		"--id", "1",
+		"--dns-names", "coord-0.internal",
+		"--cert-out", filepath.Join(dir, "coord-dns.crt"),
+		"--key-out", filepath.Join(dir, "coord-dns.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("issue-cert --role=coord with DNS SAN error: %v", err)
+	}
+
+	// Providing only --ip-addrs succeeds.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", caCertPath,
+		"--ca-key", caKeyPath,
+		"--role", "coord",
+		"--id", "2",
+		"--ip-addrs", "127.0.0.1",
+		"--cert-out", filepath.Join(dir, "coord-ip.crt"),
+		"--key-out", filepath.Join(dir, "coord-ip.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("issue-cert --role=coord with IP SAN error: %v", err)
+	}
+}
+
+func writeTestCAWithWindow(t *testing.T, dir, prefix string, notBefore, notAfter time.Time) (certPath, keyPath string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey error: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Window CA " + prefix},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate error: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalECPrivateKey error: %v", err)
+	}
+	certPath = filepath.Join(dir, prefix+".crt")
+	keyPath = filepath.Join(dir, prefix+".key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatalf("WriteFile(cert) error: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("WriteFile(key) error: %v", err)
+	}
+	return certPath, keyPath
+}
+
+func TestNOCIssueCertCAValidityWindow(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	now := time.Now().UTC()
+
+	expiredCert, expiredKey := writeTestCAWithWindow(t, dir, "expired-ca", now.Add(-48*time.Hour), now.Add(-1*time.Hour))
+	futureCert, futureKey := writeTestCAWithWindow(t, dir, "future-ca", now.Add(1*time.Hour), now.Add(48*time.Hour))
+	shortCert, shortKey := writeTestCAWithWindow(t, dir, "short-ca", now.Add(-1*time.Minute), now.Add(10*24*time.Hour))
+
+	for _, tc := range []struct {
+		name      string
+		caCert    string
+		caKey     string
+		role      string
+		validDays string
+		extra     []string
+	}{
+		{
+			name:      "expired_ca_node",
+			caCert:    expiredCert,
+			caKey:     expiredKey,
+			role:      "node",
+			validDays: "1",
+		},
+		{
+			name:      "expired_ca_coord",
+			caCert:    expiredCert,
+			caKey:     expiredKey,
+			role:      "coord",
+			validDays: "1",
+			extra:     []string{"--dns-names", "coord.local"},
+		},
+		{
+			name:      "not_yet_valid_ca_node",
+			caCert:    futureCert,
+			caKey:     futureKey,
+			role:      "node",
+			validDays: "1",
+		},
+		{
+			name:      "not_yet_valid_ca_coord",
+			caCert:    futureCert,
+			caKey:     futureKey,
+			role:      "coord",
+			validDays: "1",
+			extra:     []string{"--dns-names", "coord.local"},
+		},
+		{
+			name:      "valid_days_exceeds_ca_not_after_node",
+			caCert:    shortCert,
+			caKey:     shortKey,
+			role:      "node",
+			validDays: "11",
+		},
+		{
+			name:      "valid_days_exceeds_ca_not_after_coord",
+			caCert:    shortCert,
+			caKey:     shortKey,
+			role:      "coord",
+			validDays: "11",
+			extra:     []string{"--dns-names", "coord.local"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{
+				"issue-cert",
+				"--ca-cert", tc.caCert,
+				"--ca-key", tc.caKey,
+				"--role", tc.role,
+				"--id", "1",
+				"--valid-days", tc.validDays,
+				"--cert-out", filepath.Join(dir, tc.name+".crt"),
+				"--key-out", filepath.Join(dir, tc.name+".key"),
+			}
+			args = append(args, tc.extra...)
+			if err := run(args, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+				t.Fatalf("issue-cert(%s) = nil, want validity-window rejection", tc.name)
+			}
+		})
+	}
+
+	// Valid --valid-days strictly within CA NotAfter must succeed for both roles.
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", shortCert,
+		"--ca-key", shortKey,
+		"--role", "node",
+		"--id", "1",
+		"--valid-days", "5",
+		"--cert-out", filepath.Join(dir, "ok-node.crt"),
+		"--key-out", filepath.Join(dir, "ok-node.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("issue-cert(node within CA window) error: %v", err)
+	}
+	if err := run([]string{
+		"issue-cert",
+		"--ca-cert", shortCert,
+		"--ca-key", shortKey,
+		"--role", "coord",
+		"--id", "1",
+		"--dns-names", "coord.local",
+		"--valid-days", "5",
+		"--cert-out", filepath.Join(dir, "ok-coord.crt"),
+		"--key-out", filepath.Join(dir, "ok-coord.key"),
+	}, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("issue-cert(coord within CA window) error: %v", err)
+	}
+}
+
+func TestNOCAtomicCommitAndFilePrefixBackup(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	// 1. Atomic !force commit fails with EEXIST / os.ErrExist without overwriting existing destination.
+	dstPath := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(dstPath, []byte("original-contents"), 0o600); err != nil {
+		t.Fatalf("WriteFile(dstPath) error: %v", err)
+	}
+	tmpPath, err := writeTempFile(dstPath, []byte("replacement-contents"), 0o600)
+	if err != nil {
+		t.Fatalf("writeTempFile error: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(tmpPath)
+	})
+
+	commitErr := commitFile(tmpPath, dstPath, false)
+	if commitErr == nil {
+		t.Fatal("commitFile(!force) onto existing file = nil, want EEXIST error")
+	}
+	if !errors.Is(commitErr, os.ErrExist) {
+		t.Errorf("commitFile(!force) error = %v, want errors.Is(_, os.ErrExist)", commitErr)
+	}
+	if !errors.Is(commitErr, syscall.EEXIST) {
+		t.Errorf("commitFile(!force) error = %v, want errors.Is(_, syscall.EEXIST)", commitErr)
+	}
+	gotContent, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatalf("ReadFile(dstPath) error: %v", err)
+	}
+	if string(gotContent) != "original-contents" {
+		t.Errorf("dstPath content = %q, want %q", gotContent, "original-contents")
+	}
+
+	// 2. writeCertAndKey rejects existing directories up front (even with --force) without leaving sibling files.
+	existingDir := filepath.Join(dir, "existing-dir")
+	if err := os.MkdirAll(existingDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(existingDir) error: %v", err)
+	}
+	siblingKey := filepath.Join(dir, "orphan.key")
+	if err := writeCertAndKey(existingDir, siblingKey, []byte("cert"), []byte("key"), true); err == nil {
+		t.Fatal("writeCertAndKey(certOut=dir, force=true) = nil, want error")
+	}
+	if _, err := os.Lstat(siblingKey); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("siblingKey stat err = %v, want os.ErrNotExist", err)
+	}
+
+	// 3. backup works cleanly when relative --out starts with "file:".
+	dbPath := filepath.Join(dir, "coord.sqlite")
+	signer, err := keytable.GenerateSignerV1("file-prefix-backup-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	st, err := store.NewSQLiteStore(dbPath, signer, 24*time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore() error: %v", err)
+	}
+	var wgKey [keytable.WGKeySize]byte
+	for i := range wgKey {
+		wgKey[i] = byte(3 + i)
+	}
+	if _, err := st.EnrollNode(1, wgKey, keytable.IPv4(10, 253, 0, 1), nil, "us-west"); err != nil {
+		_ = st.Close()
+		t.Fatalf("EnrollNode() error: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close() error: %v", err)
+	}
+
+	filePrefixDir := "file:backups"
+	if err := os.MkdirAll(filePrefixDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%q) error: %v", filePrefixDir, err)
+	}
+	relOut := filepath.Join(filePrefixDir, "snapshot.sqlite")
+
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", relOut}, &stdout, &stderr); err != nil {
+		t.Fatalf("run(backup to %q) error: %v (stderr=%q)", relOut, err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "integrity=ok") {
+		t.Errorf("backup stdout = %q, want integrity=ok", stdout.String())
+	}
+	assertNoBackupTempDirs(t, filePrefixDir)
+
+	info, err := os.Stat(relOut)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", relOut, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("backup mode = %04o, want 0600", got)
+	}
+
+	var verifyOut, verifyErr bytes.Buffer
+	if err := run([]string{"verify-db", "--db-path", relOut}, &verifyOut, &verifyErr); err != nil {
+		t.Fatalf("verify-db(%q) error: %v (stderr=%q)", relOut, err, verifyErr.String())
+	}
+	if got, want := verifyOut.String(), "integrity=ok epoch=1\n"; got != want {
+		t.Errorf("verify-db(%q) = %q, want %q", relOut, got, want)
+	}
+
+	// Second backup without --force must fail with os.ErrExist.
+	if err := run([]string{"backup", "--db-path", dbPath, "--out", relOut}, &bytes.Buffer{}, &bytes.Buffer{}); !errors.Is(err, os.ErrExist) {
+		t.Errorf("second backup without --force err = %v, want errors.Is(_, os.ErrExist)", err)
+	}
+}
+
+func TestNOCSymlinkParentTraversalResolution(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	realDir := filepath.Join(dir, "real")
+	realSubDir := filepath.Join(realDir, "sub")
+	if err := os.MkdirAll(realSubDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(real/sub) error: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("real", "sub"), filepath.Join(dir, "link")); err != nil {
+		t.Fatalf("Symlink(link -> real/sub) error: %v", err)
+	}
+
+	// 1. Non-existent target: link/../ca.pem resolves via kernel symlink-first
+	// semantics to real/ca.pem and must be rejected as an alias of real/ca.pem.
+	err := run([]string{
+		"gen-ca",
+		"--cert-out", "link/../ca.pem",
+		"--key-out", "real/ca.pem",
+		"--force",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "distinct paths") {
+		t.Fatalf("gen-ca(link/../ca.pem vs real/ca.pem, nonexistent) err = %v, want distinct paths error", err)
+	}
+	for _, p := range []string{filepath.Join(realDir, "ca.pem"), filepath.Join(dir, "ca.pem")} {
+		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("unexpected file at %q after rejected gen-ca (stat err=%v)", p, statErr)
+		}
+	}
+
+	// 2. Existing sentinel at real/ca.pem: must be rejected without clobbering.
+	sentinelPath := filepath.Join(realDir, "ca.pem")
+	sentinel := []byte("sentinel-do-not-clobber")
+	if err := os.WriteFile(sentinelPath, sentinel, 0o600); err != nil {
+		t.Fatalf("WriteFile(sentinel) error: %v", err)
+	}
+	err = run([]string{
+		"gen-ca",
+		"--cert-out", "link/../ca.pem",
+		"--key-out", "real/ca.pem",
+		"--force",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "distinct paths") {
+		t.Fatalf("gen-ca(link/../ca.pem vs real/ca.pem, existing) err = %v, want distinct paths error", err)
+	}
+	gotSentinel, err := os.ReadFile(sentinelPath)
+	if err != nil {
+		t.Fatalf("ReadFile(sentinel) error: %v", err)
+	}
+	if !bytes.Equal(gotSentinel, sentinel) {
+		t.Errorf("sentinel at %q was clobbered: got %q, want %q", sentinelPath, gotSentinel, sentinel)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, "ca.pem")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("unexpected file at root ca.pem (stat err=%v)", statErr)
+	}
+
+	// 3. Distinct outputs through link/.. must write cleanly into real/ (not dir/).
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{
+		"gen-ca",
+		"--cert-out", "link/../ca.crt",
+		"--key-out", "link/../ca.key",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("gen-ca(link/../ca.crt, link/../ca.key) error: %v (stderr=%q)", err, stderr.String())
+	}
+
+	realCertPath := filepath.Join(realDir, "ca.crt")
+	realKeyPath := filepath.Join(realDir, "ca.key")
+	if info, err := os.Stat(realCertPath); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("real/ca.crt stat = (%v, %v), want mode 0644", info, err)
+	}
+	if info, err := os.Stat(realKeyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("real/ca.key stat = (%v, %v), want mode 0600", info, err)
+	}
+	caCert := parseLeafCertFile(t, realCertPath)
+	if !caCert.IsCA {
+		t.Error("real/ca.crt is not a CA certificate")
+	}
+	for _, stray := range []string{filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")} {
+		if _, statErr := os.Lstat(stray); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("unexpected stray output at %q (stat err=%v)", stray, statErr)
+		}
+	}
+
+	// 4. Temp staging via link/.. must land in the real kernel parent dir (real/), not dir/.
+	realDirEval, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realDir) error: %v", err)
+	}
+	tmpPath, err := writeTempFile("link/../staged.pem", []byte("staged"), 0o600)
+	if err != nil {
+		t.Fatalf("writeTempFile(link/../staged.pem) error: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(tmpPath)
+	})
+	if gotDir := filepath.Dir(tmpPath); gotDir != realDirEval {
+		t.Errorf("writeTempFile(link/../staged.pem) staged in %q, want real parent %q", gotDir, realDirEval)
+	}
+
+	// 5. Invalid non-file output paths are rejected cleanly.
+	for _, bad := range []string{"", "nonexistent/.", "nonexistent/..", "nonexistent/"} {
+		if got, err := canonicalOutputPath(bad); err == nil {
+			t.Errorf("canonicalOutputPath(%q) = %q, want error", bad, got)
+		}
 	}
 }
