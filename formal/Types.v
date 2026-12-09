@@ -869,7 +869,7 @@ Lemma pos_65536 : 0 < 65536.
 Proof.
   rewrite eq_65536.
   apply nat_le_lt_trans with (m := 0); [apply nat_le_refl |].
-  change 256 with (S 255). simpl. apply le_n_S. apply nat_le_0_l.
+  change (256 * 256) with (S 255 + 255 * 256). apply le_n_S. apply nat_le_0_l.
 Qed.
 
 Lemma ipv4_0_0_mono_b : forall a b1 b2,

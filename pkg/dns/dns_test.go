@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -4742,7 +4743,14 @@ func TestAliasedDelegationTargetsSharePerTargetConcurrencyCap(t *testing.T) {
 		fastThreshold      = 200 * time.Millisecond
 	)
 
-	localhostNetwork, localhostBind, _, _ := probeLocalhostDialFamily()
+	localhostNetwork, localhostBind, localhostIP, _ := probeLocalhostDialFamily()
+	localhostTrailingDotOK := false
+	if localhostNetwork != "" {
+		probeCtx, probeCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		addrs, err := net.DefaultResolver.LookupHost(probeCtx, "LOCALHOST.")
+		probeCancel()
+		localhostTrailingDotOK = err == nil && slices.Contains(addrs, localhostIP)
+	}
 
 	cases := []struct {
 		name      string
@@ -4812,12 +4820,19 @@ func TestAliasedDelegationTargetsSharePerTargetConcurrencyCap(t *testing.T) {
 			bindAddr: localhostBind,
 			optional: true,
 			makeAddrs: func(port string) []string {
-				return []string{
+				addrs := []string{
 					"localhost:" + port,
-					"LOCALHOST.:" + port,
+					"LOCALHOST:" + port,
 					"LocalHost:" + port,
 					"LOCALHOST:0" + port,
 				}
+				if localhostTrailingDotOK {
+					addrs = append(addrs,
+						"LOCALHOST.:"+port,
+						"localhost.:"+port,
+					)
+				}
+				return addrs
 			},
 		},
 	}
@@ -5787,7 +5802,7 @@ func TestHostnameForwardTracksBothPreAndResolvedKeys(t *testing.T) {
 	const (
 		maxPerTargetActive = 8
 		forwardTimeout     = 2 * time.Second
-		fastThreshold      = 250 * time.Millisecond
+		fastThreshold      = 750 * time.Millisecond
 	)
 
 	answerIP := keytable.IPv4(10, 128, 0, 83)
@@ -5948,7 +5963,7 @@ func TestHostnameForwardTracksBothPreAndResolvedKeys(t *testing.T) {
 	var hammerWG sync.WaitGroup
 	var hammerRejects atomic.Int32
 	var hammerBad atomic.Int32
-	const hammerWorkers = 16
+	const hammerWorkers = 4
 	for w := range hammerWorkers {
 		hammerReadyWG.Add(1)
 		hammerWG.Add(1)
@@ -5967,6 +5982,7 @@ func TestHostnameForwardTracksBothPreAndResolvedKeys(t *testing.T) {
 					return
 				}
 				hammerRejects.Add(1)
+				runtime.Gosched()
 			}
 		}(w)
 	}

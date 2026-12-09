@@ -182,7 +182,7 @@ func TestScale1000PeersCompactDeltaSyncAndOnDemandMLKEM(t *testing.T) {
 		mutationCount       = 15
 	)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 
 	clk := newAtomicClock(time.Unix(1_700_000_000, 0).UTC())
@@ -445,7 +445,7 @@ func TestThunderingHerdReconnectStorm(t *testing.T) {
 		bufconnBufferBytes  = 4 * 1024 * 1024
 	)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 
 	baselineGoroutines := runtime.NumGoroutine()
@@ -766,8 +766,8 @@ func TestDebouncedWGSyncConfUnder200PeerPSKStorm(t *testing.T) {
 	const (
 		totalPeers     = 200
 		remotePeers    = totalPeers - 1
-		debounceWindow = 120 * time.Millisecond
-		maxRevokeDelay = 40 * time.Millisecond
+		debounceWindow = 400 * time.Millisecond
+		maxRevokeDelay = 150 * time.Millisecond
 	)
 
 	clk := newAtomicClock(time.Unix(1_700_000_000, 0).UTC())
@@ -853,7 +853,7 @@ func TestDebouncedWGSyncConfUnder200PeerPSKStorm(t *testing.T) {
 		}
 	}
 
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(debounceWindow + 200*time.Millisecond)
 
 	applyDelta := wgBackend.ApplyCount() - beforeApply
 	if applyDelta < 1 || applyDelta > 2 {

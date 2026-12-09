@@ -1127,7 +1127,7 @@ func TestTwoNodeFullStackSQLiteCoordAndEndpointSyncers(t *testing.T) {
 		t.Fatalf("restarted coord epoch = %d, want 3", latestAfterRestart.Epoch)
 	}
 
-	getAllStream, err := ipAllocClient.GetAll(nodeACtx, &rcnpb.Nothing{})
+	getAllStream, err := ipAllocClient.GetAll(nodeACtx, &rcnpb.Nothing{}, grpc.WaitForReady(true))
 	if err != nil {
 		t.Fatalf("IPAllocation.GetAll(A) error: %v", err)
 	}
@@ -1148,7 +1148,7 @@ func TestTwoNodeFullStackSQLiteCoordAndEndpointSyncers(t *testing.T) {
 
 	if _, err := ipAllocClient.Release(nodeACtx, &rcnpb.ReleaseRequest{
 		Address: &rcnpb.Ipv4Address{Address: wantClientIP},
-	}); err != nil {
+	}, grpc.WaitForReady(true)); err != nil {
 		t.Fatalf("IPAllocation.Release(A) error: %v", err)
 	}
 	if err := syncerB.WaitForEpoch(ctx, 4); err != nil {
