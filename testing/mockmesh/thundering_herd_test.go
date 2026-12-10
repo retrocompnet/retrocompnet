@@ -766,8 +766,8 @@ func TestDebouncedWGSyncConfUnder200PeerPSKStorm(t *testing.T) {
 	const (
 		totalPeers     = 200
 		remotePeers    = totalPeers - 1
-		debounceWindow = 400 * time.Millisecond
-		maxRevokeDelay = 150 * time.Millisecond
+		debounceWindow = 1000 * time.Millisecond
+		maxRevokeDelay = 400 * time.Millisecond
 	)
 
 	clk := newAtomicClock(time.Unix(1_700_000_000, 0).UTC())

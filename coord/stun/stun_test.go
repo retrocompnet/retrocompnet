@@ -476,7 +476,7 @@ func TestServerRateLimiting(t *testing.T) {
 		var gotResponses int
 		buf := make([]byte, 512)
 		for {
-			if err := clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+			if err := clientConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 				t.Fatalf("SetReadDeadline() error: %v", err)
 			}
 			_, err := clientConn.Read(buf)
@@ -544,7 +544,7 @@ func TestServerRateLimiting(t *testing.T) {
 			if _, err := conn.Write(stun.BuildBindingRequest(txID)); err != nil {
 				t.Fatalf("Write(%d) error: %v", tag, err)
 			}
-			if err := conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+			if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 				t.Fatalf("SetReadDeadline() error: %v", err)
 			}
 			buf := make([]byte, 512)

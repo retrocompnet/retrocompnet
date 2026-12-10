@@ -930,8 +930,8 @@ func TestCoordFailure_ThreeNodeEtcdRaftLeaderKillZeroDataDisruption(t *testing.T
 				Peers:        peerIDs,
 				Transport:    tr,
 				Storage:      wal,
-				TickInterval: 15 * time.Millisecond,
-				RPCTimeout:   500 * time.Millisecond,
+				TickInterval: 50 * time.Millisecond,
+				RPCTimeout:   time.Second,
 			},
 			Backing:        sqlStore,
 			ApplyClock:     applyClock,
@@ -1065,25 +1065,50 @@ func TestCoordFailure_ThreeNodeEtcdRaftLeaderKillZeroDataDisruption(t *testing.T
 	epA := startFailureSimEndpoint(t, ctx, tmpDir, "raft-a", 1, mgmtA, coordClient, verifier, time.Now)
 	epB := startFailureSimEndpoint(t, ctx, tmpDir, "raft-b", 2, mgmtB, coordClient, verifier, time.Now)
 
+	mutateOnLeader := func(exclude raft.NodeID, desc string, fn func(*raft.RaftStore) error) *raftCoordNode {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			leader := findLeader(exclude)
+			err := fn(leader.raftStore)
+			if err == nil {
+				return leader
+			}
+			if errors.Is(err, raft.ErrNotLeader) {
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			t.Fatalf("%s error: %v", desc, err)
+		}
+		t.Fatalf("%s failed: repeated raft.ErrNotLeader", desc)
+		return nil
+	}
+
 	// Enroll Node A & Node B with real UDP underlays and ML-KEM-1024 keys via Raft leader (epochs 1..6).
-	if _, err := oldLeader.raftStore.EnrollNode(1, epA.wgPub, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: epA.udpHost, Port: epA.udpPort}}, "us-east"); err != nil {
-		t.Fatalf("EnrollNode(A) error: %v", err)
-	}
-	if _, err := oldLeader.raftStore.SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256()); err != nil {
-		t.Fatalf("SetMLKEMCommitment(A) error: %v", err)
-	}
-	if _, err := oldLeader.raftStore.EnrollNode(2, epB.wgPub, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: epB.udpHost, Port: epB.udpPort}}, "us-west"); err != nil {
-		t.Fatalf("EnrollNode(B) error: %v", err)
-	}
-	if _, err := oldLeader.raftStore.SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256()); err != nil {
-		t.Fatalf("SetMLKEMCommitment(B) error: %v", err)
-	}
-	if _, err := oldLeader.raftStore.RegisterMLKEMKey(1, epA.mlkemKP.EncapsulationKeyBytes()); err != nil {
-		t.Fatalf("RegisterMLKEMKey(A) error: %v", err)
-	}
-	if _, err := oldLeader.raftStore.RegisterMLKEMKey(2, epB.mlkemKP.EncapsulationKeyBytes()); err != nil {
-		t.Fatalf("RegisterMLKEMKey(B) error: %v", err)
-	}
+	oldLeader = mutateOnLeader(0, "EnrollNode(A)", func(rs *raft.RaftStore) error {
+		_, err := rs.EnrollNode(1, epA.wgPub, mgmtA, []*rcnpb.UnderlayEndpoint{{Host: epA.udpHost, Port: epA.udpPort}}, "us-east")
+		return err
+	})
+	oldLeader = mutateOnLeader(0, "SetMLKEMCommitment(A)", func(rs *raft.RaftStore) error {
+		_, err := rs.SetMLKEMCommitment(1, epA.mlkemKP.CommitmentSHA256())
+		return err
+	})
+	oldLeader = mutateOnLeader(0, "EnrollNode(B)", func(rs *raft.RaftStore) error {
+		_, err := rs.EnrollNode(2, epB.wgPub, mgmtB, []*rcnpb.UnderlayEndpoint{{Host: epB.udpHost, Port: epB.udpPort}}, "us-west")
+		return err
+	})
+	oldLeader = mutateOnLeader(0, "SetMLKEMCommitment(B)", func(rs *raft.RaftStore) error {
+		_, err := rs.SetMLKEMCommitment(2, epB.mlkemKP.CommitmentSHA256())
+		return err
+	})
+	oldLeader = mutateOnLeader(0, "RegisterMLKEMKey(A)", func(rs *raft.RaftStore) error {
+		_, err := rs.RegisterMLKEMKey(1, epA.mlkemKP.EncapsulationKeyBytes())
+		return err
+	})
+	oldLeader = mutateOnLeader(0, "RegisterMLKEMKey(B)", func(rs *raft.RaftStore) error {
+		_, err := rs.RegisterMLKEMKey(2, epB.mlkemKP.EncapsulationKeyBytes())
+		return err
+	})
 
 	if err := epA.syncer.WaitForEpoch(ctx, 6); err != nil {
 		t.Fatalf("epA.syncer.WaitForEpoch(6) error: %v", err)
@@ -1097,6 +1122,7 @@ func TestCoordFailure_ThreeNodeEtcdRaftLeaderKillZeroDataDisruption(t *testing.T
 	assertAEADRoundTrip(t, pskBeforeKill, epA.wgPub, epB.wgPub, mgmtA, mgmtB, []byte("pre-leader-kill-data"))
 
 	// Kill the Raft leader mid-flight.
+	oldLeader = findLeader(0)
 	oldLeaderID := oldLeader.id
 	oldLeader.stop(t)
 
@@ -1115,9 +1141,10 @@ func TestCoordFailure_ThreeNodeEtcdRaftLeaderKillZeroDataDisruption(t *testing.T
 
 	// Commit a new AllocateClientIP mutation via the newly elected Raft leader (epoch 7).
 	newClientIP := keytable.IPv4(10, 128, 9, 10)
-	if _, err := newLeader.raftStore.AllocateClientIP(1, newClientIP); err != nil {
-		t.Fatalf("newLeader.raftStore.AllocateClientIP(1, 10.128.9.10) error: %v", err)
-	}
+	newLeader = mutateOnLeader(oldLeaderID, "newLeader.raftStore.AllocateClientIP(1, 10.128.9.10)", func(rs *raft.RaftStore) error {
+		_, err := rs.AllocateClientIP(1, newClientIP)
+		return err
+	})
 
 	// Wait for both surviving Raft replicas to apply the same commit index and assert zero split-brain.
 	commitIdx := newLeader.raftStore.Node().Status().CommitIndex

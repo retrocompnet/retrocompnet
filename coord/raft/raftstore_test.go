@@ -77,8 +77,8 @@ func startRaftCoordReplica(
 			Peers:        peerIDs,
 			Transport:    tr,
 			Storage:      wal,
-			TickInterval: 15 * time.Millisecond,
-			RPCTimeout:   500 * time.Millisecond,
+			TickInterval: 50 * time.Millisecond,
+			RPCTimeout:   time.Second,
 		},
 		Backing:        sqlStore,
 		ApplyClock:     applyClock,
@@ -173,6 +173,34 @@ func findLeaderReplica(t *testing.T, replicas map[raft.NodeID]*raftCoordReplica,
 	}
 	t.Fatalf("no RaftStore leader elected within %v", timeout)
 	return nil
+}
+
+func doLeaderMutation(
+	t *testing.T,
+	replicas map[raft.NodeID]*raftCoordReplica,
+	leader **raftCoordReplica,
+	exclude raft.NodeID,
+	op string,
+	fn func(*raft.RaftStore) error,
+) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if *leader == nil || !(*leader).running || (*leader).raftStore.Node().Status().Role != raft.RoleLeader {
+			*leader = findLeaderReplica(t, replicas, exclude, time.Until(deadline))
+		}
+		err := fn((*leader).raftStore)
+		if err == nil {
+			return
+		}
+		if errors.Is(err, raft.ErrNotLeader) {
+			*leader = nil
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		t.Fatalf("%s error = %v", op, err)
+	}
+	t.Fatalf("%s timed out retrying on ErrNotLeader", op)
 }
 
 func waitReplicasApplied(t *testing.T, replicas map[raft.NodeID]*raftCoordReplica, wantIndex uint64, timeout time.Duration) {
@@ -355,7 +383,7 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 		}
 	})
 
-	leader := findLeaderReplica(t, replicas, 0, 5*time.Second)
+	leader := findLeaderReplica(t, replicas, 0, 15*time.Second)
 
 	// Confirm proposing on a follower fails with *NotLeaderError wrapping ErrNotLeader.
 	for id, rep := range replicas {
@@ -375,32 +403,39 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	keyA[0], keyA[31] = 0x11, 0x21
 	keyB[0], keyB[31] = 0x22, 0x32
 
-	if _, err := leader.raftStore.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"); err != nil {
-		t.Fatalf("EnrollNode(101) error = %v", err)
-	}
-	if _, err := leader.raftStore.EnrollNode(102, keyB, keytable.IPv4(10, 253, 1, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west"); err != nil {
-		t.Fatalf("EnrollNode(102) error = %v", err)
-	}
-	if _, err := leader.raftStore.SetUsername(101, "alice"); err != nil {
-		t.Fatalf("SetUsername(101) error = %v", err)
-	}
-	allocInfo, _, err := leader.raftStore.AllocateNextClientIP(101, 4)
-	if err != nil {
-		t.Fatalf("AllocateNextClientIP(101) error = %v", err)
-	}
+	doLeaderMutation(t, replicas, &leader, 0, "EnrollNode(101)", func(rs *raft.RaftStore) error {
+		_, err := rs.EnrollNode(101, keyA, keytable.IPv4(10, 253, 1, 1), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east")
+		return err
+	})
+	doLeaderMutation(t, replicas, &leader, 0, "EnrollNode(102)", func(rs *raft.RaftStore) error {
+		_, err := rs.EnrollNode(102, keyB, keytable.IPv4(10, 253, 1, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+		return err
+	})
+	doLeaderMutation(t, replicas, &leader, 0, "SetUsername(101)", func(rs *raft.RaftStore) error {
+		_, err := rs.SetUsername(101, "alice")
+		return err
+	})
+	var allocInfo store.AllocationInfo
+	doLeaderMutation(t, replicas, &leader, 0, "AllocateNextClientIP(101)", func(rs *raft.RaftStore) error {
+		var err error
+		allocInfo, _, err = rs.AllocateNextClientIP(101, 4)
+		return err
+	})
 	if allocInfo.Address != keytable.IPv4(10, 128, 0, 1) {
 		t.Fatalf("AllocateNextClientIP(101) IP = %s, want 10.128.0.1", keytable.FormatIPv4(allocInfo.Address))
 	}
 	commitHash := sha256.Sum256([]byte("mlkem-key-alice"))
-	if _, err := leader.raftStore.SetMLKEMCommitment(101, commitHash); err != nil {
-		t.Fatalf("SetMLKEMCommitment(101) error = %v", err)
-	}
-	if _, err := leader.raftStore.RevokeNode(102); err != nil {
-		t.Fatalf("RevokeNode(102) error = %v", err)
-	}
+	doLeaderMutation(t, replicas, &leader, 0, "SetMLKEMCommitment(101)", func(rs *raft.RaftStore) error {
+		_, err := rs.SetMLKEMCommitment(101, commitHash)
+		return err
+	})
+	doLeaderMutation(t, replicas, &leader, 0, "RevokeNode(102)", func(rs *raft.RaftStore) error {
+		_, err := rs.RevokeNode(102)
+		return err
+	})
 
 	commitBeforeFailover := leader.raftStore.Node().Status().CommitIndex
-	waitReplicasApplied(t, replicas, commitBeforeFailover, 5*time.Second)
+	waitReplicasApplied(t, replicas, commitBeforeFailover, 15*time.Second)
 	assertReplicasConverged(t, replicas, verifier)
 
 	// Verify revocation certificate is present on all 3 replicas.
@@ -425,7 +460,7 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	crashedDBPath := leader.dbPath
 	leader.stop(t)
 
-	newLeader := findLeaderReplica(t, replicas, crashedID, 5*time.Second)
+	newLeader := findLeaderReplica(t, replicas, crashedID, 15*time.Second)
 	if newLeader.id == crashedID {
 		t.Fatalf("new leader ID %d equals crashed leader ID", newLeader.id)
 	}
@@ -433,16 +468,20 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	// Commit additional mutations while the old leader is down.
 	var keyC [32]byte
 	keyC[0], keyC[31] = 0x33, 0x43
-	if _, err := newLeader.raftStore.EnrollNode(103, keyC, keytable.IPv4(10, 253, 1, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "eu-central"); err != nil {
-		t.Fatalf("EnrollNode(103) after failover error = %v", err)
-	}
-	if _, err := newLeader.raftStore.SetUsername(103, "charlie"); err != nil {
-		t.Fatalf("SetUsername(103) after failover error = %v", err)
-	}
-	allocC, _, err := newLeader.raftStore.AllocateNextClientIP(103, 4)
-	if err != nil {
-		t.Fatalf("AllocateNextClientIP(103) after failover error = %v", err)
-	}
+	doLeaderMutation(t, replicas, &newLeader, crashedID, "EnrollNode(103) after failover", func(rs *raft.RaftStore) error {
+		_, err := rs.EnrollNode(103, keyC, keytable.IPv4(10, 253, 1, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "eu-central")
+		return err
+	})
+	doLeaderMutation(t, replicas, &newLeader, crashedID, "SetUsername(103) after failover", func(rs *raft.RaftStore) error {
+		_, err := rs.SetUsername(103, "charlie")
+		return err
+	})
+	var allocC store.AllocationInfo
+	doLeaderMutation(t, replicas, &newLeader, crashedID, "AllocateNextClientIP(103) after failover", func(rs *raft.RaftStore) error {
+		var err error
+		allocC, _, err = rs.AllocateNextClientIP(103, 4)
+		return err
+	})
 	if allocC.Address != keytable.IPv4(10, 128, 0, 2) {
 		t.Fatalf("AllocateNextClientIP(103) IP = %s, want 10.128.0.2", keytable.FormatIPv4(allocC.Address))
 	}
@@ -455,7 +494,7 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	)
 
 	finalCommit := newLeader.raftStore.Node().Status().CommitIndex
-	waitReplicasApplied(t, replicas, finalCommit, 5*time.Second)
+	waitReplicasApplied(t, replicas, finalCommit, 15*time.Second)
 	assertReplicasConverged(t, replicas, verifier)
 
 	// Confirm recovered replica has all post-failover mutations and exact epoch 9.
@@ -486,14 +525,22 @@ func TestRaftStoreThreeNodeSQLiteHAAndFailover(t *testing.T) {
 	}
 
 	// Verify emergency BumpEpoch replicates across all 3 nodes cleanly.
-	if _, err := newLeader.raftStore.BumpEpoch(9); !errors.Is(err, store.ErrInvalidInput) {
-		t.Errorf("BumpEpoch(9) at epoch 9 error = %v, want %v", err, store.ErrInvalidInput)
-	}
-	if _, err := newLeader.raftStore.BumpEpoch(250); err != nil {
-		t.Fatalf("BumpEpoch(250) error = %v", err)
-	}
+	doLeaderMutation(t, replicas, &newLeader, 0, "BumpEpoch(9)", func(rs *raft.RaftStore) error {
+		_, err := rs.BumpEpoch(9)
+		if errors.Is(err, raft.ErrNotLeader) {
+			return err
+		}
+		if !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("BumpEpoch(9) at epoch 9 error = %v, want %v", err, store.ErrInvalidInput)
+		}
+		return nil
+	})
+	doLeaderMutation(t, replicas, &newLeader, 0, "BumpEpoch(250)", func(rs *raft.RaftStore) error {
+		_, err := rs.BumpEpoch(250)
+		return err
+	})
 	bumpCommit := newLeader.raftStore.Node().Status().CommitIndex
-	waitReplicasApplied(t, replicas, bumpCommit, 5*time.Second)
+	waitReplicasApplied(t, replicas, bumpCommit, 15*time.Second)
 	assertReplicasConverged(t, replicas, verifier)
 	for id, rep := range replicas {
 		kt, vErr := verifier.VerifySignedKeyTable(rep.raftStore.Latest(), time.Now(), 9)

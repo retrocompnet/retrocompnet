@@ -346,6 +346,11 @@ func (n *Node) Propose(ctx context.Context, command []byte) (LogEntry, error) {
 
 	if err := en.Propose(ctx, framed); err != nil {
 		n.removeWaiter(proposalID, ch)
+		select {
+		case res := <-ch:
+			return res.entry, res.err
+		default:
+		}
 		if errors.Is(err, etcdraft.ErrStopped) {
 			return LogEntry{}, ErrNodeStopped
 		}
@@ -658,12 +663,10 @@ func (n *Node) deliverWaiter(proposalID uint64, res proposeResult) {
 	n.mu.Lock()
 	ch, ok := n.waiters[proposalID]
 	if ok {
+		ch <- res
 		delete(n.waiters, proposalID)
 	}
 	n.mu.Unlock()
-	if ok {
-		ch <- res
-	}
 }
 
 func (n *Node) failWaitersLocked(err error) {

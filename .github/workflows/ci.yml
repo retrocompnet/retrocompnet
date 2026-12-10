@@ -62,7 +62,19 @@ jobs:
         run: bazel build --platforms=@rules_go//go/toolchain:linux_arm64 //endpoint:endpoint
 
       - name: Run all tests with race detector
-        run: bazel test --@rules_go//go/config:race --test_output=errors //...
+        run: |
+          set -o pipefail
+          log="/tmp/bazel-race-test.log"
+          rc=0
+          bazel test --@rules_go//go/config:race --test_output=errors //... 2>&1 | tee "${log}" || rc=$?
+          if [ "${rc}" -ne 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            summary_lines="$(grep -E '^(FAIL:|TIMEOUT:|//[^ ]+.*(FAILED|TIMEOUT)|--- FAIL:|FAIL[[:space:]]+|panic:|WARNING: DATA RACE|ERROR:)' "${log}" | head -n 200 || true)"
+            if [ -z "${summary_lines}" ]; then
+              summary_lines="$(tail -n 100 "${log}" || true)"
+            fi
+            printf '### Bazel -race Test Failures (exit %s)\n\n~~~text\n%s\n~~~\n' "${rc}" "${summary_lines}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${rc}"
 
   formal-rocq:
     name: Formal Verification (Rocq 9.3.0)

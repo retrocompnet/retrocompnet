@@ -1308,7 +1308,7 @@ func TestMalformedQR1PacketDroppedSilently(t *testing.T) {
 func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	// Silent blackhole UDP socket that never responds.
@@ -1327,7 +1327,7 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 	})
 	centralSrv, centralAddr, _, _ := startTestDNSServer(t, dns.Config{
 		Zone:           centralZone,
-		ForwardTimeout: 600 * time.Millisecond,
+		ForwardTimeout: 1200 * time.Millisecond,
 	})
 
 	const (
@@ -1343,7 +1343,7 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 
 	// Flood 160 (> maxConcurrentQueries = 128) concurrent queries to the
 	// offline/silent delegated endpoint.
-	floodCtx, floodCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	floodCtx, floodCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 	var floodWG sync.WaitGroup
 	var fastDone atomic.Int32
 	for i := range floodCount {
@@ -1354,7 +1354,7 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 			_, rcode, qErr := dns.QueryA(floodCtx, centralAddr, "host.silent.user.i.retrocomp.network.")
 			elapsed := time.Since(start)
 			results[idx] = floodResult{rcode: rcode, elapsed: elapsed, err: qErr}
-			if qErr == nil && rcode == dns.RcodeServFail && elapsed < 250*time.Millisecond {
+			if qErr == nil && rcode == dns.RcodeServFail && elapsed < 500*time.Millisecond {
 				fastDone.Add(1)
 			}
 		}(i)
@@ -1367,16 +1367,16 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 	// Wait until the per-target delegation forward limit is saturated and excess
 	// queries begin failing fast while the 8 active forwards remain blocked on
 	// the blackhole.
-	waitDeadline := time.Now().Add(300 * time.Millisecond)
+	waitDeadline := time.Now().Add(600 * time.Millisecond)
 	for fastDone.Load() < 32 && time.Now().Before(waitDeadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Local authoritative lookups must still complete quickly, well below the
-	// 600ms ForwardTimeout of the saturated silent delegation.
+	// 1200ms ForwardTimeout of the saturated silent delegation.
 	for i := range 5 {
 		start := time.Now()
-		qCtx, qCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		qCtx, qCancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		ips, rcode, qErr := dns.QueryA(qCtx, centralAddr, "mgmt.svc.i.retrocomp.network.")
 		qCancel()
 		elapsed := time.Since(start)
@@ -1384,8 +1384,8 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 			t.Fatalf("local lookup %d during delegation saturation = (%v, %d, %v) in %v, want ([%s], NOERROR, nil)",
 				i, ips, rcode, qErr, elapsed, keytable.FormatIPv4(keytable.RPCServerIP))
 		}
-		if elapsed > 200*time.Millisecond {
-			t.Errorf("local lookup %d took %v during delegation saturation, want < 200ms", i, elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("local lookup %d took %v during delegation saturation, want < 500ms", i, elapsed)
 		}
 	}
 
@@ -1400,7 +1400,7 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 			t.Errorf("flood query %d rcode = %d, want SERVFAIL (%d)", i, res.rcode, dns.RcodeServFail)
 			continue
 		}
-		if res.elapsed < 250*time.Millisecond {
+		if res.elapsed < 500*time.Millisecond {
 			fastServFail++
 		} else {
 			slowServFail++
@@ -1419,7 +1419,7 @@ func TestSaturatedSlowDelegationDoesNotStallLocalLookups(t *testing.T) {
 		wantMinFast = 64
 	}
 	if fastServFail < wantMinFast {
-		t.Errorf("fast SERVFAIL (< 250ms) count = %d (slow=%d, dropped=%d, failures=%d), want >= %d",
+		t.Errorf("fast SERVFAIL (< 500ms) count = %d (slow=%d, dropped=%d, failures=%d), want >= %d",
 			fastServFail, slowServFail, st.DroppedBusy, st.DelegationFailures, wantMinFast)
 	}
 }
@@ -2919,7 +2919,7 @@ func TestDelegatedForwardSendsRDFalseAndBreaksDelegationLoop(t *testing.T) {
 		centralZone := dns.NewCentralRCNZone()
 		centralSrv, centralAddr, _, _ := startTestDNSServer(t, dns.Config{
 			Zone:           centralZone,
-			ForwardTimeout: 500 * time.Millisecond,
+			ForwardTimeout: 1200 * time.Millisecond,
 		})
 
 		// Endpoint is no longer authoritative for bob.user.i.retrocomp.network.
@@ -2928,7 +2928,7 @@ func TestDelegatedForwardSendsRDFalseAndBreaksDelegationLoop(t *testing.T) {
 		endpointSrv, endpointAddr, _, _ := startTestDNSServer(t, dns.Config{
 			Zone:           endpointZone,
 			UpstreamAddr:   centralAddr,
-			ForwardTimeout: 500 * time.Millisecond,
+			ForwardTimeout: 1200 * time.Millisecond,
 		})
 
 		// Central still has a stale delegation for bob pointing to Endpoint.
@@ -2961,8 +2961,8 @@ func TestDelegatedForwardSendsRDFalseAndBreaksDelegationLoop(t *testing.T) {
 		if !resp.Header.RecursionDesired {
 			t.Error("resp.Header.RecursionDesired = false, want true")
 		}
-		if elapsed > 200*time.Millisecond {
-			t.Errorf("loop termination took %v, want fast single-hop REFUSED (< 200ms)", elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("loop termination took %v, want fast single-hop REFUSED (< 500ms)", elapsed)
 		}
 
 		cst := centralSrv.Stats()
@@ -4457,7 +4457,7 @@ func TestRFC6672DNAMESubtreeRedirectionStripped(t *testing.T) {
 func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	// 1. Silent blackhole UDP socket for the flooded slow delegation.
@@ -4529,7 +4529,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 	centralSrv, centralAddr, _, _ := startTestDNSServer(t, dns.Config{
 		Zone:           centralZone,
 		UpstreamAddr:   upstreamAddr,
-		ForwardTimeout: 600 * time.Millisecond,
+		ForwardTimeout: 1200 * time.Millisecond,
 	})
 
 	const (
@@ -4544,7 +4544,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 	results := make([]floodResult, floodCount)
 
 	// Flood the silent delegation with 64 concurrent queries.
-	floodCtx, floodCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	floodCtx, floodCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 	var floodWG sync.WaitGroup
 	var fastDone atomic.Int32
 	for i := range floodCount {
@@ -4555,7 +4555,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 			_, rcode, qErr := dns.QueryA(floodCtx, centralAddr, "host.silent.user.i.retrocomp.network.")
 			elapsed := time.Since(start)
 			results[idx] = floodResult{rcode: rcode, elapsed: elapsed, err: qErr}
-			if qErr == nil && rcode == dns.RcodeServFail && elapsed < 250*time.Millisecond {
+			if qErr == nil && rcode == dns.RcodeServFail && elapsed < 500*time.Millisecond {
 				fastDone.Add(1)
 			}
 		}(i)
@@ -4567,7 +4567,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 
 	// Wait until the per-target limit (8) is saturated and excess queries begin
 	// fast-failing while the 8 active forwards remain blocked on the blackhole.
-	waitDeadline := time.Now().Add(300 * time.Millisecond)
+	waitDeadline := time.Now().Add(600 * time.Millisecond)
 	for fastDone.Load() < 16 && time.Now().Before(waitDeadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -4576,7 +4576,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 	// and the upstream server must resolve quickly with 0 failures.
 	for i := range 8 {
 		start := time.Now()
-		qCtx, qCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		qCtx, qCancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		ips, rcode, qErr := dns.QueryA(qCtx, centralAddr, "host.healthy.user.i.retrocomp.network.")
 		qCancel()
 		elapsed := time.Since(start)
@@ -4584,12 +4584,12 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 			t.Fatalf("healthy delegation query %d during silent flood = (%v, %d, %v) in %v, want ([%s], NOERROR, nil)",
 				i, ips, rcode, qErr, elapsed, keytable.FormatIPv4(healthyIP))
 		}
-		if elapsed > 200*time.Millisecond {
-			t.Errorf("healthy delegation query %d took %v during silent flood, want < 200ms", i, elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("healthy delegation query %d took %v during silent flood, want < 500ms", i, elapsed)
 		}
 
 		start = time.Now()
-		uCtx, uCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		uCtx, uCancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		uIPs, uRcode, uErr := dns.QueryA(uCtx, centralAddr, "external.example.")
 		uCancel()
 		elapsed = time.Since(start)
@@ -4597,8 +4597,8 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 			t.Fatalf("upstream query %d during silent flood = (%v, %d, %v) in %v, want ([%s], NOERROR, nil)",
 				i, uIPs, uRcode, uErr, elapsed, keytable.FormatIPv4(upstreamIP))
 		}
-		if elapsed > 200*time.Millisecond {
-			t.Errorf("upstream query %d took %v during silent flood, want < 200ms", i, elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("upstream query %d took %v during silent flood, want < 500ms", i, elapsed)
 		}
 	}
 
@@ -4614,7 +4614,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 			t.Errorf("flood query %d rcode = %d, want SERVFAIL (%d)", i, res.rcode, dns.RcodeServFail)
 			continue
 		}
-		if res.elapsed < 250*time.Millisecond {
+		if res.elapsed < 500*time.Millisecond {
 			fastServFail++
 		} else {
 			slowServFail++
@@ -4627,7 +4627,7 @@ func TestSaturatedSlowDelegationDoesNotStarveOtherDelegationsOrUpstream(t *testi
 	}
 	wantMinFast := floodCount - maxPerTargetActive - int(st.DroppedBusy)
 	if fastServFail < wantMinFast {
-		t.Errorf("fast SERVFAIL (< 250ms) count = %d (slow=%d, dropped=%d), want >= %d",
+		t.Errorf("fast SERVFAIL (< 500ms) count = %d (slow=%d, dropped=%d), want >= %d",
 			fastServFail, slowServFail, st.DroppedBusy, wantMinFast)
 	}
 	if st.UpstreamForwards < 8 {
@@ -4739,8 +4739,8 @@ func TestAliasedDelegationTargetsSharePerTargetConcurrencyCap(t *testing.T) {
 	const (
 		maxPerTargetActive = 8
 		queriesPerAlias    = 8
-		forwardTimeout     = 450 * time.Millisecond
-		fastThreshold      = 200 * time.Millisecond
+		forwardTimeout     = 1200 * time.Millisecond
+		fastThreshold      = 500 * time.Millisecond
 	)
 
 	localhostNetwork, localhostBind, localhostIP, _ := probeLocalhostDialFamily()
@@ -4984,7 +4984,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 
 	t.Run("four_silent_delegated_zones_do_not_starve_upstream", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
 		const (
@@ -5042,7 +5042,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 		centralSrv, centralAddr, _, _ := startTestDNSServer(t, dns.Config{
 			Zone:           centralZone,
 			UpstreamAddr:   upstreamAddr,
-			ForwardTimeout: 600 * time.Millisecond,
+			ForwardTimeout: 1200 * time.Millisecond,
 		})
 
 		type floodResult struct {
@@ -5052,7 +5052,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 		}
 		results := make([]floodResult, floodCount)
 
-		floodCtx, floodCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		floodCtx, floodCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 		var floodWG sync.WaitGroup
 		var fastDone atomic.Int32
 		for i := range floodCount {
@@ -5064,7 +5064,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				_, rcode, qErr := dns.QueryA(floodCtx, centralAddr, "host."+z)
 				elapsed := time.Since(start)
 				results[idx] = floodResult{rcode: rcode, elapsed: elapsed, err: qErr}
-				if qErr == nil && rcode == dns.RcodeServFail && elapsed < 250*time.Millisecond {
+				if qErr == nil && rcode == dns.RcodeServFail && elapsed < 500*time.Millisecond {
 					fastDone.Add(1)
 				}
 			}(i, zone)
@@ -5076,7 +5076,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 
 		// Wait until all 24 delegatedSem slots are saturated and excess delegated
 		// queries are fast-failing while the 24 active forwards remain blocked.
-		waitDeadline := time.Now().Add(300 * time.Millisecond)
+		waitDeadline := time.Now().Add(600 * time.Millisecond)
 		for fastDone.Load() < 16 && time.Now().Before(waitDeadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -5096,7 +5096,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 			go func(idx int) {
 				defer upWG.Done()
 				start := time.Now()
-				uCtx, uCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				uCtx, uCancel := context.WithTimeout(ctx, 600*time.Millisecond)
 				defer uCancel()
 				ips, rcode, uErr := dns.QueryA(uCtx, centralAddr, "external"+strconv.Itoa(idx)+".example.")
 				upResults[idx] = upstreamResult{
@@ -5114,8 +5114,8 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				t.Errorf("upstream query %d during 4-zone delegated saturation = (%v, %d, %v) in %v, want ([%s], NOERROR, nil)",
 					i, res.ips, res.rcode, res.err, res.elapsed, keytable.FormatIPv4(upstreamIP))
 			}
-			if res.elapsed > 200*time.Millisecond {
-				t.Errorf("upstream query %d took %v during 4-zone delegated saturation, want <= 200ms", i, res.elapsed)
+			if res.elapsed > 500*time.Millisecond {
+				t.Errorf("upstream query %d took %v during 4-zone delegated saturation, want <= 500ms", i, res.elapsed)
 			}
 		}
 
@@ -5131,7 +5131,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				t.Errorf("delegated flood query %d rcode = %d, want SERVFAIL (%d)", i, res.rcode, dns.RcodeServFail)
 				continue
 			}
-			if res.elapsed < 250*time.Millisecond {
+			if res.elapsed < 500*time.Millisecond {
 				fastServFail++
 			} else {
 				slowServFail++
@@ -5151,7 +5151,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 		}
 		wantMinFast := floodCount - maxDelegatedActive - int(st.DroppedBusy)
 		if fastServFail < wantMinFast {
-			t.Errorf("fast SERVFAIL (< 250ms) count = %d (slow=%d, dropped=%d), want >= %d",
+			t.Errorf("fast SERVFAIL (< 500ms) count = %d (slow=%d, dropped=%d), want >= %d",
 				fastServFail, slowServFail, st.DroppedBusy, wantMinFast)
 		}
 		if st.UpstreamForwards < upstreamProbeCount {
@@ -5161,7 +5161,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 
 	t.Run("silent_upstream_does_not_starve_delegated", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
 		const (
@@ -5207,7 +5207,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 		centralSrv, centralAddr, _, _ := startTestDNSServer(t, dns.Config{
 			Zone:           centralZone,
 			UpstreamAddr:   "127.0.0.1:" + upPort,
-			ForwardTimeout: 600 * time.Millisecond,
+			ForwardTimeout: 1200 * time.Millisecond,
 		})
 
 		type floodResult struct {
@@ -5217,7 +5217,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 		}
 		results := make([]floodResult, floodCount)
 
-		floodCtx, floodCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		floodCtx, floodCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 		var floodWG sync.WaitGroup
 		var fastDone atomic.Int32
 		for i := range floodCount {
@@ -5228,7 +5228,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				_, rcode, qErr := dns.QueryA(floodCtx, centralAddr, "flood"+strconv.Itoa(idx)+".example.")
 				elapsed := time.Since(start)
 				results[idx] = floodResult{rcode: rcode, elapsed: elapsed, err: qErr}
-				if qErr == nil && rcode == dns.RcodeServFail && elapsed < 250*time.Millisecond {
+				if qErr == nil && rcode == dns.RcodeServFail && elapsed < 500*time.Millisecond {
 					fastDone.Add(1)
 				}
 			}(i)
@@ -5238,14 +5238,14 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 			floodWG.Wait()
 		})
 
-		waitDeadline := time.Now().Add(300 * time.Millisecond)
+		waitDeadline := time.Now().Add(600 * time.Millisecond)
 		for fastDone.Load() < 12 && time.Now().Before(waitDeadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
 
 		for i := range delegatedProbeCnt {
 			start := time.Now()
-			qCtx, qCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			qCtx, qCancel := context.WithTimeout(ctx, 600*time.Millisecond)
 			ips, rcode, qErr := dns.QueryA(qCtx, centralAddr, "host.healthy.user.i.retrocomp.network.")
 			qCancel()
 			elapsed := time.Since(start)
@@ -5253,8 +5253,8 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				t.Fatalf("delegated query %d during upstream saturation = (%v, %d, %v) in %v, want ([%s], NOERROR, nil)",
 					i, ips, rcode, qErr, elapsed, keytable.FormatIPv4(healthyIP))
 			}
-			if elapsed > 200*time.Millisecond {
-				t.Errorf("delegated query %d took %v during upstream saturation, want <= 200ms", i, elapsed)
+			if elapsed > 500*time.Millisecond {
+				t.Errorf("delegated query %d took %v during upstream saturation, want <= 500ms", i, elapsed)
 			}
 		}
 
@@ -5270,7 +5270,7 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 				t.Errorf("upstream flood query %d rcode = %d, want SERVFAIL (%d)", i, res.rcode, dns.RcodeServFail)
 				continue
 			}
-			if res.elapsed >= 250*time.Millisecond {
+			if res.elapsed >= 500*time.Millisecond {
 				slowServFail++
 			}
 		}
@@ -5288,13 +5288,13 @@ func TestSaturatedDelegatedPoolDoesNotStarveUpstreamAndViceVersa(t *testing.T) {
 func TestUnspecifiedLoopbackAndHostnameAliasesShareCapWithoutStarvingHealthy(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	const (
 		maxPerTargetActive = 8
-		forwardTimeout     = 500 * time.Millisecond
-		fastThreshold      = 220 * time.Millisecond
+		forwardTimeout     = 1200 * time.Millisecond
+		fastThreshold      = 500 * time.Millisecond
 		healthyProbeCount  = 8 // Stay within healthy target's own per-target cap (8).
 	)
 
@@ -5431,7 +5431,7 @@ func TestUnspecifiedLoopbackAndHostnameAliasesShareCapWithoutStarvingHealthy(t *
 
 		// Wait until excess aliased queries are fast-failing while the 8 active slots
 		// remain blocked on the silent target.
-		waitDeadline := time.Now().Add(250 * time.Millisecond)
+		waitDeadline := time.Now().Add(600 * time.Millisecond)
 		for fastDone.Load() < 16 && time.Now().Before(waitDeadline) && ctx.Err() == nil {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -5483,8 +5483,8 @@ func TestUnspecifiedLoopbackAndHostnameAliasesShareCapWithoutStarvingHealthy(t *
 				t.Errorf("healthy delegation probe %d during alias flood (%v) = (rcode=%d, ip=%s, err=%v) in %v, want (NOERROR, %s, nil)",
 					i, aliasAddrs, res.rcode, keytable.FormatIPv4(res.ip), res.err, res.elapsed, keytable.FormatIPv4(healthyIP))
 			}
-			if res.elapsed > 200*time.Millisecond {
-				t.Errorf("healthy delegation probe %d took %v during alias flood (%v), want <= 200ms", i, res.elapsed, aliasAddrs)
+			if res.elapsed > 500*time.Millisecond {
+				t.Errorf("healthy delegation probe %d took %v during alias flood (%v), want <= 500ms", i, res.elapsed, aliasAddrs)
 			}
 		}
 

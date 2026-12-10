@@ -19,6 +19,7 @@ go_library(
 
 go_test(
     name = "store_test",
+    timeout = "long",
     srcs = [
         "generative_test.go",
         "sqlite_test.go",

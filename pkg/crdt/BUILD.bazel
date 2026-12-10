@@ -16,6 +16,7 @@ go_library(
 
 go_test(
     name = "crdt_test",
+    timeout = "long",
     srcs = [
         "crdt_test.go",
         "revocation_gset_test.go",

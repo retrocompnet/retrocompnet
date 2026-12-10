@@ -20,6 +20,7 @@ go_library(
 
 go_test(
     name = "mockmesh_test",
+    timeout = "long",
     srcs = [
         "coord_failure_test.go",
         "endpoint_failure_test.go",

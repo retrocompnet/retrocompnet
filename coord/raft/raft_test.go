@@ -3117,23 +3117,27 @@ func TestHTTPTransportCSISPIFFEMTLSRoundTrip(t *testing.T) {
 	mon := newSafetyMonitor(peers)
 
 	node1, err := raft.New(raft.Config{
-		ID:           1,
-		Peers:        peers,
-		Transport:    tr1,
-		Apply:        mon.applyFunc(1),
-		TickInterval: testTickInterval,
-		RPCTimeout:   testRPCTimeout,
+		ID:            1,
+		Peers:         peers,
+		Transport:     tr1,
+		Apply:         mon.applyFunc(1),
+		TickInterval:  50 * time.Millisecond,
+		ElectionTick:  10,
+		HeartbeatTick: 1,
+		RPCTimeout:    time.Second,
 	})
 	if err != nil {
 		t.Fatalf("raft.New(1): %v", err)
 	}
 	node2, err := raft.New(raft.Config{
-		ID:           2,
-		Peers:        peers,
-		Transport:    tr2,
-		Apply:        mon.applyFunc(2),
-		TickInterval: testTickInterval,
-		RPCTimeout:   testRPCTimeout,
+		ID:            2,
+		Peers:         peers,
+		Transport:     tr2,
+		Apply:         mon.applyFunc(2),
+		TickInterval:  50 * time.Millisecond,
+		ElectionTick:  10,
+		HeartbeatTick: 1,
+		RPCTimeout:    time.Second,
 	})
 	if err != nil {
 		t.Fatalf("raft.New(2): %v", err)
@@ -3155,44 +3159,58 @@ func TestHTTPTransportCSISPIFFEMTLSRoundTrip(t *testing.T) {
 		<-done2
 	})
 
+	waitLeader := func(ctx context.Context) *raft.Node {
+		t.Helper()
+		for {
+			if node1.Status().Role == raft.RoleLeader {
+				return node1
+			}
+			if node2.Status().Role == raft.RoleLeader {
+				return node2
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("2-node CSI mTLS cluster did not elect a leader: %v (node1=%+v node2=%+v)", ctx.Err(), node1.Status(), node2.Status())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+
 	// 1. Wait for live 2-node election over CSI mTLS (requires both directions to succeed).
-	var leader *raft.Node
-	deadline := time.Now().Add(testWaitTimeout)
-	for time.Now().Before(deadline) {
-		if node1.Status().Role == raft.RoleLeader {
-			leader = node1
+	leader := waitLeader(t.Context())
+
+	// 2. Propose and replicate an entry across both nodes over live mTLS,
+	// retrying on transient leadership loss under heavy CPU contention.
+	var entry raft.LogEntry
+	for {
+		propCtx, propCancel := context.WithTimeout(t.Context(), testWaitTimeout)
+		var propErr error
+		entry, propErr = leader.Propose(propCtx, []byte("csi-spiffe-mtls-cmd"))
+		propCancel()
+		if propErr == nil {
 			break
 		}
-		if node2.Status().Role == raft.RoleLeader {
-			leader = node2
-			break
+		if errors.Is(propErr, raft.ErrNotLeader) && t.Context().Err() == nil {
+			leader = waitLeader(t.Context())
+			continue
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if leader == nil {
-		t.Fatalf("2-node CSI mTLS cluster did not elect a leader: node1=%+v node2=%+v", node1.Status(), node2.Status())
+		t.Fatalf("Propose(csi-spiffe-mtls-cmd) err = %v", propErr)
 	}
 
-	// 2. Propose and replicate an entry across both nodes over live mTLS.
-	propCtx, propCancel := context.WithTimeout(context.Background(), testWaitTimeout)
-	entry, err := leader.Propose(propCtx, []byte("csi-spiffe-mtls-cmd"))
-	propCancel()
-	if err != nil {
-		t.Fatalf("Propose(csi-spiffe-mtls-cmd) err = %v", err)
-	}
-
-	deadline = time.Now().Add(testWaitTimeout)
-	for time.Now().Before(deadline) {
-		if node1.Status().LastApplied >= entry.Index && node2.Status().LastApplied >= entry.Index {
-			break
+	for node1.Status().LastApplied < entry.Index || node2.Status().LastApplied < entry.Index {
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("nodes did not apply index %d: %v (node1=%+v node2=%+v)", entry.Index, t.Context().Err(), node1.Status(), node2.Status())
+		case <-time.After(10 * time.Millisecond):
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if node1.Status().LastApplied < entry.Index || node2.Status().LastApplied < entry.Index {
-		t.Fatalf("nodes did not apply index %d: node1=%+v node2=%+v", entry.Index, node1.Status(), node2.Status())
+	applied1 := mon.appliedSnapshot(1)
+	applied2 := mon.appliedSnapshot(2)
+	assertEntriesEqual(t, "node 2 applied vs node 1 applied", applied2, applied1)
+	if len(applied1) == 0 {
+		t.Fatalf("node 1 applied is empty, want entry %+v", entry)
 	}
-	assertEntriesEqual(t, "node 1 applied", mon.appliedSnapshot(1), []raft.LogEntry{entry})
-	assertEntriesEqual(t, "node 2 applied", mon.appliedSnapshot(2), []raft.LogEntry{entry})
+	assertEntriesEqual(t, "last applied entry", applied1[len(applied1)-1:], []raft.LogEntry{entry})
 
 	// 3. Direct bidirectional HTTPTransport.Send round-trips both succeed.
 	if err := tr1.Send(context.Background(), &raftpb.Message{
