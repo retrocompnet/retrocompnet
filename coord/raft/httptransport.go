@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,9 +28,10 @@ const (
 	maxStepBodyBytes   = 4 << 20 // 4 MiB
 	defaultHTTPTimeout = 2 * time.Second
 
-	spiffeTrustDomain = "retrocomp.network"
-	spiffeCoordPrefix = "/coord/"
-	spiffeNodePrefix  = "/node/"
+	spiffeTrustDomain    = "retrocomp.network"
+	spiffeCoordPrefix    = "/coord/"
+	spiffeCoordPodPrefix = "coord-"
+	spiffeNodePrefix     = "/node/"
 )
 
 // HTTPTransportConfig configures an HTTPTransport for peer-to-peer Raft
@@ -46,7 +48,8 @@ type HTTPTransportConfig struct {
 	Timeout time.Duration
 	// PeerCertVerifier optionally verifies an inbound TLS client leaf
 	// certificate against msg.GetFrom(). When nil, VerifyCoordPeerCert is used
-	// to require URI SAN spiffe://retrocomp.network/coord/<from>.
+	// to require URI SAN spiffe://retrocomp.network/coord/<from> or
+	// spiffe://retrocomp.network/coord/coord-<from-1>.
 	PeerCertVerifier func(cert *x509.Certificate, from NodeID) error
 	// RequirePeerCert enforces that inbound requests on Handler carry a
 	// verified TLS peer certificate (403 Forbidden otherwise). Also enforced
@@ -163,7 +166,7 @@ func NewHTTPTransport(cfg HTTPTransportConfig) (*HTTPTransport, error) {
 		}
 	}
 
-	requirePeerCert := cfg.RequirePeerCert || cfg.PeerCertVerifier != nil || (tlsCfg != nil && len(tlsCfg.Certificates) > 0)
+	requirePeerCert := cfg.RequirePeerCert || cfg.PeerCertVerifier != nil || (tlsCfg != nil && (len(tlsCfg.Certificates) > 0 || tlsCfg.GetClientCertificate != nil))
 
 	return &HTTPTransport{
 		peerAddrs: addrs,
@@ -344,9 +347,9 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 }
 
 // VerifyCoordPeerCert validates that cert carries exactly one canonical
-// coordinator SPIFFE URI SAN (spiffe://retrocomp.network/coord/<from>) matching
-// from and does not carry an endpoint /node/, foreign-trust-domain, or
-// non-canonical SPIFFE URI.
+// coordinator SPIFFE URI SAN (spiffe://retrocomp.network/coord/<from> or
+// spiffe://retrocomp.network/coord/coord-<from-1>) matching from and does not
+// carry an endpoint /node/, foreign-trust-domain, or non-canonical SPIFFE URI.
 func VerifyCoordPeerCert(cert *x509.Certificate, from NodeID) error {
 	if from == 0 {
 		return errors.New("raft: message sender ID must be non-zero")
@@ -359,6 +362,21 @@ func VerifyCoordPeerCert(cert *x509.Certificate, from NodeID) error {
 		return fmt.Errorf("raft: certificate coordinator ID %d does not match message sender %d", matchedID, from)
 	}
 	return nil
+}
+
+func parseCoordSPIFFEID(rawID string) (uint64, bool) {
+	if rawOrd, ok := strings.CutPrefix(rawID, spiffeCoordPodPrefix); ok {
+		ord, err := strconv.ParseUint(rawOrd, 10, 64)
+		if err != nil || ord == math.MaxUint64 || strconv.FormatUint(ord, 10) != rawOrd {
+			return 0, false
+		}
+		return ord + 1, true
+	}
+	id, err := strconv.ParseUint(rawID, 10, 64)
+	if err != nil || id == 0 || strconv.FormatUint(id, 10) != rawID {
+		return 0, false
+	}
+	return id, true
 }
 
 func coordIDFromCert(cert *x509.Certificate) (NodeID, error) {
@@ -388,8 +406,8 @@ func coordIDFromCert(cert *x509.Certificate) (NodeID, error) {
 			return 0, fmt.Errorf("raft: unsupported SPIFFE URI path %q", u.String())
 		}
 		rawID := strings.TrimPrefix(u.Path, spiffeCoordPrefix)
-		id, err := strconv.ParseUint(rawID, 10, 64)
-		if err != nil || id == 0 || strconv.FormatUint(id, 10) != rawID {
+		id, ok := parseCoordSPIFFEID(rawID)
+		if !ok {
 			return 0, fmt.Errorf("raft: invalid coordinator SPIFFE URI %q", u.String())
 		}
 		coordMatches++
@@ -399,7 +417,7 @@ func coordIDFromCert(cert *x509.Certificate) (NodeID, error) {
 		matchedID = id
 	}
 	if coordMatches != 1 {
-		return 0, errors.New("raft: certificate missing coordinator SPIFFE URI spiffe://retrocomp.network/coord/<id>")
+		return 0, errors.New("raft: certificate missing coordinator SPIFFE URI spiffe://retrocomp.network/coord/<id> or spiffe://retrocomp.network/coord/coord-<ordinal>")
 	}
 	return NodeID(matchedID), nil
 }

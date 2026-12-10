@@ -20,6 +20,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -253,21 +254,144 @@ func NodeSPIFFEURI(nodeID uint64) *url.URL {
 	}
 }
 
+var keyPairReloadInterval = time.Second
+
+// reloadingKeyPair caches a validated TLS certificate/key pair loaded from disk
+// and reloads it on subsequent handshakes whenever either backing file changes
+// (including atomic same-second inode/symlink swaps). Transient stat, read,
+// mismatch, or expired-certificate errors during rotation fall back to the last
+// known-good certificate.
+type reloadingKeyPair struct {
+	certFile      string
+	keyFile       string
+	checkInterval time.Duration
+
+	mu        sync.RWMutex
+	cert      *tls.Certificate
+	certInfo  os.FileInfo
+	keyInfo   os.FileInfo
+	lastCheck time.Time
+}
+
+func newReloadingKeyPair(certFile, keyFile string) (*reloadingKeyPair, error) {
+	certInfo, err := os.Stat(certFile)
+	if err != nil {
+		return nil, err
+	}
+	keyInfo, err := os.Stat(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := loadValidatedKeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	return &reloadingKeyPair{
+		certFile:      certFile,
+		keyFile:       keyFile,
+		checkInterval: keyPairReloadInterval,
+		cert:          cert,
+		certInfo:      certInfo,
+		keyInfo:       keyInfo,
+		lastCheck:     time.Now(),
+	}, nil
+}
+
+func loadValidatedKeyPair(certFile, keyFile string) (*tls.Certificate, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(cert.Certificate) == 0 {
+		return nil, errors.New("certificate chain is empty")
+	}
+	if cert.Leaf == nil {
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse leaf certificate: %w", err)
+		}
+		cert.Leaf = leaf
+	}
+	if time.Now().After(cert.Leaf.NotAfter) {
+		return nil, fmt.Errorf("leaf certificate %q expired at %s", certFile, cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return &cert, nil
+}
+
+func fileInfoUnchanged(a, b os.FileInfo) bool {
+	return a != nil && b != nil &&
+		os.SameFile(a, b) &&
+		a.ModTime().Equal(b.ModTime()) &&
+		a.Size() == b.Size()
+}
+
+func (kp *reloadingKeyPair) getCertificate() (*tls.Certificate, error) {
+	kp.mu.RLock()
+	if time.Since(kp.lastCheck) < kp.checkInterval {
+		cert := kp.cert
+		kp.mu.RUnlock()
+		return cert, nil
+	}
+	kp.mu.RUnlock()
+
+	kp.mu.Lock()
+	defer kp.mu.Unlock()
+
+	if time.Since(kp.lastCheck) < kp.checkInterval {
+		return kp.cert, nil
+	}
+	kp.lastCheck = time.Now()
+
+	certInfo, certErr := os.Stat(kp.certFile)
+	keyInfo, keyErr := os.Stat(kp.keyFile)
+	if certErr != nil || keyErr != nil {
+		// Keep serving the last known-good certificate across transient
+		// rotation states (for example, a file momentarily absent).
+		return kp.cert, nil
+	}
+	if fileInfoUnchanged(certInfo, kp.certInfo) && fileInfoUnchanged(keyInfo, kp.keyInfo) {
+		return kp.cert, nil
+	}
+
+	cert, err := loadValidatedKeyPair(kp.certFile, kp.keyFile)
+	if err != nil {
+		// Keep serving the previous valid key pair and leave certInfo/keyInfo
+		// unchanged so the next check interval retries loading immediately.
+		return kp.cert, nil
+	}
+	kp.cert = cert
+	kp.certInfo = certInfo
+	kp.keyInfo = keyInfo
+	return kp.cert, nil
+}
+
+// GetCertificate satisfies crypto/tls.Config.GetCertificate.
+func (kp *reloadingKeyPair) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return kp.getCertificate()
+}
+
+// GetClientCertificate satisfies crypto/tls.Config.GetClientCertificate.
+func (kp *reloadingKeyPair) GetClientCertificate(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	return kp.getCertificate()
+}
+
 // NewServerTLSConfig loads a server TLS configuration from PEM-encoded
 // certificate and private key files. When clientCAFile is non-empty, client
 // certificates signed by that CA bundle are required and verified (mTLS).
+// The certificate and private key files are transparently reloaded on new
+// handshakes when they change on disk.
 func NewServerTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, errors.New("auth: server certFile and keyFile are required")
 	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	kp, err := newReloadingKeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("load server TLS key pair: %w", err)
 	}
 
 	cfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: kp.GetCertificate,
 	}
 
 	if clientCAFile != "" {
@@ -283,7 +407,9 @@ func NewServerTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, er
 
 // NewClientTLSConfig builds a TLS 1.3 client configuration trusting
 // serverCAFile (when non-empty) and optionally presenting a client certificate
-// loaded from certFile and keyFile.
+// loaded from certFile and keyFile. When configured, the client certificate
+// and private key files are transparently reloaded on new handshakes when they
+// change on disk.
 func NewClientTLSConfig(certFile, keyFile, serverCAFile, serverName string) (*tls.Config, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, errors.New("auth: client certFile and keyFile must both be set or both be empty")
@@ -303,11 +429,11 @@ func NewClientTLSConfig(certFile, keyFile, serverCAFile, serverName string) (*tl
 	}
 
 	if certFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		kp, err := newReloadingKeyPair(certFile, keyFile)
 		if err != nil {
 			return nil, fmt.Errorf("load client TLS key pair: %w", err)
 		}
-		cfg.Certificates = []tls.Certificate{cert}
+		cfg.GetClientCertificate = kp.GetClientCertificate
 	}
 	return cfg, nil
 }

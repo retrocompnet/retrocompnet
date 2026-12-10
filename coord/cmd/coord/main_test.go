@@ -489,17 +489,13 @@ func TestRunWithMTLSAndEmbeddedSTUNShutdown(t *testing.T) {
 		t.Fatalf("UpdateUnderlay(missing client cert) err = %v, want Unauthenticated", err)
 	}
 
-	// (b) Untrusted client cert fails TLS 1.3 handshake. Force presentation via
-	// GetClientCertificate so Go's TLS client does not silently omit the cert
-	// when its issuer is absent from the server's CertificateRequest CAs.
+	// (b) Untrusted client cert fails TLS 1.3 handshake. auth.NewClientTLSConfig
+	// presents the client cert via GetClientCertificate so Go's TLS client does
+	// not silently omit it when its issuer is absent from the server's
+	// CertificateRequest CAs.
 	untrustedTLS, err := auth.NewClientTLSConfig(untrustedCertFile, untrustedKeyFile, caFile, "localhost")
 	if err != nil {
 		t.Fatalf("NewClientTLSConfig(untrusted) error: %v", err)
-	}
-	untrustedCert := untrustedTLS.Certificates[0]
-	untrustedTLS.Certificates = nil
-	untrustedTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		return &untrustedCert, nil
 	}
 	untrustedConn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(untrustedTLS)))
 	if err != nil {

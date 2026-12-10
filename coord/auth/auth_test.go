@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,12 +9,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -753,4 +758,665 @@ func TestMTLSGRPCIntegration(t *testing.T) {
 	}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("UpdateUnderlay(no client cert, VerifyClientCertIfGiven) code = %v (err=%v), want Unauthenticated", status.Code(err), err)
 	}
+}
+
+func parseLeafSerial(t *testing.T, certPEM []byte) string {
+	t.Helper()
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("pem.Decode(certPEM) = nil, want CERTIFICATE block")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate() error: %v", err)
+	}
+	return cert.SerialNumber.String()
+}
+
+func writeAtomicFile(dst string, data []byte, preserveMtime time.Time) error {
+	f, err := os.CreateTemp(filepath.Dir(dst), ".rot-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanupTemp := func() {
+		// Best-effort temp file removal on error path; original error is returned.
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := f.Write(data); err != nil {
+		// Best-effort close on write failure; write error takes precedence.
+		_ = f.Close()
+		cleanupTemp()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanupTemp()
+		return err
+	}
+	if !preserveMtime.IsZero() {
+		if err := os.Chtimes(tmpPath, preserveMtime, preserveMtime); err != nil {
+			cleanupTemp()
+			return err
+		}
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		cleanupTemp()
+		return err
+	}
+	return nil
+}
+
+func atomicReplaceFile(t *testing.T, dst string, data []byte, preserveMtime time.Time) {
+	t.Helper()
+	if err := writeAtomicFile(dst, data, preserveMtime); err != nil {
+		t.Fatalf("writeAtomicFile(%q) error: %v", dst, err)
+	}
+}
+
+func startSerialEchoTLSServer(t *testing.T, serverTLS *tls.Config) string {
+	t.Helper()
+	lis, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen() error: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				if errors.Is(acceptErr, net.ErrClosed) {
+					return
+				}
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() {
+					// Best-effort close of server-side test connection after handshake echo.
+					_ = c.Close()
+				}()
+				tlsConn, ok := c.(*tls.Conn)
+				if !ok {
+					return
+				}
+				if err := tlsConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					return
+				}
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				state := tlsConn.ConnectionState()
+				if len(state.PeerCertificates) == 0 {
+					return
+				}
+				if _, err := fmt.Fprintf(tlsConn, "%s\n", state.PeerCertificates[0].SerialNumber.String()); err != nil {
+					return
+				}
+			}(conn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("lis.Close() error: %v", closeErr)
+		}
+		wg.Wait()
+	})
+	return lis.Addr().String()
+}
+
+func handshakeSerials(addr string, clientTLS *tls.Config) (serverSerial, clientSerial string, err error) {
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, clientTLS)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
+		// Read-only test client connection teardown; handshake result already captured.
+		_ = conn.Close()
+	}()
+
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return "", "", fmt.Errorf("set deadline: %w", err)
+	}
+	state := conn.ConnectionState()
+	if state.Version != tls.VersionTLS13 {
+		return "", "", fmt.Errorf("TLS version = %#x, want TLS 1.3 (%#x)", state.Version, tls.VersionTLS13)
+	}
+	if len(state.PeerCertificates) == 0 {
+		return "", "", errors.New("server presented no peer certificates")
+	}
+	serverSerial = state.PeerCertificates[0].SerialNumber.String()
+
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return "", "", fmt.Errorf("read client serial echo: %w", err)
+	}
+	return serverSerial, strings.TrimSpace(line), nil
+}
+
+func TestTLSConfigStartupFailClosed(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca, err := auth.GenerateCA("rcn-failclosed-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error: %v", err)
+	}
+	caFile := writeFile(t, dir, "ca.pem", ca.CertPEM)
+
+	cert1PEM, key1PEM, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(1) error: %v", err)
+	}
+	_, key2PEM, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(2) error: %v", err)
+	}
+
+	cert1File := writeFile(t, dir, "cert1.pem", cert1PEM)
+	key1File := writeFile(t, dir, "key1.pem", key1PEM)
+	key2File := writeFile(t, dir, "key2.pem", key2PEM)
+	corruptFile := writeFile(t, dir, "corrupt.pem", []byte("not valid pem"))
+	missingFile := filepath.Join(dir, "does-not-exist.pem")
+
+	tests := []struct {
+		name     string
+		certFile string
+		keyFile  string
+	}{
+		{name: "missing_cert", certFile: missingFile, keyFile: key1File},
+		{name: "missing_key", certFile: cert1File, keyFile: missingFile},
+		{name: "corrupt_cert", certFile: corruptFile, keyFile: key1File},
+		{name: "corrupt_key", certFile: cert1File, keyFile: corruptFile},
+		{name: "mismatched_keypair", certFile: cert1File, keyFile: key2File},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := auth.NewServerTLSConfig(tt.certFile, tt.keyFile, caFile); err == nil {
+				t.Errorf("NewServerTLSConfig(%q, %q) = nil error, want startup failure", tt.certFile, tt.keyFile)
+			}
+			if _, err := auth.NewClientTLSConfig(tt.certFile, tt.keyFile, caFile, "localhost"); err == nil {
+				t.Errorf("NewClientTLSConfig(%q, %q) = nil error, want startup failure", tt.certFile, tt.keyFile)
+			}
+		})
+	}
+}
+
+func TestTLSConfigHotReloadAndResilience(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca, err := auth.GenerateCA("rcn-hotreload-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error: %v", err)
+	}
+	caFile := writeFile(t, dir, "ca.pem", ca.CertPEM)
+
+	srv1Cert, srv1Key, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(S1) error: %v", err)
+	}
+	srv2Cert, srv2Key, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(S2) error: %v", err)
+	}
+	srv3Cert, srv3Key, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(S3) error: %v", err)
+	}
+
+	cli1Cert, cli1Key, err := ca.IssueNodeCert(101, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(C1) error: %v", err)
+	}
+	cli2Cert, cli2Key, err := ca.IssueNodeCert(101, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(C2) error: %v", err)
+	}
+
+	wantS1 := parseLeafSerial(t, srv1Cert)
+	wantS2 := parseLeafSerial(t, srv2Cert)
+	wantS3 := parseLeafSerial(t, srv3Cert)
+	wantC1 := parseLeafSerial(t, cli1Cert)
+	wantC2 := parseLeafSerial(t, cli2Cert)
+
+	srvCertFile := writeFile(t, dir, "server.crt", srv1Cert)
+	srvKeyFile := writeFile(t, dir, "server.key", srv1Key)
+	cliCertFile := writeFile(t, dir, "client.crt", cli1Cert)
+	cliKeyFile := writeFile(t, dir, "client.key", cli1Key)
+
+	srvCertStat, err := os.Stat(srvCertFile)
+	if err != nil {
+		t.Fatalf("os.Stat(srvCertFile) error: %v", err)
+	}
+	srvKeyStat, err := os.Stat(srvKeyFile)
+	if err != nil {
+		t.Fatalf("os.Stat(srvKeyFile) error: %v", err)
+	}
+	cliCertStat, err := os.Stat(cliCertFile)
+	if err != nil {
+		t.Fatalf("os.Stat(cliCertFile) error: %v", err)
+	}
+	cliKeyStat, err := os.Stat(cliKeyFile)
+	if err != nil {
+		t.Fatalf("os.Stat(cliKeyFile) error: %v", err)
+	}
+
+	serverTLS, err := auth.NewServerTLSConfig(srvCertFile, srvKeyFile, caFile)
+	if err != nil {
+		t.Fatalf("NewServerTLSConfig() error: %v", err)
+	}
+	if len(serverTLS.Certificates) != 0 || serverTLS.GetCertificate == nil {
+		t.Fatalf("serverTLS static Certificates len=%d, GetCertificate=%v; want nil Certificates and non-nil GetCertificate", len(serverTLS.Certificates), serverTLS.GetCertificate != nil)
+	}
+
+	clientTLS, err := auth.NewClientTLSConfig(cliCertFile, cliKeyFile, caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig() error: %v", err)
+	}
+	if len(clientTLS.Certificates) != 0 || clientTLS.GetClientCertificate == nil {
+		t.Fatalf("clientTLS static Certificates len=%d, GetClientCertificate=%v; want nil Certificates and non-nil GetClientCertificate", len(clientTLS.Certificates), clientTLS.GetClientCertificate != nil)
+	}
+
+	addr := startSerialEchoTLSServer(t, serverTLS)
+
+	// Handshake #1: initial S1 and C1.
+	gotSrv, gotCli, err := handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("handshake #1 error: %v", err)
+	}
+	if gotSrv != wantS1 || gotCli != wantC1 {
+		t.Fatalf("handshake #1 serials = (server=%s, client=%s), want (server=%s, client=%s)", gotSrv, gotCli, wantS1, wantC1)
+	}
+
+	// Atomically rotate BOTH server and client certs preserving the exact original
+	// mtime (same-second inode swap) to prove os.SameFile detects atomic rotations.
+	atomicReplaceFile(t, srvCertFile, srv2Cert, srvCertStat.ModTime())
+	atomicReplaceFile(t, srvKeyFile, srv2Key, srvKeyStat.ModTime())
+	atomicReplaceFile(t, cliCertFile, cli2Cert, cliCertStat.ModTime())
+	atomicReplaceFile(t, cliKeyFile, cli2Key, cliKeyStat.ModTime())
+
+	// Wait past the 1s reload check interval and verify Handshake #2 sees S2 and C2.
+	waitForSerials := func(desc, wantSrv, wantCli string) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		var lastSrv, lastCli string
+		for time.Now().Before(deadline) {
+			s, c, hsErr := handshakeSerials(addr, clientTLS)
+			if hsErr != nil {
+				t.Fatalf("%s handshake error: %v", desc, hsErr)
+			}
+			lastSrv, lastCli = s, c
+			if s == wantSrv && c == wantCli {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%s serials = (server=%s, client=%s), want (server=%s, client=%s)", desc, lastSrv, lastCli, wantSrv, wantCli)
+	}
+	waitForSerials("handshake #2 after atomic swap", wantS2, wantC2)
+
+	// Mid-write resilience #1: overwrite server tls.key with corrupt PEM.
+	if err := os.WriteFile(srvKeyFile, []byte("corrupt-pem-mid-write"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(corrupt key) error: %v", err)
+	}
+	time.Sleep(1150 * time.Millisecond)
+	gotSrv, gotCli, err = handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("handshake during corrupt key error: %v", err)
+	}
+	if gotSrv != wantS2 || gotCli != wantC2 {
+		t.Fatalf("handshake during corrupt key serials = (server=%s, client=%s), want last known-good (server=%s, client=%s)", gotSrv, gotCli, wantS2, wantC2)
+	}
+
+	// Mid-write resilience #2: server tls.key replaced with mismatched S3 key while cert is still S2.
+	atomicReplaceFile(t, srvKeyFile, srv3Key, time.Time{})
+	time.Sleep(1150 * time.Millisecond)
+	gotSrv, gotCli, err = handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("handshake during mismatched key error: %v", err)
+	}
+	if gotSrv != wantS2 || gotCli != wantC2 {
+		t.Fatalf("handshake during mismatched key serials = (server=%s, client=%s), want last known-good (server=%s, client=%s)", gotSrv, gotCli, wantS2, wantC2)
+	}
+
+	// Mid-write resilience #3: server tls.key transiently absent (os.Stat ENOENT).
+	if err := os.Remove(srvKeyFile); err != nil {
+		t.Fatalf("os.Remove(srvKeyFile) error: %v", err)
+	}
+	time.Sleep(1150 * time.Millisecond)
+	gotSrv, gotCli, err = handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("handshake during missing key error: %v", err)
+	}
+	if gotSrv != wantS2 || gotCli != wantC2 {
+		t.Fatalf("handshake during missing key serials = (server=%s, client=%s), want last known-good (server=%s, client=%s)", gotSrv, gotCli, wantS2, wantC2)
+	}
+
+	// Recovery: write valid matching S3 cert + key -> handshake switches to S3.
+	atomicReplaceFile(t, srvCertFile, srv3Cert, time.Time{})
+	atomicReplaceFile(t, srvKeyFile, srv3Key, time.Time{})
+	waitForSerials("handshake #3 after S3 recovery", wantS3, wantC2)
+}
+
+func TestTLSConfigConcurrentHotReloadRace(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca, err := auth.GenerateCA("rcn-race-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error: %v", err)
+	}
+	caFile := writeFile(t, dir, "ca.pem", ca.CertPEM)
+
+	type certPair struct {
+		certPEM []byte
+		keyPEM  []byte
+		serial  string
+	}
+	const numGenerations = 6
+	srvPairs := make([]certPair, numGenerations)
+	cliPairs := make([]certPair, numGenerations)
+	validSrvSerials := make(map[string]bool, numGenerations)
+	validCliSerials := make(map[string]bool, numGenerations)
+
+	for i := range numGenerations {
+		sc, sk, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+		if err != nil {
+			t.Fatalf("IssueServerCert(%d) error: %v", i, err)
+		}
+		cc, ck, err := ca.IssueNodeCert(202, time.Hour)
+		if err != nil {
+			t.Fatalf("IssueNodeCert(%d) error: %v", i, err)
+		}
+		sSerial := parseLeafSerial(t, sc)
+		cSerial := parseLeafSerial(t, cc)
+		srvPairs[i] = certPair{certPEM: sc, keyPEM: sk, serial: sSerial}
+		cliPairs[i] = certPair{certPEM: cc, keyPEM: ck, serial: cSerial}
+		validSrvSerials[sSerial] = true
+		validCliSerials[cSerial] = true
+	}
+
+	srvCertFile := writeFile(t, dir, "server.crt", srvPairs[0].certPEM)
+	srvKeyFile := writeFile(t, dir, "server.key", srvPairs[0].keyPEM)
+	cliCertFile := writeFile(t, dir, "client.crt", cliPairs[0].certPEM)
+	cliKeyFile := writeFile(t, dir, "client.key", cliPairs[0].keyPEM)
+
+	serverTLS, err := auth.NewServerTLSConfig(srvCertFile, srvKeyFile, caFile)
+	if err != nil {
+		t.Fatalf("NewServerTLSConfig() error: %v", err)
+	}
+	clientTLS, err := auth.NewClientTLSConfig(cliCertFile, cliKeyFile, caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig() error: %v", err)
+	}
+	addr := startSerialEchoTLSServer(t, serverTLS)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+	defer cancel()
+
+	var (
+		mu         sync.Mutex
+		seenSrv    = make(map[string]bool)
+		seenCli    = make(map[string]bool)
+		handshakes int
+	)
+
+	var wg sync.WaitGroup
+	// Rapidly rotate both server and client certificates while concurrent handshakes run.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+		gen := 1
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				idx := gen % numGenerations
+				gen++
+				// Non-atomic two-file swap intentionally exercises mid-rotation
+				// mismatch resilience under concurrent handshakes.
+				if err := writeAtomicFile(srvCertFile, srvPairs[idx].certPEM, time.Time{}); err != nil {
+					t.Errorf("rotate server cert: %v", err)
+					return
+				}
+				if err := writeAtomicFile(srvKeyFile, srvPairs[idx].keyPEM, time.Time{}); err != nil {
+					t.Errorf("rotate server key: %v", err)
+					return
+				}
+				if err := writeAtomicFile(cliCertFile, cliPairs[idx].certPEM, time.Time{}); err != nil {
+					t.Errorf("rotate client cert: %v", err)
+					return
+				}
+				if err := writeAtomicFile(cliKeyFile, cliPairs[idx].keyPEM, time.Time{}); err != nil {
+					t.Errorf("rotate client key: %v", err)
+					return
+				}
+			}
+		}
+	}()
+
+	const numWorkers = 8
+	for range numWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				sSerial, cSerial, hsErr := handshakeSerials(addr, clientTLS)
+				if hsErr != nil {
+					t.Errorf("concurrent handshake error: %v", hsErr)
+					return
+				}
+				if !validSrvSerials[sSerial] {
+					t.Errorf("unexpected server serial %q", sSerial)
+					return
+				}
+				if !validCliSerials[cSerial] {
+					t.Errorf("unexpected client serial %q", cSerial)
+					return
+				}
+				mu.Lock()
+				seenSrv[sSerial] = true
+				seenCli[cSerial] = true
+				handshakes++
+				mu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if handshakes == 0 {
+		t.Fatal("completed 0 concurrent handshakes")
+	}
+	if len(seenSrv) < 2 {
+		t.Errorf("observed %d distinct server serials during concurrent rotation, want >= 2", len(seenSrv))
+	}
+	if len(seenCli) < 2 {
+		t.Errorf("observed %d distinct client serials during concurrent rotation, want >= 2", len(seenCli))
+	}
+}
+
+func issueCertWithWindow(t *testing.T, ca *auth.CA, tmpl *x509.Certificate) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey() error: %v", err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate() error: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalECPrivateKey() error: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func TestTLSConfigRejectsExpiredCert(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca, err := auth.GenerateCA("rcn-expired-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA() error: %v", err)
+	}
+	caFile := writeFile(t, dir, "ca.pem", ca.CertPEM)
+
+	now := time.Now().UTC()
+	expiredSrvCert, expiredSrvKey := issueCertWithWindow(t, ca, &x509.Certificate{
+		SerialNumber:          big.NewInt(1001),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             now.Add(-2 * time.Hour),
+		NotAfter:              now.Add(-time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+	})
+	expiredCliCert, expiredCliKey := issueCertWithWindow(t, ca, &x509.Certificate{
+		SerialNumber:          big.NewInt(1002),
+		Subject:               pkix.Name{CommonName: "node-101"},
+		NotBefore:             now.Add(-2 * time.Hour),
+		NotAfter:              now.Add(-time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		URIs:                  []*url.URL{auth.NodeSPIFFEURI(101)},
+	})
+
+	expiredSrvCertFile := writeFile(t, dir, "expired-server.crt", expiredSrvCert)
+	expiredSrvKeyFile := writeFile(t, dir, "expired-server.key", expiredSrvKey)
+	expiredCliCertFile := writeFile(t, dir, "expired-client.crt", expiredCliCert)
+	expiredCliKeyFile := writeFile(t, dir, "expired-client.key", expiredCliKey)
+
+	// Confirm the expired cert/key fixtures are valid matching PEM key pairs so
+	// rejection is specifically due to certificate expiration.
+	if _, err := tls.LoadX509KeyPair(expiredSrvCertFile, expiredSrvKeyFile); err != nil {
+		t.Fatalf("tls.LoadX509KeyPair(expired server) error: %v", err)
+	}
+	if _, err := tls.LoadX509KeyPair(expiredCliCertFile, expiredCliKeyFile); err != nil {
+		t.Fatalf("tls.LoadX509KeyPair(expired client) error: %v", err)
+	}
+
+	// (a) Startup fails closed on an already-expired leaf certificate.
+	if _, err := auth.NewServerTLSConfig(expiredSrvCertFile, expiredSrvKeyFile, caFile); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("NewServerTLSConfig(expired) error = %v, want error containing %q", err, "expired")
+	}
+	if _, err := auth.NewClientTLSConfig(expiredCliCertFile, expiredCliKeyFile, caFile, "localhost"); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("NewClientTLSConfig(expired) error = %v, want error containing %q", err, "expired")
+	}
+
+	// Freshly issued certs with minor forward NotBefore clock skew are still accepted.
+	skewCert, skewKey := issueCertWithWindow(t, ca, &x509.Certificate{
+		SerialNumber:          big.NewInt(1003),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             now.Add(5 * time.Second),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+	})
+	skewCertFile := writeFile(t, dir, "skew.crt", skewCert)
+	skewKeyFile := writeFile(t, dir, "skew.key", skewKey)
+	if _, err := auth.NewServerTLSConfig(skewCertFile, skewKeyFile, caFile); err != nil {
+		t.Fatalf("NewServerTLSConfig(minor NotBefore skew) error = %v, want nil", err)
+	}
+
+	// (b) Rotating disk files to an already-expired matching cert+key keeps serving
+	// the previous valid cached cert for both server and client.
+	srv1Cert, srv1Key, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(S1) error: %v", err)
+	}
+	srv2Cert, srv2Key, err := ca.IssueServerCert([]string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert(S2) error: %v", err)
+	}
+	cli1Cert, cli1Key, err := ca.IssueNodeCert(101, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(C1) error: %v", err)
+	}
+	cli2Cert, cli2Key, err := ca.IssueNodeCert(101, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert(C2) error: %v", err)
+	}
+
+	wantS1 := parseLeafSerial(t, srv1Cert)
+	wantS2 := parseLeafSerial(t, srv2Cert)
+	wantC1 := parseLeafSerial(t, cli1Cert)
+	wantC2 := parseLeafSerial(t, cli2Cert)
+
+	srvCertFile := writeFile(t, dir, "server.crt", srv1Cert)
+	srvKeyFile := writeFile(t, dir, "server.key", srv1Key)
+	cliCertFile := writeFile(t, dir, "client.crt", cli1Cert)
+	cliKeyFile := writeFile(t, dir, "client.key", cli1Key)
+
+	serverTLS, err := auth.NewServerTLSConfig(srvCertFile, srvKeyFile, caFile)
+	if err != nil {
+		t.Fatalf("NewServerTLSConfig(S1) error: %v", err)
+	}
+	clientTLS, err := auth.NewClientTLSConfig(cliCertFile, cliKeyFile, caFile, "localhost")
+	if err != nil {
+		t.Fatalf("NewClientTLSConfig(C1) error: %v", err)
+	}
+	addr := startSerialEchoTLSServer(t, serverTLS)
+
+	gotSrv, gotCli, err := handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("initial handshake error: %v", err)
+	}
+	if gotSrv != wantS1 || gotCli != wantC1 {
+		t.Fatalf("initial handshake serials = (server=%s, client=%s), want (server=%s, client=%s)", gotSrv, gotCli, wantS1, wantC1)
+	}
+
+	// Replace both server and client disk files with valid matching but already-expired pairs.
+	atomicReplaceFile(t, srvCertFile, expiredSrvCert, time.Time{})
+	atomicReplaceFile(t, srvKeyFile, expiredSrvKey, time.Time{})
+	atomicReplaceFile(t, cliCertFile, expiredCliCert, time.Time{})
+	atomicReplaceFile(t, cliKeyFile, expiredCliKey, time.Time{})
+
+	time.Sleep(1150 * time.Millisecond)
+
+	gotSrv, gotCli, err = handshakeSerials(addr, clientTLS)
+	if err != nil {
+		t.Fatalf("handshake after rotating to expired cert error: %v", err)
+	}
+	if gotSrv != wantS1 || gotCli != wantC1 {
+		t.Fatalf("handshake after expired rotation serials = (server=%s, client=%s), want cached (server=%s, client=%s)", gotSrv, gotCli, wantS1, wantC1)
+	}
+
+	// Subsequent rotation to fresh valid matching certs succeeds.
+	atomicReplaceFile(t, srvCertFile, srv2Cert, time.Time{})
+	atomicReplaceFile(t, srvKeyFile, srv2Key, time.Time{})
+	atomicReplaceFile(t, cliCertFile, cli2Cert, time.Time{})
+	atomicReplaceFile(t, cliKeyFile, cli2Key, time.Time{})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		gotSrv, gotCli, err = handshakeSerials(addr, clientTLS)
+		if err != nil {
+			t.Fatalf("recovery handshake error: %v", err)
+		}
+		if gotSrv == wantS2 && gotCli == wantC2 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("recovery handshake serials = (server=%s, client=%s), want (server=%s, client=%s)", gotSrv, gotCli, wantS2, wantC2)
 }

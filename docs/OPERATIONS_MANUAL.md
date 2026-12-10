@@ -172,23 +172,38 @@ kubectl exec -n rcn coord-0 -- rcn-noc backup --db-path /var/lib/rcn/raft.db  --
 
 ### 3.8 TLS / mTLS CA & Certificate Provisioning (`gen-ca` / `issue-cert`)
 
-`rcn-noc gen-ca` and `rcn-noc issue-cert` bootstrap ECDSA P-384 CAs and SPIFFE leaf certificates on an offline NOC workstation for both coordinator gRPC/Raft transport (`--role coord`) and subscriber Endpoint `--auth-mode mtls` authentication (`--role node`). Keep the **coordinator server/Raft CA** separate from the **subscriber endpoint client CA** so a compromised endpoint certificate can never authenticate to Raft `:9444`:
+On production Kubernetes (VKE), coordinator gRPC (`:9443`) and inter-node Raft (`:9444`) server/peer certificates are provisioned and auto-rotated automatically in-cluster by `infrastructure/k8s/cert-manager.yaml` (`Issuer/rcn-raft-selfsigned` → `Certificate/rcn-raft-ca` / `Secret/rcn-raft-ca-keypair` → `Issuer/rcn-raft-ca`) and `csi.cert-manager.io` ephemeral per-pod tmpfs mounts at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` (`URI:spiffe://retrocomp.network/coord/${POD_NAME}` → Raft `NodeID = ordinal + 1`, 7-day `168h` lifetime hot-reloaded in-process by `coord/auth` with zero pod TLS private keys stored in Kubernetes `Secret`s).
+
+`rcn-noc gen-ca` and `rcn-noc issue-cert --role node` remain the offline NOC workflow for bootstrapping the **isolated subscriber endpoint mTLS client CA** (`ConfigMap/rcn-coord-client-ca`, mounted read-only at `/etc/rcn/client-ca/ca.crt` on `coord`) and minting per-subscriber Endpoint client certificates (`--auth-mode mtls`, `URI:spiffe://retrocomp.network/node/<node_id>`). Keeping the offline endpoint client CA strictly separate from the in-cluster `cert-manager` Raft/server CA ensures a compromised endpoint certificate can never authenticate to Raft `:9444`. `rcn-noc issue-cert --role coord` remains available for **standalone / non-Kubernetes deployments** without `cert-manager`:
 
 ```bash
-# 1. Generate separate ECDSA P-384 CAs (run once on an offline NOC workstation):
-rcn-noc gen-ca \
-  --common-name "Retrocomp Network Coord Raft CA" \
-  --valid-days 3650 \
-  --cert-out ./raft-ca.crt \
-  --key-out ./raft-ca.key
-
+# 1. Generate the isolated offline endpoint mTLS client CA (run once on an offline NOC workstation;
+#    load public client-ca.crt into ConfigMap/rcn-coord-client-ca at /etc/rcn/client-ca/ca.crt):
 rcn-noc gen-ca \
   --common-name "Retrocomp Network Endpoint Client CA" \
   --valid-days 3650 \
   --cert-out ./client-ca.crt \
   --key-out ./client-ca.key
 
-# 2. Issue per-ordinal coordinator certificates (id = ordinal + 1; embeds URI:spiffe://retrocomp.network/coord/<id>):
+# 2. Issue a subscriber Endpoint mTLS client certificate (embeds URI:spiffe://retrocomp.network/node/<node_id>):
+rcn-noc issue-cert \
+  --ca-cert ./client-ca.crt \
+  --ca-key ./client-ca.key \
+  --role node \
+  --id 42 \
+  --valid-days 365 \
+  --cert-out ./node-42.crt \
+  --key-out ./node-42.key
+
+# 3. Standalone / non-Kubernetes deployments only (when cert-manager CSI is not used):
+#    generate a separate offline Raft/server CA and per-coordinator certificates
+#    (id = ordinal + 1; embeds URI:spiffe://retrocomp.network/coord/<id>):
+rcn-noc gen-ca \
+  --common-name "Retrocomp Network Coord Raft CA" \
+  --valid-days 3650 \
+  --cert-out ./raft-ca.crt \
+  --key-out ./raft-ca.key
+
 rcn-noc issue-cert \
   --ca-cert ./raft-ca.crt \
   --ca-key ./raft-ca.key \
@@ -199,16 +214,6 @@ rcn-noc issue-cert \
   --valid-days 365 \
   --cert-out ./coord-0.crt \
   --key-out ./coord-0.key
-
-# 3. Issue a subscriber Endpoint mTLS client certificate (embeds URI:spiffe://retrocomp.network/node/<node_id>):
-rcn-noc issue-cert \
-  --ca-cert ./client-ca.crt \
-  --ca-key ./client-ca.key \
-  --role node \
-  --id 42 \
-  --valid-days 365 \
-  --cert-out ./node-42.crt \
-  --key-out ./node-42.key
 ```
 
 ---
@@ -219,8 +224,8 @@ The legacy 6-VM BIRD `core-*`/`ingress-*` topology and single-host Debian/system
 
 | Workload | Kubernetes Resource | Storage / Secrets | Exposed Ports & Services |
 | :--- | :--- | :--- | :--- |
-| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`, `podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes | Per-pod `PersistentVolumeClaim` (`rcn-data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`); `Secret/rcn-coord-tls` (`/etc/rcn/tls/`); `Secret/rcn-coord-raft-tls` (`/etc/rcn/raft-tls/`) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`): `9443/tcp` (gRPC mTLS), `3478/udp` (STUN); `Service/coord-internal` (`ClusterIP`): `53/udp` → `5353/udp` (in-cluster internal DNS only). `coord` does **not** expose `51820/udp`. |
-| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, **public material only**; zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN) |
+| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`, `podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes; `cert-manager.yaml` (`Issuer/rcn-raft-selfsigned`, `Certificate/rcn-raft-ca` → `Secret/rcn-raft-ca-keypair`, `Issuer/rcn-raft-ca`) | Per-pod `PersistentVolumeClaim` (`rcn-data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); sole `Secret` mounted on `coord`: `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`); ephemeral per-pod `csi.cert-manager.io` tmpfs volume at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` (`spiffe://retrocomp.network/coord/${POD_NAME}`, 7-day `168h` auto-rotated & hot-reloaded in-process by `coord/auth`, zero pod TLS keys in etcd); `ConfigMap/rcn-coord-client-ca` (`/etc/rcn/client-ca/ca.crt`, public offline endpoint mTLS client CA) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`): `9443/tcp` (gRPC mTLS), `3478/udp` (STUN); `Service/coord-internal` (`ClusterIP`): `53/udp` → `5353/udp` (in-cluster internal DNS only). `coord` does **not** expose `51820/udp`. |
+| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, public `rcn-raft-ca` CA copied from `Secret/rcn-raft-ca-keypair`; **public material only**, zero `Secret`s, zero CSI volumes, zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN) |
 
 ### 4.1 Provisioning VKE & Workloads (Terraform + `kubectl`)
 
@@ -236,22 +241,36 @@ terraform validate
 terraform plan
 terraform apply
 
-# Fetch kubeconfig for the VKE cluster and create namespace, Secrets, and ConfigMaps
-# (mint keys and certificates offline using rcn-noc gen-key, gen-ca, and issue-cert per Section 3.8):
+# Fetch kubeconfig for the VKE cluster, install cert-manager + cert-manager-csi-driver,
+# and bootstrap the namespace, in-cluster Raft/server CA, signing key Secret, and public ConfigMaps
+# (mint coord-v1.key, coord-v1.pub.json, and offline client-ca.crt per Sections 3.1 & 3.8):
+helm repo add jetstack https://charts.jetstack.io --force-update
+helm upgrade --install cert-manager jetstack/cert-manager \
+  --namespace cert-manager --create-namespace \
+  --set crds.enabled=true
+helm upgrade --install cert-manager-csi-driver jetstack/cert-manager-csi-driver \
+  --namespace cert-manager --wait
+
 kubectl apply -f ../k8s/namespace.yaml
-kubectl create secret generic rcn-coord-signing-key -n rcn \
-  --from-file=coord-v1.key=./coord-v1.key
-kubectl create secret generic rcn-coord-tls -n rcn \
-  --from-file=coord-0.crt=./coord-0.crt --from-file=coord-0.key=./coord-0.key \
-  --from-file=coord-1.crt=./coord-1.crt --from-file=coord-1.key=./coord-1.key \
-  --from-file=coord-2.crt=./coord-2.crt --from-file=coord-2.key=./coord-2.key \
-  --from-file=ca.crt=./client-ca.crt
-kubectl create secret generic rcn-coord-raft-tls -n rcn \
-  --from-file=ca.crt=./raft-ca.crt
-kubectl create configmap rcn-coord-pub -n rcn \
-  --from-file=coord-v1.pub.json=./coord-v1.pub.json
+kubectl apply -f ../k8s/cert-manager.yaml
+kubectl -n rcn wait --for=condition=Ready certificate/rcn-raft-ca --timeout=120s
+
+# Copy ONLY the public rcn-raft-ca CA certificate from Secret/rcn-raft-ca-keypair into
+# ConfigMap/rcn-coord-tls-ca (for blind relays and subscriber endpoints):
+kubectl -n rcn get secret rcn-raft-ca-keypair -o jsonpath='{.data.ca\.crt}' \
+  | base64 -d > ./raft-ca.crt
 kubectl create configmap rcn-coord-tls-ca -n rcn \
   --from-file=ca.crt=./raft-ca.crt
+
+# Sole Secret mounted on coord (CRYPTO_SUITE_VERSION_V1 hybrid authority signing key):
+kubectl create secret generic rcn-coord-signing-key -n rcn \
+  --from-file=coord-v1.key=./coord-v1.key
+
+# Public-only ConfigMaps for offline endpoint mTLS client CA and pinned relay signing pubkey:
+kubectl create configmap rcn-coord-client-ca -n rcn \
+  --from-file=ca.crt=./client-ca.crt
+kubectl create configmap rcn-coord-pub -n rcn \
+  --from-file=coord-v1.pub.json=./coord-v1.pub.json
 
 kubectl apply -k ../k8s/
 kubectl get statefulset,deploy,pods,pdb,svc,pvc -n rcn
@@ -265,7 +284,7 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
 
 - **`StatefulSet/coord` (`coord-0`, `coord-1`, `coord-2`)**:
   - Container image (`infrastructure/containers/Containerfile.coord`) embeds `/usr/local/bin/coord`, `/usr/local/bin/rcn-noc`, and `/usr/local/bin/coord-entrypoint.sh`.
-  - Setting `RAFT_ID_FROM_HOSTNAME="true"` maps pod ordinal deterministically to `--raft-id` (`coord-0` → `1`, `coord-1` → `2`, `coord-2` → `3`) over `Service/coord-headless`, and `POD_NAME` selects each replica's TLS certificate/key pair.
+  - Setting `RAFT_ID_FROM_HOSTNAME="true"` maps pod ordinal deterministically to `--raft-id` (`coord-0` → `1`, `coord-1` → `2`, `coord-2` → `3`) over `Service/coord-headless`. Each replica mounts an ephemeral per-pod `csi.cert-manager.io` tmpfs volume at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` carrying `URI:spiffe://retrocomp.network/coord/${POD_NAME}` (mapped by `coord/auth` to Raft `NodeID = ordinal + 1`), alongside `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`, the sole `Secret` mounted on `coord`) and `ConfigMap/rcn-coord-client-ca` (`/etc/rcn/client-ca/ca.crt`).
   - Production flags (`infrastructure/k8s/coord-statefulset.yaml`):
     ```bash
     /usr/local/bin/coord \
@@ -275,10 +294,10 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
       --db-path /var/lib/rcn/coord.db \
       --raft-wal-path /var/lib/rcn/raft.db \
       --key-file /etc/rcn/keys/coord-v1.key \
-      --tls-cert /etc/rcn/tls/$(POD_NAME).crt \
-      --tls-key /etc/rcn/tls/$(POD_NAME).key \
-      --tls-client-ca /etc/rcn/tls/ca.crt \
-      --raft-tls-ca /etc/rcn/raft-tls/ca.crt \
+      --tls-cert /etc/rcn/tls/tls.crt \
+      --tls-key /etc/rcn/tls/tls.key \
+      --tls-client-ca /etc/rcn/client-ca/ca.crt \
+      --raft-tls-ca /etc/rcn/tls/ca.crt \
       --auth-mode mtls \
       --compact-broadcast \
       --raft-listen :9444 \
@@ -286,7 +305,7 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
     ```
   - **VKE `10.253.0.0/16` WireGuard Overlay Gateway Prerequisite (`--enable-reaper`):** `--enable-reaper` is **intentionally omitted by default** in `infrastructure/k8s/coord-statefulset.yaml`. Because `coord/reaper` evaluates subscriber liveness by scraping `http://10.253.x.y/metrics` over the RCN WireGuard overlay (`10.253.0.0/16`) — and VKE pods do not have a WireGuard overlay interface (nor does `Service/coord-public` expose `51820/udp`) — enabling `--enable-reaper` before deploying a WireGuard overlay gateway that routes `10.253.0.0/16` between the VKE pod network and the RCN mesh causes **every metrics scrape to fail** and triggers mass 30-day neglect revocations. Do not add `--enable-reaper` until a WireGuard overlay gateway routing `10.253.0.0/16` from VKE pods is deployed and verified end-to-end (see also [infrastructure/k8s/README.md](../infrastructure/k8s/README.md)).
 - **`Deployment/relay-us-west`**:
-  - Container image (`infrastructure/containers/Containerfile.relay`) runs `/usr/local/bin/relay` and mounts **only** public ConfigMaps: `ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt` (**never** mount `Secret/rcn-coord-signing-key` on a relay pod!).
+  - Container image (`infrastructure/containers/Containerfile.relay`) runs `/usr/local/bin/relay` and mounts **only** public ConfigMaps: `ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt` (public `rcn-raft-ca` CA copied from `Secret/rcn-raft-ca-keypair`; **zero** `Secret`s, **zero** CSI volumes — **never** mount `Secret/rcn-coord-signing-key` on a relay pod!).
   - Production flags (`infrastructure/k8s/relay-deployment.yaml`, with public-key-only allowlist sync enabled):
     ```bash
     /usr/local/bin/relay \
@@ -298,26 +317,26 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
       --coord-tls-server-name coord.retrocomp.network
     ```
 
-### 4.3 TLS / mTLS Certificate Rotation
+### 4.3 TLS / mTLS Certificate Rotation (`csi.cert-manager.io` Zero-Downtime Hot-Reload)
 
-`coord` enforces **TLS 1.3** (`auth.NewServerTLSConfig`) for both client gRPC (`:9443`) and inter-node Raft peer transport (`:9444`). Rotate certificates in `Secret/rcn-coord-tls` at least 14 days before expiration:
-1. Issue fresh per-ordinal ECDSA P-384 certificates (`coord-0`, `coord-1`, `coord-2`) using `rcn-noc issue-cert --role coord` (Section 3.8) signed by the Raft/server CA (`raft-ca.crt` / `raft-ca.key`), carrying `DNS:coord.retrocomp.network`, `DNS:coord-<ordinal>.coord-headless.rcn.svc.cluster.local`, `DNS:coord-public.rcn.svc.cluster.local`, `IP:10.254.254.254`, and `URI:spiffe://retrocomp.network/coord/<ordinal+1>`.
-2. Update `Secret/rcn-coord-tls` atomically:
-   ```bash
-   kubectl create secret generic rcn-coord-tls -n rcn \
-     --from-file=coord-0.crt=./coord-0.crt --from-file=coord-0.key=./coord-0.key \
-     --from-file=coord-1.crt=./coord-1.crt --from-file=coord-1.key=./coord-1.key \
-     --from-file=coord-2.crt=./coord-2.crt --from-file=coord-2.key=./coord-2.key \
-     --from-file=ca.crt=./client-ca.crt \
-     --dry-run=client -o yaml | kubectl apply -f -
-   ```
-3. Perform a zero-downtime rolling restart of `StatefulSet/coord`:
-   ```bash
-   kubectl rollout restart statefulset/coord -n rcn
-   kubectl rollout status statefulset/coord -n rcn --timeout=5m
-   ```
-   Raft maintains a 2-of-3 quorum throughout (`PodDisruptionBudget` `minAvailable: 2`), and already-synced WireGuard P2P tunnels are unaffected.
-4. For CA rotation, concatenate both the retiring and new CA certificates into `ca.crt` inside `Secret/rcn-coord-tls` (endpoint client CA), `Secret/rcn-coord-raft-tls` (Raft peer CA), and `ConfigMap/rcn-coord-tls-ca` (server CA for relays) during the overlap window before removing the retiring CA.
+`coord` enforces **TLS 1.3** (`coord/auth`: `NewServerTLSConfig` / `NewClientTLSConfig`) for both client gRPC (`:9443`) and inter-node Raft peer transport (`:9444`), and transparently hot-reloads on-disk certificate/key pairs in-process (`GetCertificate` / `GetClientCertificate`) whenever `/etc/rcn/tls/tls.crt` or `/etc/rcn/tls/tls.key` changes on disk (falling back to the last known-good keypair across any transient rotation window):
+
+1. **Coordinator Per-Pod Leaf Certificates (Fully Automatic, Zero Restarts):**
+   - `infrastructure/k8s/cert-manager.yaml` provisions the in-cluster ECDSA P-384 Raft & server CA chain (`Issuer/rcn-raft-selfsigned` → `Certificate/rcn-raft-ca` stored in `Secret/rcn-raft-ca-keypair` → `Issuer/rcn-raft-ca`).
+   - Each `coord` replica mounts an ephemeral node-memory (`tmpfs`) `csi.cert-manager.io` volume at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` carrying `URI:spiffe://retrocomp.network/coord/${POD_NAME}` (mapped by `coord/auth` to Raft `NodeID = ordinal + 1`), `DNS:coord.retrocomp.network`, `DNS:${POD_NAME}.coord-headless.rcn.svc.cluster.local`, `DNS:coord-public.rcn.svc.cluster.local`, and `IP:10.254.254.254`.
+   - `cert-manager-csi-driver` automatically rotates each pod's 7-day (`168h`) ECDSA P-384 leaf certificate in tmpfs before expiry, and `coord/auth` hot-reloads the rotated keypair in-process with **zero downtime and zero pod restarts**. No coordinator TLS private keys are ever persisted to Kubernetes `Secret`s in etcd.
+   - Verify issuer/CA health and live rotation status anytime:
+     ```bash
+     kubectl -n rcn get issuer,certificate,certificaterequest
+     kubectl -n rcn describe certificate rcn-raft-ca
+     ```
+2. **Offline Endpoint mTLS Client CA Rotation (`ConfigMap/rcn-coord-client-ca`):**
+   - Subscriber Endpoint client certificates (`URI:spiffe://retrocomp.network/node/<node_id>`, minted offline with `rcn-noc issue-cert --role node` per Section 3.8) are verified against `ConfigMap/rcn-coord-client-ca` (`/etc/rcn/client-ca/ca.crt`).
+   - During a planned client CA rollover, concatenate both the retiring and new offline `client-ca.crt` PEM blocks into `ConfigMap/rcn-coord-client-ca` and perform a zero-downtime rolling restart of `StatefulSet/coord` (`kubectl rollout restart statefulset/coord -n rcn`, protected by `PodDisruptionBudget/coord-pdb` `minAvailable: 2`). Once all Endpoints carry leaf certs signed by the new CA, prune the retiring CA from `ConfigMap/rcn-coord-client-ca` and roll `StatefulSet/coord` again.
+3. **In-Cluster Raft / Server CA Rotation (`Certificate/rcn-raft-ca` → `ConfigMap/rcn-coord-tls-ca`):**
+   - `Certificate/rcn-raft-ca` has a 10-year lifetime (`duration: 87600h`, `renewBefore: 720h`, `rotationPolicy: Never`). If rotating the `rcn-raft-ca` root keypair, publish a concatenated bundle of both the retiring and new public `ca.crt` into `ConfigMap/rcn-coord-tls-ca` (for blind relays at `/etc/rcn-tls/ca.crt` and subscriber endpoints) and roll `Deployment/relay-*` before cutting `Issuer/rcn-raft-ca` over to the new keypair; remove the retiring CA once all relays and Endpoints trust the new root.
+4. **Standalone / Non-Kubernetes Deployments (`rcn-noc issue-cert --role coord`):**
+   - On non-Kubernetes hosts where `coord` uses offline certificates issued with `rcn-noc issue-cert --role coord` (Section 3.8), atomically replacing the `--tls-cert` and `--tls-key` files on disk is likewise picked up automatically by `coord/auth` on the next TLS handshake without restarting `coord`.
 
 ### 4.4 Online SQLite & Raft WAL Backups & Signing Key Backup
 
@@ -458,7 +477,7 @@ Monitor every active relay `Deployment` continuously via Prometheus/node metrics
   - When Peer A must transmit a relayed packet (`MsgTypeForward`) to Peer B, Peer A looks up **Peer B's** `PeerRecord.relay_region` and sends the encrypted `RCNR` frame directly to **Peer B's home relay**, which looks up Peer B's registered UDP `IP:port` and forwards the opaque payload verbatim.
   - **Key Architectural Invariant**: **Zero cross-relay trunking is required.** Relays never communicate with each other, hold zero shared session state, and remain completely independent, zero-private-key forwarders.
 - **Step-by-Step Kubernetes + DNS Rollout Checklist**:
-  1. **Regional VKE Clusters / Manifests (`infrastructure/terraform/` & `infrastructure/k8s/`)**: Provision regional relay `Deployment` + `LoadBalancer` `Service` manifests (`Deployment/relay-us-east` in `ewr` and `Deployment/relay-eu` in `fra`), each with `externalTrafficPolicy: Local`, `51820/udp` (blind relay), `3478/udp` (STUN), and **only** `ConfigMap/rcn-coord-pub` mounted at `/etc/rcn/coord-v1.pub.json` (zero PVCs, zero signing secrets).
+  1. **Regional VKE Clusters / Manifests (`infrastructure/terraform/` & `infrastructure/k8s/`)**: Provision regional relay `Deployment` + `LoadBalancer` `Service` manifests (`Deployment/relay-us-east` in `ewr` and `Deployment/relay-eu` in `fra`), each with `externalTrafficPolicy: Local`, `51820/udp` (blind relay), `3478/udp` (STUN), and **only** public ConfigMaps mounted (`ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt`, copied from `Secret/rcn-raft-ca-keypair`; zero PVCs, zero `Secret`s, zero CSI volumes).
   2. **Apply Infrastructure & Workloads**:
      ```bash
      kubectl apply -f infrastructure/k8s/relay-us-east.yaml
@@ -504,7 +523,7 @@ Use this procedure when a regional relay suffers packet loss, impending quota ex
    kubectl scale deployment/relay-<draining-region> -n rcn --replicas=0
    ```
    Record final shutdown `relay.Stats` counters (`ForwardedPackets`, `ForwardedBytes`, `DroppedUnauthorized`, `DroppedMalformed`, `DroppedPeerLimit`) in the incident log before rebuilding or cordoning the worker node.
-5. **Zero Data-Plane Key Exposure Guarantee**: Because `relay` pods mount **only** `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`, public verification keys) and hold zero subscriber WireGuard private keys, zero ML-KEM-1024 seeds, and zero `coord` signing keys, an emergency relay drain or even a total node compromise **does not require rotating any subscriber keys or the `coord` authority key**.
+5. **Zero Data-Plane Key Exposure Guarantee**: Because `relay` pods mount **only** public ConfigMaps (`ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt`) with zero Kubernetes `Secret`s, zero CSI volumes, zero subscriber WireGuard private keys, zero ML-KEM-1024 seeds, and zero `coord` signing keys, an emergency relay drain or even a total node compromise **does not require rotating any subscriber keys or the `coord` authority key**.
 
 ---
 

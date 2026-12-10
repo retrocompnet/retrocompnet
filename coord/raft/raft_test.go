@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"math/rand/v2"
 	"net"
@@ -1932,6 +1933,33 @@ func TestHTTPTransportPeerCertVerification(t *testing.T) {
 		t.Errorf("optional transport unverified PeerCertificates-only status = %d, want %d", recOptUnverified.Code, http.StatusForbidden)
 	}
 
+	// 4e. ClientTLS with only GetClientCertificate (empty Certificates, as
+	// returned by hot-reloading auth.NewClientTLSConfig) implies
+	// requirePeerCert=true, rejecting requests without a verified peer cert.
+	getClientCertTR, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerAddrs: map[raft.NodeID]string{
+			1: "https://127.0.0.1:9444",
+			2: "https://127.0.0.1:9445",
+		},
+		ClientTLS: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &coord2Cert, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(GetClientCertificate): %v", err)
+	}
+	defer getClientCertTR.Close()
+	reqGetClientCertNoPeer := httptest.NewRequest(http.MethodPost, raft.StepPath, bytes.NewReader(msgFrom2))
+	reqGetClientCertNoPeer.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
+	recGetClientCertNoPeer := httptest.NewRecorder()
+	getClientCertTR.Handler(node1).ServeHTTP(recGetClientCertNoPeer, reqGetClientCertNoPeer)
+	if recGetClientCertNoPeer.Code != http.StatusForbidden {
+		t.Errorf("GetClientCertificate-only ClientTLS missing peer cert status = %d, want %d", recGetClientCertNoPeer.Code, http.StatusForbidden)
+	}
+
 	// 5. Custom PeerCertVerifier callback overrides default verification.
 	customCert, customLeaf := issueTestClientCertWithURIs(t, ca, "custom-peer", []*url.URL{
 		{Scheme: "spiffe", Host: "custom.example", Path: "/raft/2"},
@@ -2651,5 +2679,611 @@ func TestRaftStoreRejectsOversizedProposalBeforeLogAppend(t *testing.T) {
 	// Subsequent valid mutations must continue committing cleanly.
 	if _, err := rs.UpdateUnderlay(1, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.10", Port: 51820}}); err != nil {
 		t.Fatalf("valid UpdateUnderlay after oversized proposals failed: %v", err)
+	}
+}
+
+func TestVerifyCoordPeerCert(t *testing.T) {
+	t.Parallel()
+
+	ca, err := auth.GenerateCA("verify-coord-peer-cert-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("auth.GenerateCA(): %v", err)
+	}
+
+	mustParseURIs := func(t *testing.T, rawURIs []string) []*url.URL {
+		t.Helper()
+		out := make([]*url.URL, 0, len(rawURIs))
+		for _, raw := range rawURIs {
+			u, parseErr := url.Parse(raw)
+			if parseErr != nil {
+				t.Fatalf("url.Parse(%q) error: %v", raw, parseErr)
+			}
+			out = append(out, u)
+		}
+		return out
+	}
+
+	tests := []struct {
+		name    string
+		uris    []string
+		from    raft.NodeID
+		wantErr bool
+	}{
+		// Accepted numeric and StatefulSet pod-name SPIFFE URIs.
+		{
+			name: "numeric_1_for_node_1",
+			uris: []string{"spiffe://retrocomp.network/coord/1"},
+			from: 1,
+		},
+		{
+			name: "numeric_max_uint64",
+			uris: []string{"spiffe://retrocomp.network/coord/18446744073709551615"},
+			from: raft.NodeID(math.MaxUint64),
+		},
+		{
+			name: "pod_coord_0_for_node_1",
+			uris: []string{"spiffe://retrocomp.network/coord/coord-0"},
+			from: 1,
+		},
+		{
+			name: "pod_coord_1_for_node_2",
+			uris: []string{"spiffe://retrocomp.network/coord/coord-1"},
+			from: 2,
+		},
+		{
+			name: "pod_coord_2_for_node_3",
+			uris: []string{"spiffe://retrocomp.network/coord/coord-2"},
+			from: 3,
+		},
+		{
+			name: "pod_max_minus_1_for_max_uint64",
+			uris: []string{"spiffe://retrocomp.network/coord/coord-18446744073709551614"},
+			from: raft.NodeID(math.MaxUint64),
+		},
+		{
+			name: "pod_coord_0_with_non_spiffe_uri",
+			uris: []string{
+				"https://retrocomp.network/metadata",
+				"spiffe://retrocomp.network/coord/coord-0",
+			},
+			from: 1,
+		},
+
+		// Mismatched node IDs.
+		{
+			name:    "mismatch_coord_0_for_node_2",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0"},
+			from:    2,
+			wantErr: true,
+		},
+		{
+			name:    "mismatch_coord_1_for_node_1",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-1"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "mismatch_coord_2_for_node_2",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-2"},
+			from:    2,
+			wantErr: true,
+		},
+		{
+			name:    "zero_from_rejected",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0"},
+			from:    0,
+			wantErr: true,
+		},
+
+		// Malformed, non-canonical, overflow, uppercase, and wrong-prefix paths.
+		{
+			name:    "numeric_zero",
+			uris:    []string{"spiffe://retrocomp.network/coord/0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "numeric_leading_zero",
+			uris:    []string{"spiffe://retrocomp.network/coord/01"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_double_zero",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-00"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_leading_zero",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-01"},
+			from:    2,
+			wantErr: true,
+		},
+		{
+			name:    "pod_negative_ordinal",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord--1"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_plus_sign_ordinal",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-+1"},
+			from:    2,
+			wantErr: true,
+		},
+		{
+			name:    "pod_empty_ordinal",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_uint64_max_overflow",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-18446744073709551615"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_uint64_above_max",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-18446744073709551616"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_extra_path_segment",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0/extra"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_uppercase_prefix",
+			uris:    []string{"spiffe://retrocomp.network/coord/COORD-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_mixedcase_prefix",
+			uris:    []string{"spiffe://retrocomp.network/coord/Coord-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_query_param",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0?foo=1"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_empty_query",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0?"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_fragment",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-0#frag"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_userinfo",
+			uris:    []string{"spiffe://user@retrocomp.network/coord/coord-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_percent_encoded_path",
+			uris:    []string{"spiffe://retrocomp.network/coord/coord-%30"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_opaque_uri",
+			uris:    []string{"spiffe:retrocomp.network/coord/coord-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "pod_foreign_trust_domain",
+			uris:    []string{"spiffe://evil.example/coord/coord-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "endpoint_node_uri",
+			uris:    []string{"spiffe://retrocomp.network/node/1"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "unsupported_path_prefix",
+			uris:    []string{"spiffe://retrocomp.network/other/coord-0"},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name:    "missing_spiffe_uri",
+			uris:    nil,
+			from:    1,
+			wantErr: true,
+		},
+
+		// Multiple coordinator SPIFFE URIs on the same certificate.
+		{
+			name: "duplicate_mixed_numeric_then_pod_same_id",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/1",
+				"spiffe://retrocomp.network/coord/coord-0",
+			},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name: "duplicate_mixed_pod_then_numeric_same_id",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/coord-0",
+				"spiffe://retrocomp.network/coord/1",
+			},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name: "duplicate_pod_same_id",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/coord-0",
+				"spiffe://retrocomp.network/coord/coord-0",
+			},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name: "duplicate_pod_different_ids",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/coord-0",
+				"spiffe://retrocomp.network/coord/coord-1",
+			},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name: "pod_plus_endpoint_node_uri",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/coord-0",
+				"spiffe://retrocomp.network/node/1",
+			},
+			from:    1,
+			wantErr: true,
+		},
+		{
+			name: "pod_plus_foreign_domain_uri",
+			uris: []string{
+				"spiffe://retrocomp.network/coord/coord-0",
+				"spiffe://evil.example/coord/1",
+			},
+			from:    1,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, leaf := issueTestClientCertWithURIs(t, ca, tt.name, mustParseURIs(t, tt.uris))
+			err := raft.VerifyCoordPeerCert(leaf, tt.from)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("VerifyCoordPeerCert(uris=%v, from=%d) err = %v, wantErr %v", tt.uris, tt.from, err, tt.wantErr)
+			}
+		})
+	}
+
+	t.Run("nil_certificate", func(t *testing.T) {
+		t.Parallel()
+		if err := raft.VerifyCoordPeerCert(nil, 1); err == nil {
+			t.Error("VerifyCoordPeerCert(nil, 1) = nil, want error")
+		}
+	})
+
+	t.Run("non_canonical_uppercase_scheme", func(t *testing.T) {
+		t.Parallel()
+		cert := &x509.Certificate{
+			URIs: []*url.URL{
+				{Scheme: "SPIFFE", Host: "retrocomp.network", Path: "/coord/coord-0"},
+			},
+		}
+		if err := raft.VerifyCoordPeerCert(cert, 1); err == nil {
+			t.Error("VerifyCoordPeerCert(SPIFFE://.../coord/coord-0, 1) = nil, want error")
+		}
+	})
+}
+
+func TestHTTPTransportCSISPIFFEMTLSRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	ca, err := auth.GenerateCA("raft-csi-spiffe-mtls-ca", time.Hour)
+	if err != nil {
+		t.Fatalf("auth.GenerateCA(): %v", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(ca.CertPEM) {
+		t.Fatal("AppendCertsFromPEM returned false")
+	}
+
+	var serialSeq atomic.Int64
+	issueCSIPeerCert := func(podName string) tls.Certificate {
+		t.Helper()
+		key, keyErr := ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
+		if keyErr != nil {
+			t.Fatalf("ecdsa.GenerateKey(%s): %v", podName, keyErr)
+		}
+		now := time.Now().UTC()
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(serialSeq.Add(1)),
+			Subject:               pkix.Name{CommonName: podName},
+			NotBefore:             now.Add(-time.Minute),
+			NotAfter:              now.Add(time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			BasicConstraintsValid: true,
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+			URIs: []*url.URL{
+				{Scheme: "spiffe", Host: "retrocomp.network", Path: "/coord/" + podName},
+			},
+		}
+		der, certErr := x509.CreateCertificate(cryptorand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+		if certErr != nil {
+			t.Fatalf("x509.CreateCertificate(%s): %v", podName, certErr)
+		}
+		leaf, parseErr := x509.ParseCertificate(der)
+		if parseErr != nil {
+			t.Fatalf("x509.ParseCertificate(%s): %v", podName, parseErr)
+		}
+		return tls.Certificate{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+			Leaf:        leaf,
+		}
+	}
+
+	// StatefulSet pod ordinals map strictly to Raft NodeID = ordinal + 1:
+	// coord-0 -> NodeID 1, coord-1 -> NodeID 2, coord-2 -> NodeID 3.
+	coord0Cert := issueCSIPeerCert("coord-0")
+	coord1Cert := issueCSIPeerCert("coord-1")
+	coord2Cert := issueCSIPeerCert("coord-2")
+
+	var handler1, handler2 atomic.Pointer[http.Handler]
+	startMTLSServer := func(cert tls.Certificate, hp *atomic.Pointer[http.Handler]) *httptest.Server {
+		t.Helper()
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := hp.Load()
+			if h == nil {
+				http.Error(w, "handler not ready", http.StatusServiceUnavailable)
+				return
+			}
+			(*h).ServeHTTP(w, r)
+		}))
+		s.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+			ClientCAs:    caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		}
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s
+	}
+
+	srv1 := startMTLSServer(coord0Cert, &handler1)
+	srv2 := startMTLSServer(coord1Cert, &handler2)
+
+	peerAddrs := map[raft.NodeID]string{
+		1: srv1.URL,
+		2: srv2.URL,
+	}
+
+	tr1, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerAddrs: peerAddrs,
+		ClientTLS: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{coord0Cert},
+		},
+		Timeout:          time.Second,
+		RequirePeerCert:  true,
+		VerifyServerCert: raft.VerifyCoordPeerCert,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(node 1): %v", err)
+	}
+	t.Cleanup(tr1.Close)
+
+	tr2, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerAddrs: peerAddrs,
+		ClientTLS: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{coord1Cert},
+		},
+		Timeout:          time.Second,
+		RequirePeerCert:  true,
+		VerifyServerCert: raft.VerifyCoordPeerCert,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(node 2): %v", err)
+	}
+	t.Cleanup(tr2.Close)
+
+	peers := []raft.NodeID{1, 2}
+	mon := newSafetyMonitor(peers)
+
+	node1, err := raft.New(raft.Config{
+		ID:           1,
+		Peers:        peers,
+		Transport:    tr1,
+		Apply:        mon.applyFunc(1),
+		TickInterval: testTickInterval,
+		RPCTimeout:   testRPCTimeout,
+	})
+	if err != nil {
+		t.Fatalf("raft.New(1): %v", err)
+	}
+	node2, err := raft.New(raft.Config{
+		ID:           2,
+		Peers:        peers,
+		Transport:    tr2,
+		Apply:        mon.applyFunc(2),
+		TickInterval: testTickInterval,
+		RPCTimeout:   testRPCTimeout,
+	})
+	if err != nil {
+		t.Fatalf("raft.New(2): %v", err)
+	}
+
+	h1 := tr1.Handler(node1)
+	h2 := tr2.Handler(node2)
+	handler1.Store(&h1)
+	handler2.Store(&h2)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() { done1 <- node1.Run(runCtx) }()
+	go func() { done2 <- node2.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancelRun()
+		<-done1
+		<-done2
+	})
+
+	// 1. Wait for live 2-node election over CSI mTLS (requires both directions to succeed).
+	var leader *raft.Node
+	deadline := time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) {
+		if node1.Status().Role == raft.RoleLeader {
+			leader = node1
+			break
+		}
+		if node2.Status().Role == raft.RoleLeader {
+			leader = node2
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leader == nil {
+		t.Fatalf("2-node CSI mTLS cluster did not elect a leader: node1=%+v node2=%+v", node1.Status(), node2.Status())
+	}
+
+	// 2. Propose and replicate an entry across both nodes over live mTLS.
+	propCtx, propCancel := context.WithTimeout(context.Background(), testWaitTimeout)
+	entry, err := leader.Propose(propCtx, []byte("csi-spiffe-mtls-cmd"))
+	propCancel()
+	if err != nil {
+		t.Fatalf("Propose(csi-spiffe-mtls-cmd) err = %v", err)
+	}
+
+	deadline = time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) {
+		if node1.Status().LastApplied >= entry.Index && node2.Status().LastApplied >= entry.Index {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if node1.Status().LastApplied < entry.Index || node2.Status().LastApplied < entry.Index {
+		t.Fatalf("nodes did not apply index %d: node1=%+v node2=%+v", entry.Index, node1.Status(), node2.Status())
+	}
+	assertEntriesEqual(t, "node 1 applied", mon.appliedSnapshot(1), []raft.LogEntry{entry})
+	assertEntriesEqual(t, "node 2 applied", mon.appliedSnapshot(2), []raft.LogEntry{entry})
+
+	// 3. Direct bidirectional HTTPTransport.Send round-trips both succeed.
+	if err := tr1.Send(context.Background(), &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(1)),
+		To:   new(uint64(2)),
+		Term: new(uint64(1)),
+	}); err != nil {
+		t.Errorf("tr1.Send(1 -> 2 with coord-0/coord-1) err = %v, want nil", err)
+	}
+	if err := tr2.Send(context.Background(), &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(2)),
+		To:   new(uint64(1)),
+		Term: new(uint64(1)),
+	}); err != nil {
+		t.Errorf("tr2.Send(2 -> 1 with coord-1/coord-0) err = %v, want nil", err)
+	}
+
+	// 4. Inbound mismatch: coord-2 (NodeID 3, non-cluster peer) or coord-0 (self)
+	// claiming From=2 against node 1 must be rejected with 403 Forbidden.
+	msgFrom2Raw, err := proto.Marshal(&raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(2)),
+		To:   new(uint64(1)),
+		Term: new(uint64(1)),
+	})
+	if err != nil {
+		t.Fatalf("proto.Marshal(From=2): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		cert tls.Certificate
+	}{
+		{name: "coord_2_non_cluster_cert", cert: coord2Cert},
+		{name: "coord_0_self_cert_spoofing_from_2", cert: coord0Cert},
+	} {
+		client := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion:   tls.VersionTLS13,
+					RootCAs:      caPool,
+					Certificates: []tls.Certificate{tc.cert},
+				},
+			},
+			Timeout: time.Second,
+		}
+		resp, postErr := client.Post(srv1.URL+raft.StepPath, "application/x-protobuf", bytes.NewReader(msgFrom2Raw))
+		client.CloseIdleConnections()
+		if postErr != nil {
+			t.Fatalf("%s POST err = %v", tc.name, postErr)
+		}
+		_ = resp.Body.Close() // Read-only response body cleanup.
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s status = %d, want %d", tc.name, resp.StatusCode, http.StatusForbidden)
+		}
+	}
+
+	// 5. Outbound mismatch: server presenting coord-2 cert for target peer 2
+	// must fail VerifyServerCert during TLS handshake.
+	wrongSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	wrongSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{coord2Cert},
+	}
+	wrongSrv.StartTLS()
+	t.Cleanup(wrongSrv.Close)
+
+	mismatchOutTR, err := raft.NewHTTPTransport(raft.HTTPTransportConfig{
+		PeerAddrs: map[raft.NodeID]string{2: wrongSrv.URL},
+		ClientTLS: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{coord0Cert},
+		},
+		Timeout:          time.Second,
+		VerifyServerCert: raft.VerifyCoordPeerCert,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransport(mismatchOut): %v", err)
+	}
+	t.Cleanup(mismatchOutTR.Close)
+
+	if err := mismatchOutTR.Send(context.Background(), &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: new(uint64(1)),
+		To:   new(uint64(2)),
+		Term: new(uint64(1)),
+	}); err == nil {
+		t.Error("Send(target=2 to server presenting coord-2 cert) = nil, want TLS verification error")
 	}
 }

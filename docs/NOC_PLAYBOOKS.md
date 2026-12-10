@@ -15,8 +15,9 @@
 | **Public Coordinator LB** | `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`) | `rcn` | Backs `coord.retrocomp.network` (`9443/tcp` gRPC mTLS, `3478/udp` STUN). Does **not** expose `51820/udp` or internal DNS. |
 | **Internal Coordinator DNS** | `Service/coord-internal` (`ClusterIP`) | `rcn` | Exposes internal RCN DNS (`53/udp` → `5353/udp`) strictly inside the cluster. |
 | **Quorum Guardrail** | `PodDisruptionBudget/coord-pdb` | `rcn` | `minAvailable: 2` — guarantees 2-of-3 Raft quorum during drains/upgrades. |
-| **Signing & TLS Secrets** | `Secret/rcn-coord-signing-key`, `Secret/rcn-coord-tls`, `Secret/rcn-coord-raft-tls` | `rcn` | Mounted read-only at `/etc/rcn/keys/coord-v1.key`, `/etc/rcn/tls/`, and `/etc/rcn/raft-tls/`. |
-| **Pinned Public Bundles** | `ConfigMap/rcn-coord-pub`, `ConfigMap/rcn-coord-tls-ca` | `rcn` | Public-only `coord-v1.pub.json` (`/etc/rcn/coord-v1.pub.json`) and server TLS CA (`ca.crt` at `/etc/rcn-tls/ca.crt`, shared with relays). |
+| **Signing Key Secret** | `Secret/rcn-coord-signing-key` | `rcn` | Sole `Secret` mounted on `coord`, read-only at `/etc/rcn/keys/coord-v1.key` (`CRYPTO_SUITE_VERSION_V1` hybrid signing key). |
+| **Raft & Server TLS (`cert-manager`)** | `cert-manager.yaml` (`Issuer/rcn-raft-selfsigned`, `Certificate/rcn-raft-ca` → `Secret/rcn-raft-ca-keypair`, `Issuer/rcn-raft-ca`) + `csi.cert-manager.io` | `rcn` | Ephemeral per-pod tmpfs mounts at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` (`spiffe://retrocomp.network/coord/${POD_NAME}` → Raft `NodeID = ordinal + 1`); 7-day (`168h`) ECDSA P-384 certs auto-rotated and hot-reloaded in-process by `coord/auth` (zero pod TLS private keys in etcd `Secret`s). |
+| **Pinned Public ConfigMaps** | `ConfigMap/rcn-coord-client-ca`, `ConfigMap/rcn-coord-pub`, `ConfigMap/rcn-coord-tls-ca` | `rcn` | Offline endpoint mTLS client CA (`ConfigMap/rcn-coord-client-ca` at `/etc/rcn/client-ca/ca.crt` on `coord`), public signing key bundle (`ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json`), and public `rcn-raft-ca` server CA copied from `Secret/rcn-raft-ca-keypair` (`ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt` for blind relays and endpoints). |
 | **Primary Blind Relay** | `Deployment/relay-us-west` + `Service/relay-us-west` | `rcn` | Stateless zero-private-key `RCNR` UDP relay (`51820/udp`, STUN `3478/udp`, `externalTrafficPolicy: Local`). |
 
 ### Find Current Raft Leader & Cluster Health (30-Second Triage)
@@ -73,7 +74,7 @@ kubectl exec -n rcn coord-0 -- rcn-noc enroll \
 *(Optional: append repeatable `--underlay <host:port>` flags only if the subscriber has a static public IP.)*
 
 #### Step 2 — Issue & Provision Endpoint mTLS Client Certificate (`--auth-mode mtls`)
-Production `StatefulSet/coord` runs with `--auth-mode mtls`, verifying each subscriber Endpoint's SPIFFE mTLS client certificate (`URI:spiffe://retrocomp.network/node/<node_id>`) against `Secret/rcn-coord-tls` (`ca.crt` mounted at `/etc/rcn/tls/ca.crt`).
+Production `StatefulSet/coord` runs with `--auth-mode mtls`, verifying each subscriber Endpoint's SPIFFE mTLS client certificate (`URI:spiffe://retrocomp.network/node/<node_id>`) against `ConfigMap/rcn-coord-client-ca` (`ca.crt` mounted read-only at `/etc/rcn/client-ca/ca.crt`, strictly separate from the in-cluster `cert-manager` Raft/server CA mounted at `/etc/rcn/tls/ca.crt`). *(Note: `rcn-noc issue-cert --role coord` remains available for standalone / non-Kubernetes deployments.)*
 
 1. **One-Time CA Bootstrap (only if the endpoint client CA does not yet exist on the offline NOC workstation):**
    ```bash
@@ -82,7 +83,8 @@ Production `StatefulSet/coord` runs with `--auth-mode mtls`, verifying each subs
      --valid-days 3650 \
      --cert-out /secure/offline/client-ca.crt \
      --key-out /secure/offline/client-ca.key
-   # Load /secure/offline/client-ca.crt into Secret/rcn-coord-tls as ca.crt (separate from the Raft/server CA).
+   # Load /secure/offline/client-ca.crt into ConfigMap/rcn-coord-client-ca as ca.crt
+   # (strictly separate from the in-cluster cert-manager Raft/server CA).
    ```
 2. **Issue Per-Node mTLS Client Certificate (on the offline NOC workstation):**
    ```bash
@@ -97,7 +99,7 @@ Production `StatefulSet/coord` runs with `--auth-mode mtls`, verifying each subs
    # Expected output: issued node cert id=42 (cert=./node-42.crt, key=./node-42.key)
    ```
 3. **Provision Certificates & `/etc/conf.d/endpoint` on the Subscriber's Raspberry Pi (`rcn-os`):**
-   Deliver `node-42.crt` (`0644`), `node-42.key` (`0600`), and the coordinator server CA (`ca.crt` matching `ConfigMap/rcn-coord-tls-ca`, `0644`) onto the Endpoint:
+   Deliver `node-42.crt` (`0644`), `node-42.key` (`0600`), and the coordinator server CA (`ca.crt` matching `ConfigMap/rcn-coord-tls-ca`, copied from `Secret/rcn-raft-ca-keypair`, `0644`) onto the Endpoint:
    ```sh
    install -d -m 0700 /data/rcn
    install -d -m 0755 /etc/rcn/tls
@@ -465,14 +467,15 @@ All `coord` pods are unreachable or `>= 2` of 3 Raft replicas are lost (loss of 
    ```
 
 ### Exact Commands
-1. **If VKE Cluster / Nodes Need Rebuild:** Re-provision VKE via Terraform and re-apply Kubernetes manifests:
+1. **If VKE Cluster / Nodes Need Rebuild:** Re-provision VKE via Terraform, install `cert-manager` + `cert-manager-csi-driver`, bootstrap `cert-manager.yaml` (`Issuer/rcn-raft-selfsigned` → `Certificate/rcn-raft-ca` / `Secret/rcn-raft-ca-keypair` → `Issuer/rcn-raft-ca`), re-create `Secret/rcn-coord-signing-key` and public ConfigMaps (`ConfigMap/rcn-coord-client-ca`, `ConfigMap/rcn-coord-pub`, and `ConfigMap/rcn-coord-tls-ca` copied from `Secret/rcn-raft-ca-keypair`), and apply the Kustomize bundle (see `infrastructure/k8s/README.md` and [OPERATIONS_MANUAL.md — Section 4.1](OPERATIONS_MANUAL.md#41-provisioning-vke--workloads-terraform--kubectl)):
    ```bash
    cd infrastructure/terraform
    terraform plan
    terraform apply
-   # Re-create Secrets (rcn-coord-signing-key, rcn-coord-tls) and ConfigMap (rcn-coord-pub),
-   # then apply infrastructure/k8s/ manifests:
-   kubectl apply -f infrastructure/k8s/
+   # After installing cert-manager + cert-manager-csi-driver and bootstrapping namespace.yaml,
+   # cert-manager.yaml, Secret/rcn-coord-signing-key, and ConfigMaps
+   # (rcn-coord-client-ca, rcn-coord-pub, rcn-coord-tls-ca), apply Kustomize manifests:
+   kubectl apply -k ../k8s/
    ```
 2. **If PVCs Were Lost:** Restore the latest encrypted SQLite backup and execute **Playbook 6 (`bump-epoch`)** before scaling `StatefulSet/coord` to `3`.
 3. **If PVCs Survived Intact:** Restart or reschedule `StatefulSet/coord` and verify `RefreshLease` fires:
@@ -671,7 +674,7 @@ kubectl rollout status statefulset/coord -n rcn --timeout=5m
    kubectl top pods -n rcn -l app.kubernetes.io/name=relay
    kubectl logs -n rcn -l app.kubernetes.io/name=relay --tail=50
    ```
-2. Remember: relays mount **only** `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`), hold **zero** subscriber private keys and **zero** `coord` signing keys, and require **zero cross-relay trunking**.
+2. Remember: relays mount **only** public ConfigMaps — `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, public `rcn-raft-ca` CA copied from `Secret/rcn-raft-ca-keypair`) — with **zero** Kubernetes `Secret`s, **zero** CSI volumes, **zero** subscriber private keys, **zero** `coord` signing keys, and **zero cross-relay trunking**.
 
 ### Exact Commands
 #### Part A — Add a Regional Blind Relay (`relay-us-east` or `relay-eu`)
