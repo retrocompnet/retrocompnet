@@ -5,10 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -53,12 +55,14 @@ const (
 	defaultMaxConnsGlobal          = 512
 	defaultTCPUserTimeout          = 10 * time.Second
 	defaultGRPCGracefulStopTimeout = 5 * time.Second
+	metricsContentType             = "text/plain; version=0.0.4; charset=utf-8"
 )
 
 type config struct {
 	listenAddr              string
 	stunListenAddr          string
 	dnsListenAddr           string
+	metricsListenAddr       string
 	endpointDNSPort         uint
 	dnsAddrResolver         func(peer *rcnpb.PeerRecord) string
 	dnsReady                chan<- string
@@ -99,6 +103,7 @@ type config struct {
 	raftAddrReady           chan<- string
 	grpcReady               chan<- string
 	stunReady               chan<- string
+	metricsReady            chan<- string
 }
 
 func parseFlags(args []string, errOut io.Writer) (config, error) {
@@ -110,6 +115,7 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 	fs.StringVar(&cfg.listenAddr, "listen", ":9443", "gRPC listen address")
 	fs.StringVar(&cfg.stunListenAddr, "stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
 	fs.StringVar(&cfg.dnsListenAddr, "dns-listen", "", "UDP listen address for embedded internal RCN DNS server (empty disables DNS)")
+	fs.StringVar(&cfg.metricsListenAddr, "metrics-listen", "", "optional HTTP listen address for read-only Prometheus /metrics endpoint (empty disables metrics)")
 	fs.UintVar(&cfg.endpointDNSPort, "endpoint-dns-port", uint(dnsync.DefaultEndpointDNSPort), "UDP port where enrolled endpoints serve delegated user DNS zones")
 	fs.StringVar(&cfg.dbPath, "db-path", "", "SQLite database path (empty uses an ephemeral in-memory store)")
 	fs.DurationVar(&cfg.sqlitePollInterval, "sqlite-poll-interval", time.Second, "interval to poll SQLite for external writes such as rcn-noc (<= 0 disables polling; SIGHUP always triggers reload)")
@@ -644,6 +650,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		}
 	}
 
+	var metricsHTTPServer *http.Server
+	var metricsLis net.Listener
+	if cfg.metricsListenAddr != "" {
+		metricsLis, err = net.Listen("tcp", cfg.metricsListenAddr)
+		if err != nil {
+			return fmt.Errorf("listen metrics HTTP on %q: %w", cfg.metricsListenAddr, err)
+		}
+		defer func() {
+			if closeErr := metricsLis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close metrics HTTP listener", "err", closeErr)
+			}
+		}()
+		metricsHTTPServer = newMetricsHTTPServer(st, coordSrv, raftStore)
+	}
+
 	grpcServer := grpc.NewServer(grpcOpts...)
 	coordSrv.Register(grpcServer)
 
@@ -782,6 +803,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		)
 	}
 
+	metricsErrCh := make(chan error, 1)
+	if metricsHTTPServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := metricsHTTPServer.Serve(metricsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				metricsErrCh <- err
+			}
+		}()
+		boundMetricsAddr := metricsLis.Addr().String()
+		if cfg.metricsReady != nil {
+			select {
+			case cfg.metricsReady <- boundMetricsAddr:
+			default:
+			}
+		}
+		logger.Info("metrics HTTP server listening", "addr", boundMetricsAddr)
+	}
+
 	serveErrCh := make(chan error, 1)
 	go func() {
 		serveErrCh <- grpcServer.Serve(lis)
@@ -808,6 +848,18 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	var dnsErr error
 	var reaperErr error
 	var raftErr error
+	var metricsErr error
+	shutdownMetricsHTTP := func() {
+		if metricsHTTPServer == nil {
+			return
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := metricsHTTPServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("shutdown metrics HTTP server", "err", err)
+			_ = metricsHTTPServer.Close()
+		}
+	}
 	shutdownRaftHTTP := func() {
 		if raftHTTPServer == nil {
 			return
@@ -843,33 +895,46 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	case <-ctx.Done():
 		logger.Info("shutting down coordination server")
 		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 		stopGRPC()
 		serveErr = <-serveErrCh
 	case serveErr = <-serveErrCh:
 		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 	case stunErr = <-stunErrCh:
 		logger.Error("embedded STUN server exited unexpectedly", "err", stunErr)
 		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 		stopGRPC()
 		serveErr = <-serveErrCh
 	case dnsErr = <-dnsErrCh:
 		logger.Error("embedded DNS server exited unexpectedly", "err", dnsErr)
 		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 		stopGRPC()
 		serveErr = <-serveErrCh
 	case reaperErr = <-reaperErrCh:
 		logger.Error("allocation reaper exited unexpectedly", "err", reaperErr)
 		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 		stopGRPC()
 		serveErr = <-serveErrCh
 	case raftErr = <-raftErrCh:
 		logger.Error("raft subsystem exited unexpectedly", "err", raftErr)
 		cancelRun()
+		shutdownMetricsHTTP()
+		shutdownRaftHTTP()
+		stopGRPC()
+		serveErr = <-serveErrCh
+	case metricsErr = <-metricsErrCh:
+		logger.Error("metrics HTTP server exited unexpectedly", "err", metricsErr)
+		cancelRun()
+		shutdownMetricsHTTP()
 		shutdownRaftHTTP()
 		stopGRPC()
 		serveErr = <-serveErrCh
@@ -929,6 +994,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		default:
 		}
 	}
+	if metricsErr == nil {
+		select {
+		case metricsErr = <-metricsErrCh:
+		default:
+		}
+	}
 
 	if serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
 		return fmt.Errorf("serve gRPC: %w", serveErr)
@@ -945,7 +1016,184 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	if raftErr != nil {
 		return fmt.Errorf("run raft: %w", raftErr)
 	}
+	if metricsErr != nil {
+		return fmt.Errorf("serve metrics: %w", metricsErr)
+	}
 	return nil
+}
+
+func newMetricsHTTPServer(st store.Store, coordSrv *server.Server, raftStore *raft.RaftStore) *http.Server {
+	return &http.Server{
+		Handler:           newMetricsHandler(st, coordSrv, raftStore),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    4096,
+	}
+}
+
+type latestEpochReader interface {
+	LatestEpoch() uint64
+}
+
+// parseKeyTableMetrics extracts epoch (field 1), expires_at_unix (field 3), and
+// repeated peer record count (field 4) directly from a serialized rcnpb.KeyTable
+// protobuf payload without allocating per-peer structs.
+func parseKeyTableMetrics(b []byte) (epoch uint64, expiresAtUnix int64, peerCount int, ok bool) {
+	if len(b) == 0 {
+		return 0, 0, 0, false
+	}
+	for len(b) > 0 {
+		tag, n := binary.Uvarint(b)
+		if n <= 0 {
+			return 0, 0, 0, false
+		}
+		b = b[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		switch wireType {
+		case 0: // varint
+			val, vn := binary.Uvarint(b)
+			if vn <= 0 {
+				return 0, 0, 0, false
+			}
+			b = b[vn:]
+			switch fieldNum {
+			case 1:
+				epoch = val
+			case 3:
+				expiresAtUnix = int64(val)
+			}
+		case 1: // 64-bit
+			if len(b) < 8 {
+				return 0, 0, 0, false
+			}
+			b = b[8:]
+		case 2: // length-delimited
+			length, ln := binary.Uvarint(b)
+			if ln <= 0 || length > uint64(len(b)-ln) {
+				return 0, 0, 0, false
+			}
+			b = b[ln+int(length):]
+			if fieldNum == 4 {
+				peerCount++
+			}
+		case 5: // 32-bit
+			if len(b) < 4 {
+				return 0, 0, 0, false
+			}
+			b = b[4:]
+		default:
+			return 0, 0, 0, false
+		}
+	}
+	return epoch, expiresAtUnix, peerCount, true
+}
+
+func newMetricsHandler(st store.Store, coordSrv *server.Server, raftStore *raft.RaftStore) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var (
+			epoch        uint64
+			leaseExpires int64
+			peersTotal   int
+			raftEnabled  int
+			raftIsLeader int
+			raftTerm     uint64
+			raftApplied  uint64
+			srvStats     server.Stats
+		)
+
+		if st != nil {
+			parsed := false
+			if latest := st.Latest(); latest != nil {
+				if ep, exp, peers, ok := parseKeyTableMetrics(latest.GetCanonicalPayload()); ok {
+					epoch = ep
+					leaseExpires = exp
+					peersTotal = peers
+					parsed = true
+				}
+			}
+			if !parsed {
+				if er, ok := st.(latestEpochReader); ok {
+					epoch = er.LatestEpoch()
+				}
+				if peers, err := st.ListPeers(); err == nil {
+					peersTotal = len(peers)
+				}
+			}
+		}
+
+		if raftStore != nil {
+			raftEnabled = 1
+			rs := raftStore.Node().Status()
+			if rs.Role == raft.RoleLeader {
+				raftIsLeader = 1
+			}
+			raftTerm = rs.Term
+			raftApplied = rs.LastApplied
+		} else {
+			raftIsLeader = 1
+		}
+
+		if coordSrv != nil {
+			srvStats = coordSrv.Stats()
+		}
+
+		var buf bytes.Buffer
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_up Whether the RCN coordination server is up.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_up gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_up 1\n")
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_epoch Current authoritative KeyTable epoch.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_epoch gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_epoch %d\n", epoch)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_lease_expires_unix Unix timestamp when the current KeyTable lease expires (0 if unavailable).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_lease_expires_unix gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_lease_expires_unix %d\n", leaseExpires)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_peers_total Number of active enrolled peers in the current KeyTable.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_peers_total gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_peers_total %d\n", peersTotal)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_raft_enabled Whether Raft consensus mode is enabled (1 = Raft, 0 = standalone).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_raft_enabled gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_raft_enabled %d\n", raftEnabled)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_raft_is_leader Whether this coordinator is the active leader (1 = Raft leader or standalone, 0 = follower/candidate).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_raft_is_leader gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_raft_is_leader %d\n", raftIsLeader)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_raft_term Current Raft consensus term (0 in standalone mode).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_raft_term gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_raft_term %d\n", raftTerm)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_raft_last_applied Highest Raft log index applied to the state machine (0 in standalone mode).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_raft_last_applied gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_raft_last_applied %d\n", raftApplied)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_full_syncs_served_total Total number of full KeyTable snapshots served.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_full_syncs_served_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_full_syncs_served_total %d\n", srvStats.FullSyncsServed)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_deltas_served_total Total number of incremental KeyTable deltas served.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_deltas_served_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_deltas_served_total %d\n", srvStats.DeltasServed)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_coord_full_sync_backpressure_drops_total Total number of full KeyTable sync requests dropped due to concurrency backpressure.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_coord_full_sync_backpressure_drops_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_coord_full_sync_backpressure_drops_total %d\n", srvStats.FullSyncBackpressureDrops)
+
+		w.Header().Set("Content-Type", metricsContentType)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = buf.WriteTo(w)
+	})
 }
 
 func loadOrCreateSigner(logger *slog.Logger, cfg config) (*keytable.SignerV1, error) {

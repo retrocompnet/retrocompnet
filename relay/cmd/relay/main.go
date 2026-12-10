@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -30,9 +32,12 @@ import (
 	"retrocomp.network/relay"
 )
 
+const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
+
 type config struct {
 	listenAddr                string
 	stunListenAddr            string
+	metricsListenAddr         string
 	coordAddr                 string
 	coordPubFile              string
 	allowUnauthenticatedPeers bool
@@ -45,6 +50,7 @@ type config struct {
 	// Optional hooks for in-process testing.
 	relayAddrReady chan<- string
 	stunReady      chan<- string
+	metricsReady   chan<- string
 	serverReady    chan<- *relay.Server
 	filterReady    chan<- *relay.KeyTableFilter
 }
@@ -54,6 +60,7 @@ func parseFlags(args []string) (config, error) {
 	var cfg config
 	fs.StringVar(&cfg.listenAddr, "listen", ":51820", "UDP listen address for blind encrypted WireGuard relay")
 	fs.StringVar(&cfg.stunListenAddr, "stun-listen", ":3478", "UDP listen address for embedded RFC 5389 STUN server (empty disables STUN)")
+	fs.StringVar(&cfg.metricsListenAddr, "metrics-listen", "", "optional HTTP listen address for read-only Prometheus /metrics endpoint (empty disables metrics)")
 	fs.StringVar(&cfg.coordAddr, "coord-addr", "", "coordination server gRPC address for public-key allowlist sync (required unless --allow-unauthenticated-peers is set)")
 	fs.StringVar(&cfg.coordPubFile, "coord-pub-file", "", "pinned CRYPTO_SUITE_VERSION_V1 public key file for allowlist verification (required with --coord-addr)")
 	fs.BoolVar(&cfg.allowUnauthenticatedPeers, "allow-unauthenticated-peers", false, "disable coordination allowlist enforcement and accept any WireGuard public key (local dev/testing only)")
@@ -151,13 +158,14 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	defer cancelRun()
 
 	var (
-		filter     *relay.KeyTableFilter
-		grpcConn   *grpc.ClientConn
-		allowPeer  func(wgPub [keytable.WGKeySize]byte) bool
-		coordSync  bool
-		watchWG    sync.WaitGroup
-		relayErrCh = make(chan error, 1)
-		stunErrCh  = make(chan error, 1)
+		filter       *relay.KeyTableFilter
+		grpcConn     *grpc.ClientConn
+		allowPeer    func(wgPub [keytable.WGKeySize]byte) bool
+		coordSync    bool
+		watchWG      sync.WaitGroup
+		relayErrCh   = make(chan error, 1)
+		stunErrCh    = make(chan error, 1)
+		metricsErrCh = make(chan error, 1)
 	)
 
 	if cfg.coordAddr != "" {
@@ -234,6 +242,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		}()
 	}
 
+	var metricsHTTPServer *http.Server
+	var metricsLis net.Listener
+	if cfg.metricsListenAddr != "" {
+		metricsLis, err = lc.Listen(runCtx, "tcp", cfg.metricsListenAddr)
+		if err != nil {
+			return fmt.Errorf("listen metrics HTTP on %q: %w", cfg.metricsListenAddr, err)
+		}
+		defer func() {
+			if closeErr := metricsLis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close metrics HTTP listener", "err", closeErr)
+			}
+		}()
+		metricsHTTPServer = newMetricsHTTPServer(relaySrv, filter)
+	}
+
 	if coordSync {
 		coordClient := rcnpb.NewCoordinationClient(grpcConn)
 		watchWG.Add(1)
@@ -270,6 +293,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		logger.Info("embedded STUN server listening", "addr", stunConn.LocalAddr().String())
 	}
 
+	if metricsHTTPServer != nil {
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			if err := metricsHTTPServer.Serve(metricsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				metricsErrCh <- err
+			}
+		}()
+		logger.Info("metrics HTTP server listening", "addr", metricsLis.Addr().String())
+	}
+
 	if cfg.filterReady != nil && filter != nil {
 		cfg.filterReady <- filter
 	}
@@ -282,6 +316,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	if cfg.stunReady != nil && stunConn != nil {
 		cfg.stunReady <- stunConn.LocalAddr().String()
 	}
+	if cfg.metricsReady != nil && metricsLis != nil {
+		cfg.metricsReady <- metricsLis.Addr().String()
+	}
 
 	logger.Info("blind encrypted UDP relay listening",
 		"addr", relayConn.LocalAddr().String(),
@@ -292,16 +329,35 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 
 	var relayErr error
 	var stunErr error
+	var metricsErr error
+	shutdownMetricsHTTP := func() {
+		if metricsHTTPServer == nil {
+			return
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := metricsHTTPServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("shutdown metrics HTTP server", "err", err)
+			_ = metricsHTTPServer.Close()
+		}
+	}
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down blind encrypted UDP relay")
 		cancelRun()
+		shutdownMetricsHTTP()
 	case relayErr = <-relayErrCh:
 		logger.Error("blind relay server exited unexpectedly", "err", relayErr)
 		cancelRun()
+		shutdownMetricsHTTP()
 	case stunErr = <-stunErrCh:
 		logger.Error("embedded STUN server exited unexpectedly", "err", stunErr)
 		cancelRun()
+		shutdownMetricsHTTP()
+	case metricsErr = <-metricsErrCh:
+		logger.Error("metrics HTTP server exited unexpectedly", "err", metricsErr)
+		cancelRun()
+		shutdownMetricsHTTP()
 	}
 
 	watchWG.Wait()
@@ -337,6 +393,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		default:
 		}
 	}
+	if metricsErr == nil {
+		select {
+		case metricsErr = <-metricsErrCh:
+		default:
+		}
+	}
 
 	if relayErr != nil {
 		return fmt.Errorf("serve relay: %w", relayErr)
@@ -344,5 +406,97 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 	if stunErr != nil {
 		return fmt.Errorf("serve STUN: %w", stunErr)
 	}
+	if metricsErr != nil {
+		return fmt.Errorf("serve metrics: %w", metricsErr)
+	}
 	return nil
+}
+
+func newMetricsHTTPServer(srv *relay.Server, filter *relay.KeyTableFilter) *http.Server {
+	return &http.Server{
+		Handler:           newMetricsHandler(srv, filter),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    4096,
+	}
+}
+
+func newMetricsHandler(srv *relay.Server, filter *relay.KeyTableFilter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var (
+			activePeers  int
+			stats        relay.Stats
+			epoch        uint64
+			leaseExpired int
+		)
+		if srv != nil {
+			activePeers = srv.ActivePeers()
+			stats = srv.Stats()
+		}
+		if filter != nil {
+			epoch = filter.Epoch()
+			if filter.LeaseExpired() {
+				leaseExpired = 1
+			}
+		}
+
+		var buf bytes.Buffer
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_up Whether the RCN blind UDP relay is up.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_up gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_up 1\n")
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_active_peers Number of currently registered active peer UDP mappings.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_active_peers gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_active_peers %d\n", activePeers)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_keytable_epoch Highest verified KeyTable epoch applied by the allowlist filter (0 in unauthenticated mode).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_keytable_epoch gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_keytable_epoch %d\n", epoch)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_lease_expired Whether the active KeyTable lease has expired (1 = expired, 0 = valid or unauthenticated mode).\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_lease_expired gauge\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_lease_expired %d\n", leaseExpired)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_registered_packets_total Total number of valid peer REGISTER and KEEPALIVE packets processed.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_registered_packets_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_registered_packets_total %d\n", stats.RegisteredPackets)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_forwarded_packets_total Total number of opaque packets forwarded between peers.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_forwarded_packets_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_forwarded_packets_total %d\n", stats.ForwardedPackets)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_forwarded_bytes_total Total number of opaque payload bytes forwarded between peers.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_forwarded_bytes_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_forwarded_bytes_total %d\n", stats.ForwardedBytes)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_dropped_malformed_total Total number of malformed relay frames dropped.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_dropped_malformed_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_dropped_malformed_total %d\n", stats.DroppedMalformed)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_dropped_unauthorized_total Total number of frames dropped from unauthorized peers.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_dropped_unauthorized_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_dropped_unauthorized_total %d\n", stats.DroppedUnauthorized)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_dropped_unknown_dest_total Total number of forward frames dropped due to unknown destination peer.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_dropped_unknown_dest_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_dropped_unknown_dest_total %d\n", stats.DroppedUnknownDest)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_dropped_peer_limit_total Total number of register frames dropped because max_peers was reached.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_dropped_peer_limit_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_dropped_peer_limit_total %d\n", stats.DroppedPeerLimit)
+		_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_dropped_rate_limited_total Total number of frames dropped by the per-source-IP rate limiter.\n")
+		_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_dropped_rate_limited_total counter\n")
+		_, _ = fmt.Fprintf(&buf, "rcn_relay_dropped_rate_limited_total %d\n", stats.DroppedRateLimited)
+
+		w.Header().Set("Content-Type", metricsContentType)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = buf.WriteTo(w)
+	})
 }

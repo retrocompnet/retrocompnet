@@ -23,7 +23,7 @@ To run an RCN Endpoint appliance (`rcn-os`), you need:
 `rcn-os` is a minimal, immutable **Alpine Linux (`aarch64`)** appliance image built with `ghcr.io/raspi-alpine/builder`. All runtime logs write to RAM (`tmpfs`), while only your WireGuard keys, ML-KEM-1024 seed, settings, and 1:1 NAT table are persisted to `/data/user/endpoint.db`.
 
 ### Option A: Download Official Release Image
-1. Download the latest `rcn_os-<version>-aarch64.img.gz` image along with its `release-manifest.json` and `.sha384` checksum file from the official GitHub releases page at **`https://github.com/retrocompnet/rcn-os/releases`** (project homepage: `https://retrocomp.network/`).
+1. Download the latest `rcn_os-<version>-aarch64.img.gz` image along with its `release-manifest.json` and `.sha384` checksum file from the official downloads page at **`https://retrocomp.network/#downloads`** or directly from GitHub Releases at **`https://github.com/retrocompnet/rcn-os/releases`**.
 2. Verify the image checksum before flashing:
    ```bash
    sha384sum -c rcn_os-*.img.gz.sha384

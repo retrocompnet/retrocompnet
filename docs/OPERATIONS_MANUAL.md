@@ -224,8 +224,8 @@ The legacy 6-VM BIRD `core-*`/`ingress-*` topology and single-host Debian/system
 
 | Workload | Kubernetes Resource | Storage / Secrets | Exposed Ports & Services |
 | :--- | :--- | :--- | :--- |
-| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`, `podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes; `cert-manager.yaml` (`Issuer/rcn-raft-selfsigned`, `Certificate/rcn-raft-ca` → `Secret/rcn-raft-ca-keypair`, `Issuer/rcn-raft-ca`) | Per-pod `PersistentVolumeClaim` (`rcn-data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); sole `Secret` mounted on `coord`: `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`); ephemeral per-pod `csi.cert-manager.io` tmpfs volume at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` (`spiffe://retrocomp.network/coord/${POD_NAME}`, 7-day `168h` auto-rotated & hot-reloaded in-process by `coord/auth`, zero pod TLS keys in etcd); `ConfigMap/rcn-coord-client-ca` (`/etc/rcn/client-ca/ca.crt`, public offline endpoint mTLS client CA) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`): `9443/tcp` (gRPC mTLS), `3478/udp` (STUN); `Service/coord-internal` (`ClusterIP`): `53/udp` → `5353/udp` (in-cluster internal DNS only). `coord` does **not** expose `51820/udp`. |
-| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, public `rcn-raft-ca` CA copied from `Secret/rcn-raft-ca-keypair`; **public material only**, zero `Secret`s, zero CSI volumes, zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN) |
+| **Coordination Cluster (`coord`)** | `StatefulSet/coord` (`replicas: 3` → `coord-0`, `coord-1`, `coord-2`, `podManagementPolicy: Parallel`, `updateStrategy.type: RollingUpdate`), `PodDisruptionBudget/coord-pdb` (`minAvailable: 2`), `podAntiAffinity` across VKE worker nodes; `cert-manager.yaml` (`Issuer/rcn-raft-selfsigned`, `Certificate/rcn-raft-ca` → `Secret/rcn-raft-ca-keypair`, `Issuer/rcn-raft-ca`) | Per-pod `PersistentVolumeClaim` (`rcn-data-coord-0..2`) at `/var/lib/rcn` (`coord.db`, `raft.db`); sole `Secret` mounted on `coord`: `Secret/rcn-coord-signing-key` (`/etc/rcn/keys/coord-v1.key`); ephemeral per-pod `csi.cert-manager.io` tmpfs volume at `/etc/rcn/tls/{tls.crt,tls.key,ca.crt}` (`spiffe://retrocomp.network/coord/${POD_NAME}`, 7-day `168h` auto-rotated & hot-reloaded in-process by `coord/auth`, zero pod TLS keys in etcd); `ConfigMap/rcn-coord-client-ca` (`/etc/rcn/client-ca/ca.crt`, public offline endpoint mTLS client CA) | `Service/coord-headless` (`clusterIP: None`, `9444/tcp` Raft mTLS); `Service/coord-public` (`LoadBalancer`, `externalTrafficPolicy: Local`): `9443/tcp` (gRPC mTLS), `3478/udp` (STUN); `Service/coord-internal` (`ClusterIP`): `53/udp` → `5353/udp` (in-cluster internal DNS only), `9090/tcp` (in-cluster Prometheus `/metrics`, restricted to `monitoring` / `rcn` via `NetworkPolicy`). `coord` does **not** expose `51820/udp`. |
+| **Blind Relay (`relay-us-west`)** | `Deployment/relay-us-west` (stateless; scaled regionally via `Deployment/relay-us-east`, `Deployment/relay-eu`) | `ConfigMap/rcn-coord-pub` (`/etc/rcn/coord-v1.pub.json`) and `ConfigMap/rcn-coord-tls-ca` (`/etc/rcn-tls/ca.crt`, public `rcn-raft-ca` CA copied from `Secret/rcn-raft-ca-keypair`; **public material only**, zero `Secret`s, zero CSI volumes, zero PVCs, zero private keys) | `Service/relay-us-west` (`LoadBalancer`, `externalTrafficPolicy: Local`): `51820/udp` (blind `RCNR` relay), `3478/udp` (embedded STUN); `Service/relay-metrics` (`ClusterIP`): `9090/tcp` (in-cluster Prometheus `/metrics`, restricted to `monitoring` / `rcn` via `NetworkPolicy`) |
 
 ### 4.1 Provisioning VKE & Workloads (Terraform + `kubectl`)
 
@@ -291,6 +291,7 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
       --listen :9443 \
       --stun-listen :3478 \
       --dns-listen :5353 \
+      --metrics-listen :9090 \
       --db-path /var/lib/rcn/coord.db \
       --raft-wal-path /var/lib/rcn/raft.db \
       --key-file /etc/rcn/keys/coord-v1.key \
@@ -311,6 +312,7 @@ Both container images run as an unprivileged non-root UID (`10001:10001`, `readO
     /usr/local/bin/relay \
       --listen :51820 \
       --stun-listen :3478 \
+      --metrics-listen :9090 \
       --coord-addr coord-public.rcn.svc.cluster.local:9443 \
       --coord-pub-file /etc/rcn/coord-v1.pub.json \
       --coord-tls-ca /etc/rcn-tls/ca.crt \
@@ -350,38 +352,83 @@ Because `coord.db` and `raft.db` run in SQLite `WAL` mode, **never** back them u
 
 ### 5.1 Endpoint Prometheus `/metrics` Contract
 
-Every RCN Endpoint exposes OpenMetrics/Prometheus gauges (`text/plain; version=0.0.4; charset=utf-8`) on its management IP (`http://10.253.x.x/metrics`), implemented in `endpoint/controllers/metrics.go`:
+Every RCN Endpoint exposes OpenMetrics/Prometheus gauges and counters (`text/plain; version=0.0.4; charset=utf-8`) on its management IP (`http://10.253.x.x/metrics`), implemented in `endpoint/controllers/metrics.go`:
 
 | Metric | Type | Meaning | Healthy Target |
 | :--- | :--- | :--- | :--- |
 | `rcn_up` | `gauge` | Endpoint daemon liveness (`1` = up) | `1` |
 | `rcn_sync_epoch` | `gauge` | Highest verified `KeyTable` epoch applied | Within `<= 1` of `coord` head epoch |
 | `rcn_peer_count` | `gauge` | Active remote WireGuard peers programmed | `N_enrolled - 1` |
-| `rcn_pq_psk_peers` | `gauge` | Active remote peers with negotiated ML-KEM-1024 `PresharedKey` | Matches peers with registered ML-KEM keys |
+| `rcn_pq_psk_peers` | `gauge` | Active remote peers with negotiated ML-KEM-1024 `PresharedKey` | Matches `rcn_pq_registered_peers` |
+| `rcn_pq_registered_peers` | `gauge` | Active authorized remote peers in verified `KeyTable` with a non-empty `mlkem_pubkey_sha256` commitment | Matches peers enrolled with Option A ML-KEM commitments (`<= rcn_peer_count`) |
 | `rcn_lease_expired` | `gauge` | Fail-closed lease state (`1` = expired, `0` = valid) | `0` |
 | `rcn_coord_connected` | `gauge` | Live `WatchKeyTable` gRPC stream state (`1` = connected, `0` = disconnected) | `1` |
 | `rcn_nat_mapping_count` | `gauge` | Configured 1:1 `nftables` NAT mappings | Matches subscriber's active retro hosts |
 | `rcn_stun_discoveries` | `counter` | Completed STUN underlay discoveries | Monotonically increasing when NAT refreshes |
 | `rcn_relay_connected` | `gauge` | Blind UDP relay fallback connection state (`1` = connected, `0` = disconnected) | `1` (for symmetric-NAT endpoints) |
 | `rcn_relayed_packets_total` | `counter` | Opaque packets sent and received via blind relay | Non-zero only for symmetric-NAT traffic |
+| `rcn_allocation_pings_ok{ip="<overlay_ip>"}` | `counter` | Successful local LAN ping probes per allocated `10.128.0.0/10` client overlay IP | `>= 50%` of `rcn_allocation_pings_total` for active retro hosts |
+| `rcn_allocation_pings_total{ip="<overlay_ip>"}` | `counter` | Total local LAN ping probes attempted per allocated `10.128.0.0/10` client overlay IP | Monotonically increasing while client IP is allocated |
+| `rcn_allocation_rx_packets{ip="<overlay_ip>"}` | `counter` | Inbound overlay packets observed per allocated `10.128.0.0/10` client overlay IP | `>= 1` per TTL window for active retro hosts |
 
-### 5.2 Core Infrastructure (`StatefulSet/coord` & `Deployment/relay-*`) Health Checks
+### 5.2 Coordinator & Relay Metrics & Core Infrastructure Health Checks
 
-Monitor the `rcn` namespace continuously (see also [NOC_PLAYBOOKS.md — Playbook 12](NOC_PLAYBOOKS.md#playbook-12-endpoint-diagnostics--emergency-troubleshooting)):
+Both `coord` and `relay` expose internal OpenMetrics/Prometheus `/metrics` HTTP endpoints via `--metrics-listen :9090`. Port `9090/tcp` is never exposed on public `LoadBalancer` services; access is restricted strictly to in-cluster scrapes from the `monitoring` and `rcn` namespaces via Kubernetes `NetworkPolicy`.
+
+#### Coordinator Metrics (`Service/coord-internal:9090`)
+
+| Metric | Type | Meaning | Healthy Target |
+| :--- | :--- | :--- | :--- |
+| `rcn_coord_up` | `gauge` | Coordinator process liveness (`1` = up) | `1` on all 3 replicas (`sum(rcn_coord_up) >= 2`) |
+| `rcn_coord_epoch` | `gauge` | Current signed `KeyTable` head epoch | Monotonically increasing; matching across replicas |
+| `rcn_coord_lease_expires_unix` | `gauge` | Unix timestamp (seconds) when the current `KeyTable` lease expires | Renewed every `12h` (`leaseTTL / 2`), remaining `>= 36000s` (`10h`) |
+| `rcn_coord_peers_total` | `gauge` | Active enrolled peers in the current `KeyTable` | Matches `rcn-noc list-peers` count |
+| `rcn_coord_raft_enabled` | `gauge` | Whether `go.etcd.io/raft/v3` consensus is enabled (`1` = enabled, `0` = standalone) | `1` in 3-node HA production |
+| `rcn_coord_raft_is_leader` | `gauge` | Whether this replica currently holds Raft leadership (`1` = leader, `0` = follower) | `sum(rcn_coord_raft_is_leader) == 1` across cluster |
+| `rcn_coord_raft_term` | `gauge` | Current Raft election term | Stable (infrequent leadership changes) |
+| `rcn_coord_raft_last_applied` | `gauge` | Highest Raft log index applied to local `coord.db` | Matching across all 3 replicas |
+| `rcn_coord_full_syncs_served_total` | `counter` | Total full `SignedKeyTable` snapshots served to subscribers and relays | Expected on initial bootstrap or stale reconnects |
+| `rcn_coord_deltas_served_total` | `counter` | Total compact signed `KeyTableDelta` updates served | Primary steady-state sync path |
+| `rcn_coord_full_sync_backpressure_drops_total` | `counter` | Full-sync requests dropped by concurrency/backpressure guardrails | `0` (investigate reconnect storm if increasing) |
+
+#### Blind Relay Metrics (`Service/relay-metrics:9090`)
+
+| Metric | Type | Meaning | Healthy Target |
+| :--- | :--- | :--- | :--- |
+| `rcn_relay_up` | `gauge` | Blind UDP relay process liveness (`1` = up) | `1` |
+| `rcn_relay_active_peers` | `gauge` | Currently registered active peers on this relay | `< 75%` of `--max-peers` (Section 7.1) |
+| `rcn_relay_keytable_epoch` | `gauge` | Highest verified `KeyTable` epoch applied by `KeyTableFilter` | Within `<= 1` of `rcn_coord_epoch` |
+| `rcn_relay_lease_expired` | `gauge` | Fail-closed `KeyTableFilter` lease state (`1` = expired, `0` = valid) | `0` |
+| `rcn_relay_registered_packets_total` | `counter` | Total `RCNR` registration/keepalive packets accepted | Steady `~1 / 30s` per registered symmetric-NAT peer |
+| `rcn_relay_forwarded_packets_total` | `counter` | Total opaque encrypted packets forwarded (`MsgTypeForward`) | Within single-vCPU ceiling (`< 120 kpps`) |
+| `rcn_relay_forwarded_bytes_total` | `counter` | Total opaque encrypted payload bytes forwarded | Within Section 7.1 egress and monthly transfer budgets |
+| `rcn_relay_dropped_malformed_total` | `counter` | Packets dropped due to invalid `RCNR` header or framing | Low / background internet noise only |
+| `rcn_relay_dropped_unauthorized_total` | `counter` | Packets dropped by `KeyTableFilter` allowlist check (revoked or unknown key) | Low; watch for spikes (Section 7.1) |
+| `rcn_relay_dropped_unknown_dest_total` | `counter` | Forward packets dropped because destination peer has no active registration | Low / transient during peer reconnects |
+| `rcn_relay_dropped_peer_limit_total` | `counter` | Registrations rejected because `--max-peers` capacity cap was reached | `0` (Red alert trigger in Section 7.1) |
+| `rcn_relay_dropped_rate_limited_total` | `counter` | Packets dropped by per-sender PPS/BPS rate-limit guardrails | `0` in normal operation; investigate heavy talker or abuse if spiking |
+
+#### Additional Core Infrastructure Health Checks
+
+Monitor the `rcn` namespace continuously alongside Prometheus (see also [NOC_PLAYBOOKS.md — Playbook 12](NOC_PLAYBOOKS.md#playbook-12-endpoint-diagnostics--emergency-troubleshooting)):
 - **Pod, Quorum & PDB Health**: `kubectl get statefulset,deploy,pods,pdb -n rcn` (confirm `3/3` `coord` replicas `Ready`, `PodDisruptionBudget/coord-pdb` `ALLOWED DISRUPTIONS: 1`, and `relay-us-west` `Ready`), plus `kubectl logs -n rcn -l app.kubernetes.io/name=coord --tail=50` checking for `"refreshed key table lease"` every 12 hours (`leaseTTL / 2`).
 - **STUN Probe**: Send periodic RFC 5389 Binding Requests to `coord.retrocomp.network:3478` and `us-west.relay.retrocomp.network:3478` and assert valid XOR-MAPPED-ADDRESS responses.
-- **Relay Counters**: Inspect `kubectl logs -n rcn -l app.kubernetes.io/name=relay` and shutdown telemetry for unexpected spikes in `dropped_unauthorized`, `dropped_malformed`, or `dropped_peer_limit`.
+- **Relay Counters**: Alert on unexpected spikes in `rcn_relay_dropped_unauthorized_total`, `rcn_relay_dropped_malformed_total`, `rcn_relay_dropped_peer_limit_total`, or `rcn_relay_dropped_rate_limited_total` (and verify `kubectl logs -n rcn -l app.kubernetes.io/name=relay` for shutdown telemetry).
 - **PVC & SQLite Health**: Alert if any `rcn-data-coord-{0,1,2}` PVC (`/var/lib/rcn`) exceeds 80% disk usage or if `coord.db-wal` / `raft.db-wal` grows abnormally (indicating a stuck reader preventing checkpointing).
 
-### 5.3 Recommended Prometheus Alerting Rules
+### 5.3 Prometheus Alerting Rules
 
-| Alert Name | Condition | Severity | Action |
-| :--- | :--- | :--- | :--- |
-| `RCNCoordDown` | `coord` gRPC `:9443` unreachable for `> 2m` | **Critical** | Immediate NOC page; peers remain live on cached tunnels up to remaining `24h` lease, so restore well before `12h` |
-| `RCNLeaseRefreshStalled` | No `rcn_sync_epoch` advance across mesh for `> 14h` | **Critical** | Inspect `rcn-coord` lease refresher logs and disk space; if `24h` expires, the entire mesh fails closed |
-| `RCNEndpointLeaseExpired` | `rcn_lease_expired == 1` for `> 5m` | **Warning** | Endpoint failed closed; check connectivity to `coord:9443` or Pi NTP clock skew |
-| `RCNPQPSKCoverageDrop` | `rcn_pq_psk_peers < rcn_peer_count` for `> 15m` (among PQ-registered peers) | **Warning** | Check UDP `51821` reachability or `pqdaemon` logs |
-| `RCNEndpointUnreachable30d` | `rcn_up` scrape failing continuously for `30d` | **Info / Policy** | Trigger Section 6.2 Neglect Playbook |
+The following PromQL alerting rules are codified in `infrastructure/k8s/monitoring.yaml` (`ConfigMap/rcn-prometheus-config`):
+
+| Alert Name | PromQL Expression | `for` | Severity | Action |
+| :--- | :--- | :--- | :--- | :--- |
+| `RCNCoordDown` | `absent(rcn_coord_up == 1) or sum(rcn_coord_up) < 2` | `2m` | **Critical** | Immediate NOC page; Raft quorum requires at least 2 of 3 `coord` replicas. Peers remain live on cached tunnels up to remaining `24h` lease, so restore well before `12h`. |
+| `RCNCoordNoLeader` | `sum(rcn_coord_raft_is_leader) != 1` | `2m` | **Critical** | Immediate NOC page; inspect `StatefulSet/coord` Raft quorum, `:9444` mTLS certificates, and `coord` logs—mutations and lease refreshes cannot commit without a single leader. |
+| `RCNLeaseRefreshStalled` | `max(rcn_coord_lease_expires_unix) > 0 and (max(rcn_coord_lease_expires_unix) - time()) < 36000` | `15m` | **Critical** | Less than `10h` (`36000s`) remaining on the `24h` lease (refresh normally runs every `12h`); inspect leader lease refresher logs and PVC disk space before the entire mesh fails closed. |
+| `RCNRelayLeaseExpired` | `rcn_relay_lease_expired == 1` | `1m` | **Critical** | Blind relay failed closed and is dropping all forwarded traffic; check connectivity to `--coord-addr`, `coord` lease refresher health, and VKE node NTP clock skew. |
+| `RCNEndpointLeaseExpired` | `rcn_lease_expired == 1` | `5m` | **Warning** | Endpoint failed closed; check connectivity to `coord:9443` or Pi NTP clock skew. |
+| `RCNPQPSKCoverageDrop` | `rcn_pq_registered_peers > 0 and rcn_pq_psk_peers < rcn_pq_registered_peers` | `15m` | **Warning** | Fewer negotiated ML-KEM-1024 PSKs than PQ-registered peers; check UDP `51821` reachability or `pqdaemon` logs. |
+| `RCNEndpointUnreachable30d` | `up{job="rcn-endpoints"} == 0` | `672h` | **Info / Policy** | Endpoint scrape failing continuously for 28+ days (`672h`); prepare and execute Section 6.2 Neglect Playbook at 30 consecutive days. |
 
 ---
 
@@ -453,15 +500,15 @@ Because RCN's blind encrypted UDP relay (`/usr/local/bin/relay`) holds **zero su
 
 ### 7.1 Capacity Alert Thresholds (Yellow / Orange / Red)
 
-Monitor every active relay `Deployment` continuously via Prometheus/node metrics, `kubectl top pods -n rcn -l app.kubernetes.io/name=relay`, `relay.Server.Stats()`, `relay.Server.ActivePeers()`, and `relay.KeyTableFilter` health probes:
+Monitor every active relay `Deployment` continuously via Prometheus (`Service/relay-metrics:9090` `/metrics`, Section 5.2), `kubectl top pods -n rcn -l app.kubernetes.io/name=relay`, `relay.Server.Stats()`, `relay.Server.ActivePeers()`, and `relay.KeyTableFilter` health probes:
 
 | Signal / Metric | **Yellow (Plan / Watch)** | **Orange (Scale Now)** | **Red (Critical Page / Mitigate)** | Primary NOC Action |
 | :--- | :--- | :--- | :--- | :--- |
-| **Sustained 5-min Relay Egress** | `> 2.5 Mbps` (approaching 1 TB/mo = `3.09 Mbps` steady) | `> 10 Mbps` (Stage 1 trigger) | `> 50 Mbps` on a single relay (Stage 2 trigger) or `> 120 kpps` (`150 kpps` single-vCPU ceiling) | Yellow: verify `f_sym` and top talkers. Orange: execute Stage 1 regional sharding. Red: execute Stage 2 sub-region sharding / VKE node-pool SKU upgrade & rate guardrails. |
+| **Sustained 5-min Relay Egress** (`rcn_relay_forwarded_bytes_total`, `rcn_relay_forwarded_packets_total`) | `> 2.5 Mbps` (approaching 1 TB/mo = `3.09 Mbps` steady) | `> 10 Mbps` (Stage 1 trigger) | `> 50 Mbps` on a single relay (Stage 2 trigger) or `> 120 kpps` (`150 kpps` single-vCPU ceiling) | Yellow: verify `f_sym` and top talkers. Orange: execute Stage 1 regional sharding. Red: execute Stage 2 sub-region sharding / VKE node-pool SKU upgrade & rate guardrails. |
 | **Monthly Transfer Forecast** (% of VKE node-pool quota) | `>= 60%` of node-pool monthly transfer quota (Stage 1 trigger on 1–2 TB/mo node plan) | `>= 80%` of monthly transfer quota | `>= 95%` of monthly transfer quota (imminent overage / throttling) | Deploy regional sibling relay `Deployment` (Stage 1) or upgrade VKE worker node-pool bandwidth SKU (Stage 2) before end of billing cycle. |
-| **`ActivePeers`** (`relay.Server.ActivePeers()`) | `>= 50` peers or `>= 50%` of `--max-peers` | `>= 150` peers or `>= 75%` of `--max-peers` | `>= 90%` of `--max-peers` or any `DroppedPeerLimit > 0` | Raise `--max-peers` if CPU/egress headroom exists; otherwise shard subscribers across regional relay Deployments. |
-| **`DroppedUnauthorized` Spike** (`relay.Stats.DroppedUnauthorized`) | `> 10 / min` sustained for `10m` | `> 100 / min` sustained for `5m` | `> 1,000 / min` or sustained flood | Check `rcn-noc list-revoked` (recently revoked peer retrying?), confirm `KeyTableFilter` epoch matches `coord` head, and run Section 6.1 abuse triage / network policy rate-limiting if external scan or abuse. |
-| **`KeyTableFilter.LeaseExpired`** | — *(must always be `false`)* | — *(must always be `false`)* | **`true` (Immediate Critical Page)** | Relay has failed closed and is dropping **all** forwarded traffic. Check connectivity to `--coord-addr`, `StatefulSet/coord` lease refresher health, and VKE node NTP clock skew immediately. |
+| **`rcn_relay_active_peers`** (`relay.Server.ActivePeers()`) | `>= 50` peers or `>= 50%` of `--max-peers` | `>= 150` peers or `>= 75%` of `--max-peers` | `>= 90%` of `--max-peers` or any `rcn_relay_dropped_peer_limit_total` increase (`DroppedPeerLimit > 0`) | Raise `--max-peers` if CPU/egress headroom exists; otherwise shard subscribers across regional relay Deployments. |
+| **`rcn_relay_dropped_unauthorized_total` Spike** (`relay.Stats.DroppedUnauthorized`) | `> 10 / min` sustained for `10m` | `> 100 / min` sustained for `5m` | `> 1,000 / min` or sustained flood | Check `rcn-noc list-revoked` (recently revoked peer retrying?), confirm `rcn_relay_keytable_epoch` matches `rcn_coord_epoch`, and run Section 6.1 abuse triage / network policy rate-limiting if external scan or abuse. |
+| **`rcn_relay_lease_expired`** (`KeyTableFilter.LeaseExpired`) | — *(must always be `0` / `false`)* | — *(must always be `0` / `false`)* | **`1` / `true` (`RCNRelayLeaseExpired`, Immediate Critical Page)** | Relay has failed closed and is dropping **all** forwarded traffic. Check connectivity to `--coord-addr`, `StatefulSet/coord` lease refresher health, and VKE node NTP clock skew immediately. |
 | **Symmetric-NAT Share (`f_sym`)** | `> 20%` of active endpoints | `> 30%` of active endpoints | `> 40%` of active endpoints | Relay load scales nonlinearly (`p_either = 1 - (1 - f_sym)^2` vs. `p_both = f_sym^2`). Audit STUN reachability (`:3478`), hole-punching health, and accelerate Stage 3 IPv6-first underlay priority. |
 
 ### 7.2 4-Stage Horizontal Scaling Playbook
@@ -522,7 +569,7 @@ Use this procedure when a regional relay suffers packet loss, impending quota ex
    kubectl logs -n rcn deployment/relay-<draining-region> --tail=100
    kubectl scale deployment/relay-<draining-region> -n rcn --replicas=0
    ```
-   Record final shutdown `relay.Stats` counters (`ForwardedPackets`, `ForwardedBytes`, `DroppedUnauthorized`, `DroppedMalformed`, `DroppedPeerLimit`) in the incident log before rebuilding or cordoning the worker node.
+   Record final shutdown `relay.Stats` / `/metrics` counters (`rcn_relay_forwarded_packets_total`, `rcn_relay_forwarded_bytes_total`, `rcn_relay_dropped_unauthorized_total`, `rcn_relay_dropped_malformed_total`, `rcn_relay_dropped_peer_limit_total`, `rcn_relay_dropped_rate_limited_total`) in the incident log before rebuilding or cordoning the worker node.
 5. **Zero Data-Plane Key Exposure Guarantee**: Because `relay` pods mount **only** public ConfigMaps (`ConfigMap/rcn-coord-pub` at `/etc/rcn/coord-v1.pub.json` and `ConfigMap/rcn-coord-tls-ca` at `/etc/rcn-tls/ca.crt`) with zero Kubernetes `Secret`s, zero CSI volumes, zero subscriber WireGuard private keys, zero ML-KEM-1024 seeds, and zero `coord` signing keys, an emergency relay drain or even a total node compromise **does not require rotating any subscriber keys or the `coord` authority key**.
 
 ---

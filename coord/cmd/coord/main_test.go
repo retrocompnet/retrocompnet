@@ -7,10 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1989,5 +1991,325 @@ func TestExtractPeerIPIPv6Slash64Bucketing(t *testing.T) {
 	}
 	if c3.RemoteAddr().String() != fc4OtherSlash64.remote.String() {
 		t.Fatalf("Accept(3) returned %q, want %q", c3.RemoteAddr().String(), fc4OtherSlash64.remote.String())
+	}
+}
+
+func parsePrometheusGaugeLine(t *testing.T, body, metricName string) int64 {
+	t.Helper()
+	prefix := metricName + " "
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				t.Fatalf("parse %s value %q: %v", metricName, raw, err)
+			}
+			return v
+		}
+	}
+	t.Fatalf("metric %q not found in body:\n%s", metricName, body)
+	return 0
+}
+
+func TestParseFlagsMetricsListen(t *testing.T) {
+	t.Parallel()
+
+	defCfg, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags(nil) error: %v", err)
+	}
+	if defCfg.metricsListenAddr != "" {
+		t.Fatalf("default metricsListenAddr = %q, want empty", defCfg.metricsListenAddr)
+	}
+
+	customCfg, err := parseFlags([]string{"--metrics-listen=127.0.0.1:9100"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags(--metrics-listen) error: %v", err)
+	}
+	if customCfg.metricsListenAddr != "127.0.0.1:9100" {
+		t.Fatalf("metricsListenAddr = %q, want %q", customCfg.metricsListenAddr, "127.0.0.1:9100")
+	}
+}
+
+func TestRunWithMetricsEndpoint(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	metricsReady := make(chan string, 1)
+	storeReady := make(chan store.Store, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:        "127.0.0.1:0",
+		stunListenAddr:    "",
+		metricsListenAddr: "127.0.0.1:0",
+		leaseTTL:          time.Hour,
+		keyID:             "coord-metrics-test",
+		maxIPsPerNode:     server.DefaultMaxAllocationsPerNode,
+		authMode:          authModeWGIP,
+		metricsReady:      metricsReady,
+		storeReady:        storeReady,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var (
+		metricsAddr string
+		st          store.Store
+	)
+	waitTimeout := time.After(5 * time.Second)
+	for metricsAddr == "" || st == nil {
+		select {
+		case metricsAddr = <-metricsReady:
+		case st = <-storeReady:
+		case runErr := <-errCh:
+			t.Fatalf("run() exited before ready: %v", runErr)
+		case <-waitTimeout:
+			t.Fatal("timed out waiting for coord metrics listener")
+		}
+	}
+
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	baseURL := "http://" + metricsAddr
+
+	fetchMetrics := func() (int, http.Header, string) {
+		t.Helper()
+		resp, err := client.Get(baseURL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics error: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read GET /metrics body: %v", err)
+		}
+		return resp.StatusCode, resp.Header, string(raw)
+	}
+
+	// Initial standalone metrics snapshot.
+	code, hdr, body := fetchMetrics()
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want %d; body=%q", code, http.StatusOK, body)
+	}
+	if got := hdr.Get("Content-Type"); got != metricsContentType {
+		t.Errorf("Content-Type = %q, want %q", got, metricsContentType)
+	}
+	if got := hdr.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want %q", got, "no-store")
+	}
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want %q", got, "nosniff")
+	}
+
+	for _, want := range []string{
+		"rcn_coord_up 1",
+		"rcn_coord_epoch 0",
+		"rcn_coord_peers_total 0",
+		"rcn_coord_raft_enabled 0",
+		"rcn_coord_raft_is_leader 1",
+		"rcn_coord_raft_term 0",
+		"rcn_coord_raft_last_applied 0",
+		"rcn_coord_full_syncs_served_total 0",
+		"rcn_coord_deltas_served_total 0",
+		"rcn_coord_full_sync_backpressure_drops_total 0",
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics missing %q in:\n%s", want, body)
+		}
+	}
+	nowUnix := time.Now().Unix()
+	leaseExp := parsePrometheusGaugeLine(t, body, "rcn_coord_lease_expires_unix")
+	if leaseExp <= nowUnix || leaseExp > nowUnix+int64(2*time.Hour/time.Second) {
+		t.Errorf("rcn_coord_lease_expires_unix = %d, want in (%d, %d]", leaseExp, nowUnix, nowUnix+7200)
+	}
+
+	// Enroll two peers and verify epoch and peer count update.
+	var key1, key2 [keytable.WGKeySize]byte
+	key1[0] = 0x11
+	key2[0] = 0x22
+	if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 50, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, key2, keytable.IPv4(10, 253, 50, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	code, _, body = fetchMetrics()
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics (after enroll) status = %d, want 200", code)
+	}
+	for _, want := range []string{"rcn_coord_epoch 2", "rcn_coord_peers_total 2"} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics (after enroll) missing %q in:\n%s", want, body)
+		}
+	}
+
+	// HEAD /metrics returns 200 with empty body.
+	headResp, err := client.Head(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("HEAD /metrics error: %v", err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Errorf("HEAD /metrics = (code=%d, bodyLen=%d), want (200, 0)", headResp.StatusCode, len(headBody))
+	}
+
+	// POST /metrics returns 405 Method Not Allowed.
+	postResp, err := client.Post(baseURL+"/metrics", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST /metrics error: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, postResp.Body)
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST /metrics status = %d, want %d", postResp.StatusCode, http.StatusMethodNotAllowed)
+	}
+	if allow := postResp.Header.Get("Allow"); allow != "GET, HEAD" {
+		t.Errorf("POST /metrics Allow = %q, want %q", allow, "GET, HEAD")
+	}
+
+	// GET /other returns 404 Not Found.
+	otherResp, err := client.Get(baseURL + "/other")
+	if err != nil {
+		t.Fatalf("GET /other error: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, otherResp.Body)
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /other status = %d, want %d", otherResp.StatusCode, http.StatusNotFound)
+	}
+
+	client.CloseIdleConnections()
+
+	// Clean shutdown on context cancellation.
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithMetricsEndpointRaftMode(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	metricsReady := make(chan string, 1)
+	storeReady := make(chan store.Store, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		listenAddr:        "127.0.0.1:0",
+		stunListenAddr:    "",
+		metricsListenAddr: "127.0.0.1:0",
+		dbPath:            filepath.Join(dir, "coord.db"),
+		leaseTTL:          time.Hour,
+		keyID:             "coord-raft-metrics-test",
+		maxIPsPerNode:     server.DefaultMaxAllocationsPerNode,
+		authMode:          authModeWGIP,
+		raftID:            1,
+		raftListen:        "127.0.0.1:0",
+		raftPeers:         "1=http://127.0.0.1:19445",
+		raftWALPath:       filepath.Join(dir, "raft-wal.db"),
+		metricsReady:      metricsReady,
+		storeReady:        storeReady,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var (
+		metricsAddr string
+		st          store.Store
+	)
+	waitTimeout := time.After(5 * time.Second)
+	for metricsAddr == "" || st == nil {
+		select {
+		case metricsAddr = <-metricsReady:
+		case st = <-storeReady:
+		case runErr := <-errCh:
+			t.Fatalf("run() exited before ready: %v", runErr)
+		case <-waitTimeout:
+			t.Fatal("timed out waiting for raft coord startup")
+		}
+	}
+
+	rs, ok := st.(*raft.RaftStore)
+	if !ok {
+		t.Fatalf("store type = %T, want *raft.RaftStore", st)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for rs.Node().Status().Role != raft.RoleLeader && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rs.Node().Status().Role != raft.RoleLeader {
+		t.Fatalf("single-node Raft did not elect leader: status=%+v", rs.Node().Status())
+	}
+
+	var key1 [keytable.WGKeySize]byte
+	key1[0] = 0x33
+	if _, err := st.EnrollNode(1, key1, keytable.IPv4(10, 253, 51, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) via Raft error: %v", err)
+	}
+
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		"rcn_coord_up 1",
+		"rcn_coord_epoch 1",
+		"rcn_coord_peers_total 1",
+		"rcn_coord_raft_enabled 1",
+		"rcn_coord_raft_is_leader 1",
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics (raft) missing %q in:\n%s", want, body)
+		}
+	}
+	if term := parsePrometheusGaugeLine(t, body, "rcn_coord_raft_term"); term < 1 {
+		t.Errorf("rcn_coord_raft_term = %d, want >= 1", term)
+	}
+	if applied := parsePrometheusGaugeLine(t, body, "rcn_coord_raft_last_applied"); applied < 1 {
+		t.Errorf("rcn_coord_raft_last_applied = %d, want >= 1", applied)
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
 	}
 }

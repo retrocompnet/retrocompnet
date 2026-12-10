@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +126,7 @@ func TestParseFlags(t *testing.T) {
 			args: []string{
 				"--listen", "127.0.0.1:51821",
 				"--stun-listen", "",
+				"--metrics-listen", "127.0.0.1:9101",
 				"--coord-addr", "coord.example:9443",
 				"--coord-pub-file", "/etc/rcn/coord-pub.json",
 				"--coord-tls-ca", "/etc/rcn-tls/ca.crt",
@@ -135,6 +137,7 @@ func TestParseFlags(t *testing.T) {
 			want: config{
 				listenAddr:         "127.0.0.1:51821",
 				stunListenAddr:     "",
+				metricsListenAddr:  "127.0.0.1:9101",
 				coordAddr:          "coord.example:9443",
 				coordPubFile:       "/etc/rcn/coord-pub.json",
 				coordTLSCA:         "/etc/rcn-tls/ca.crt",
@@ -771,4 +774,327 @@ func TestRunGracefulShutdown(t *testing.T) {
 		t.Parallel()
 		runLiveCoordAllowlistSyncTest(t, true)
 	})
+}
+
+func TestRunWithMetricsEndpoint(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	signer, err := keytable.GenerateSignerV1("relay-metrics-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(dir, "coord-pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+	st, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close() error: %v", closeErr)
+		}
+	})
+
+	keyA := testWGKey(31)
+	keyB := testWGKey(32)
+	keyUnauth := testWGKey(88)
+	if _, err := st.EnrollNode(1, keyA, keytable.IPv4(10, 253, 10, 1), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(A) error: %v", err)
+	}
+	if _, err := st.EnrollNode(2, keyB, keytable.IPv4(10, 253, 10, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(B) error: %v", err)
+	}
+
+	coordSrv, err := server.New(st, noopAuth{})
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	coordSrv.Register(grpcSrv)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		if serveErr := grpcSrv.Serve(lis); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			return
+		}
+	}()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("lis.Close() error: %v", closeErr)
+		}
+		<-serveDone
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	relayAddrCh := make(chan string, 1)
+	metricsAddrCh := make(chan string, 1)
+	serverCh := make(chan *relay.Server, 1)
+	filterCh := make(chan *relay.KeyTableFilter, 1)
+	cfg := config{
+		listenAddr:        "127.0.0.1:0",
+		stunListenAddr:    "",
+		metricsListenAddr: "127.0.0.1:0",
+		coordAddr:         lis.Addr().String(),
+		coordPubFile:      pubPath,
+		coordInsecure:     true,
+		peerTTL:           relay.DefaultPeerTTL,
+		maxPeers:          100,
+		relayAddrReady:    relayAddrCh,
+		metricsReady:      metricsAddrCh,
+		serverReady:       serverCh,
+		filterReady:       filterCh,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+
+	var (
+		relayAddr   string
+		metricsAddr string
+		relaySrv    *relay.Server
+		filter      *relay.KeyTableFilter
+	)
+	for relayAddr == "" || metricsAddr == "" || relaySrv == nil || filter == nil {
+		select {
+		case relayAddr = <-relayAddrCh:
+		case metricsAddr = <-metricsAddrCh:
+		case relaySrv = <-serverCh:
+		case filter = <-filterCh:
+		case runErr := <-errCh:
+			t.Fatalf("run() exited before ready: %v", runErr)
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for relay startup hooks")
+		}
+	}
+
+	if err := filter.WaitForEpoch(waitCtx, 2); err != nil {
+		t.Fatalf("filter.WaitForEpoch(2) error: %v", err)
+	}
+
+	// Trigger unauthorized drop, 2 registrations, and 1 forwarded packet.
+	clientUnauth, err := relay.Dial(relayAddr, keyUnauth)
+	if err != nil {
+		t.Fatalf("relay.Dial(unauth) error: %v", err)
+	}
+	t.Cleanup(func() { _ = clientUnauth.Close() })
+	if err := clientUnauth.Register(); err != nil {
+		t.Fatalf("clientUnauth.Register() error: %v", err)
+	}
+
+	clientA, err := relay.Dial(relayAddr, keyA)
+	if err != nil {
+		t.Fatalf("relay.Dial(A) error: %v", err)
+	}
+	t.Cleanup(func() { _ = clientA.Close() })
+	clientB, err := relay.Dial(relayAddr, keyB)
+	if err != nil {
+		t.Fatalf("relay.Dial(B) error: %v", err)
+	}
+	t.Cleanup(func() { _ = clientB.Close() })
+	if err := clientA.Register(); err != nil {
+		t.Fatalf("clientA.Register() error: %v", err)
+	}
+	if err := clientB.Register(); err != nil {
+		t.Fatalf("clientB.Register() error: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for (relaySrv.ActivePeers() < 2 || relaySrv.Stats().DroppedUnauthorized == 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	payload := []byte("metrics-payload-12345")
+	if err := clientA.Forward(keyB, payload); err != nil {
+		t.Fatalf("clientA.Forward() error: %v", err)
+	}
+	if _, _, err := clientB.ReadPacket(waitCtx); err != nil {
+		t.Fatalf("clientB.ReadPacket() error: %v", err)
+	}
+
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{},
+	}
+	t.Cleanup(httpClient.CloseIdleConnections)
+	baseURL := "http://" + metricsAddr
+
+	resp, err := httpClient.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read GET /metrics body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != metricsContentType {
+		t.Errorf("Content-Type = %q, want %q", got, metricsContentType)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want %q", got, "no-store")
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want %q", got, "nosniff")
+	}
+
+	body := string(raw)
+	wantLines := []string{
+		"rcn_relay_up 1",
+		"rcn_relay_active_peers 2",
+		"rcn_relay_keytable_epoch 2",
+		"rcn_relay_lease_expired 0",
+		"rcn_relay_registered_packets_total 2",
+		"rcn_relay_forwarded_packets_total 1",
+		"rcn_relay_forwarded_bytes_total 21",
+		"rcn_relay_dropped_malformed_total 0",
+		"rcn_relay_dropped_unauthorized_total 1",
+		"rcn_relay_dropped_unknown_dest_total 0",
+		"rcn_relay_dropped_peer_limit_total 0",
+		"rcn_relay_dropped_rate_limited_total 0",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics missing line %q in:\n%s", want, body)
+		}
+	}
+
+	// HEAD /metrics returns 200 with empty body.
+	headResp, err := httpClient.Head(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("HEAD /metrics error: %v", err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Errorf("HEAD /metrics = (code=%d, bodyLen=%d), want (200, 0)", headResp.StatusCode, len(headBody))
+	}
+
+	// POST /metrics returns 405 Method Not Allowed.
+	postResp, err := httpClient.Post(baseURL+"/metrics", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST /metrics error: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, postResp.Body)
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST /metrics status = %d, want %d", postResp.StatusCode, http.StatusMethodNotAllowed)
+	}
+	if allow := postResp.Header.Get("Allow"); allow != "GET, HEAD" {
+		t.Errorf("POST /metrics Allow = %q, want %q", allow, "GET, HEAD")
+	}
+
+	// GET /other returns 404 Not Found.
+	otherResp, err := httpClient.Get(baseURL + "/other")
+	if err != nil {
+		t.Fatalf("GET /other error: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, otherResp.Body)
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /other status = %d, want %d", otherResp.StatusCode, http.StatusNotFound)
+	}
+
+	httpClient.CloseIdleConnections()
+
+	// Clean shutdown on context cancellation.
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
+}
+
+func TestRunWithMetricsEndpointUnauthenticatedMode(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	metricsAddrCh := make(chan string, 1)
+	cfg := config{
+		listenAddr:                "127.0.0.1:0",
+		stunListenAddr:            "",
+		metricsListenAddr:         "127.0.0.1:0",
+		allowUnauthenticatedPeers: true,
+		peerTTL:                   relay.DefaultPeerTTL,
+		maxPeers:                  relay.DefaultMaxPeers,
+		metricsReady:              metricsAddrCh,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, logger, cfg)
+	}()
+
+	var metricsAddr string
+	select {
+	case metricsAddr = <-metricsAddrCh:
+	case runErr := <-errCh:
+		t.Fatalf("run() exited before ready: %v", runErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for relay metrics listener")
+	}
+
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{},
+	}
+	t.Cleanup(httpClient.CloseIdleConnections)
+	resp, err := httpClient.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		"rcn_relay_up 1",
+		"rcn_relay_active_peers 0",
+		"rcn_relay_keytable_epoch 0",
+		"rcn_relay_lease_expired 0",
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics (unauth) missing %q in:\n%s", want, body)
+		}
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("run() returned error on graceful shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not shut down within 5s")
+	}
 }
